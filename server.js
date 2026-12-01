@@ -119,10 +119,18 @@ function serveStaticFile(res, baseDir, relPath) {
   const stat = fs.statSync(fullPath);
   if (!stat.isFile()) return false;
   const ext = path.extname(fullPath).toLowerCase();
-  res.writeHead(200, {
+  const baseName = path.basename(fullPath);
+  const headers = {
     "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
-    "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
-  });
+    "Cache-Control":
+      ext === ".html" || ext === ".webmanifest" || baseName === "sw.js"
+        ? "no-cache, no-store, must-revalidate"
+        : "public, max-age=300",
+  };
+  if (baseName === "sw.js") {
+    headers["Service-Worker-Allowed"] = "/";
+  }
+  res.writeHead(200, headers);
   fs.createReadStream(fullPath).pipe(res);
   return true;
 }
@@ -203,6 +211,12 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (pathname === "/sw.js") {
+      if (serveStaticFile(res, STATIC_DIR, "sw.js")) return;
+    }
+    if (pathname === "/manifest.webmanifest") {
+      if (serveStaticFile(res, STATIC_DIR, "manifest.webmanifest")) return;
+    }
     if (pathname.startsWith("/app/static/")) {
       const rel = pathname.slice("/app/static/".length);
       if (serveStaticFile(res, STATIC_DIR, rel)) return;

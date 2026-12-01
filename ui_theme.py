@@ -1503,21 +1503,47 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
   const installBtn = document.getElementById("pwa-install-btn");
   const shellLink = document.getElementById("pwa-shell-link");
 
+  const ua = navigator.userAgent || "";
+  const isIos = /iphone|ipad|ipod/i.test(ua);
+  const isAndroidFirefox = /android/i.test(ua) && /firefox|fxios/i.test(ua);
+  let isStandalone = false;
+  try {{
+    const topWin = (window.parent && window.parent.matchMedia) ? window.parent : window;
+    isStandalone =
+      topWin.matchMedia("(display-mode: standalone)").matches ||
+      topWin.navigator.standalone === true;
+  }} catch (_e) {{}}
+
+  function setIdleNote() {{
+    if (isStandalone) {{
+      noteEl.textContent = "Running in installed Mobile PWA mode.";
+    }} else if (isAndroidFirefox) {{
+      noteEl.textContent = "Android Firefox: Tap 3-dot menu (⋮) -> Install, or open the installer.";
+    }} else if (isIos) {{
+      noteEl.textContent = "iOS: Tap Share -> Add to Home Screen or open the mobile installer.";
+    }} else {{
+      noteEl.textContent = "Installable mobile app with offline fallback & GPS support.";
+    }}
+  }}
+
   function syncNet() {{
     const online = navigator.onLine !== false;
     netBadge.textContent = online ? "ONLINE" : "OFFLINE";
     netBadge.classList.toggle("offline", !online);
     if (!online) {{
       noteEl.textContent = "Connection lost. Reconnect to sync live Mysuru dispatches.";
+    }} else {{
+      setIdleNote();
     }}
   }}
   window.addEventListener("online", syncNet);
   window.addEventListener("offline", syncNet);
   syncNet();
 
-  // Inject manifest & apple-touch-icon into top Streamlit document when same-origin
+  // Inject manifest & mobile meta tags into top Streamlit document once when same-origin
   try {{
-    const doc = window.parent && window.parent.document ? window.parent.document : document;
+    const topWin = (window.parent && window.parent.document) ? window.parent : window;
+    const doc = topWin.document;
     if (doc && doc.head) {{
       if (!doc.querySelector('link[rel="manifest"]')) {{
         const mf = doc.createElement("link");
@@ -1537,16 +1563,30 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
         tc.content = "#059669";
         doc.head.appendChild(tc);
       }}
+      if (!doc.querySelector('meta[name="mobile-web-app-capable"]')) {{
+        const mw = doc.createElement("meta");
+        mw.name = "mobile-web-app-capable";
+        mw.content = "yes";
+        doc.head.appendChild(mw);
+      }}
     }}
-    const nav = (window.parent && window.parent.navigator) ? window.parent.navigator : navigator;
-    if (nav && "serviceWorker" in nav) {{
-      nav.serviceWorker.register("/app/static/sw.js", {{ scope: "/app/static/" }}).catch(function() {{}});
+    if ("caches" in topWin) {{
+      topWin.caches.delete("surpluslink-mysuru-v1").catch(function() {{}});
+    }}
+    const nav = topWin.navigator || navigator;
+    if (nav && "serviceWorker" in nav && !topWin.__slSwRegistered) {{
+      topWin.__slSwRegistered = true;
+      nav.serviceWorker.register("/sw.js", {{ scope: "/" }})
+        .catch(function() {{
+          return nav.serviceWorker.register("/app/static/sw.js", {{ scope: "/app/static/" }});
+        }})
+        .catch(function() {{}});
     }}
   }} catch (_err) {{}}
 
   let deferredPrompt = null;
   function bindInstall(targetWin) {{
-    if (!targetWin) return;
+    if (!targetWin || isStandalone) return;
     targetWin.addEventListener("beforeinstallprompt", function(ev) {{
       ev.preventDefault();
       deferredPrompt = ev;
@@ -1569,11 +1609,6 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
       deferredPrompt = null;
     }});
   }});
-
-  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent || "");
-  if (isIos) {{
-    noteEl.textContent = "iOS: Tap Share -> Add to Home Screen or open the mobile installer.";
-  }}
 }})();
 </script>
 </body>

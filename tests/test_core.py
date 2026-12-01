@@ -1535,11 +1535,48 @@ def test_postgres_sql_translation_and_pwa_assets() -> None:
     sw_path = root / "static" / "sw.js"
     offline_path = root / "static" / "offline.html"
     pwa_html_path = root / "static" / "pwa.html"
+    streamlit_cfg_path = root / ".streamlit" / "config.toml"
+    server_js_path = root / "server.js"
     assert manifest_path.exists()
     assert sw_path.exists()
     assert offline_path.exists()
     assert pwa_html_path.exists()
-    assert "SurplusLink" in manifest_path.read_text(encoding="utf-8")
+    assert streamlit_cfg_path.exists()
+    assert server_js_path.exists()
+
+    import json as _json
+    manifest_obj = _json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest_obj["id"] == "/"
+    assert manifest_obj["start_url"] == "/"
+    assert manifest_obj["scope"] == "/"
+    assert manifest_obj["display"] == "standalone"
+    assert len(manifest_obj["short_name"]) <= 12
+    assert any(ic.get("purpose") == "any" and ic.get("sizes") == "192x192" for ic in manifest_obj["icons"])
+    assert any(ic.get("purpose") == "maskable" and ic.get("sizes") == "512x512" for ic in manifest_obj["icons"])
+
+    sw_text = sw_path.read_text(encoding="utf-8")
+    assert "surpluslink-mysuru-v2" in sw_text
+    assert "/_stcore/" in sw_text
+    assert "AbortController" in sw_text
+
+    pwa_text = pwa_html_path.read_text(encoding="utf-8")
+    assert "firefox" in pwa_text.lower()
+    assert "reset-pwa-btn" in pwa_text
+    assert "/app/static/sw.js" in pwa_text
+
+    cfg_text = streamlit_cfg_path.read_text(encoding="utf-8")
+    assert "enableStaticServing = true" in cfg_text
+    assert "enableWebsocketCompression = false" in cfg_text
+    assert "headless = true" in cfg_text
+
+    server_text = server_js_path.read_text(encoding="utf-8")
+    assert "Service-Worker-Allowed" in server_text
+
+    preview_html = web_bridge._handle("render_preview_html", {})["html"]
+    assert "pwaInstallBtn" in preview_html
+    assert "offlineBanner" in preview_html
+    assert "apple-touch-icon" in preview_html
+    assert "AbortController" in preview_html
 
     for icon_name in ("pwa-192x192.png", "pwa-512x512.png", "pwa-maskable-512x512.png", "apple-touch-icon.png"):
         icon_file = root / "static" / "icons" / icon_name

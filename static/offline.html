@@ -52,20 +52,33 @@
       line-height: 1.55;
       color: #475569;
     }
-    .btn {
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .btn, .btn-secondary {
       display: flex;
       align-items: center;
       justify-content: center;
       width: 100%;
       min-height: 48px;
-      border: none;
       border-radius: 10px;
-      background: #059669;
-      color: #FFFFFF;
       font-size: 15px;
       font-weight: 600;
       cursor: pointer;
       text-decoration: none;
+    }
+    .btn {
+      border: none;
+      background: #059669;
+      color: #FFFFFF;
+    }
+    .btn-secondary {
+      border: 1px solid #CBD5E1;
+      background: #FFFFFF;
+      color: #111827;
+      font-size: 14px;
     }
     .btn:active { transform: scale(0.98); }
     .meta {
@@ -82,12 +95,13 @@
     <div class="tag">Offline Connectivity</div>
     <h1>SurplusLink Mysuru is currently offline</h1>
     <p>
-      Your device lost mobile data or Wi-Fi connection. Reconnect to sync live NGO offers,
+      Your device lost connection or the server request timed out. Reconnect to sync live NGO offers,
       OSRM road routes, and 4-digit Handover PIN verifications.
     </p>
-    <button class="btn" type="button" onclick="window.location.reload()">
-      Reconnect to SurplusLink
-    </button>
+    <div class="actions">
+      <a class="btn" href="/">Reconnect to SurplusLink</a>
+      <a class="btn-secondary" href="/app/static/pwa.html">Open Mobile Installer / Reset Cache</a>
+    </div>
     <div class="meta">
       SurplusLink Mysuru &middot; Field Rescue PWA Shell
     </div>

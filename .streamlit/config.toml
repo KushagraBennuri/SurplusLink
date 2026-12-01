@@ -8,3 +8,8 @@ font = "sans serif"
 
 [server]
 enableStaticServing = true
+headless = true
+enableWebsocketCompression = false
+
+[browser]
+gatherUsageStats = false
