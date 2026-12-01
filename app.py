@@ -31,12 +31,19 @@ if "is_veg" not in inspect.signature(_ml_mod.rank_ngos_with_ml).parameters:
     _ml_mod = importlib.reload(_ml_mod)
 if not hasattr(_osm_mod, "render_mysuru_osm_map"):
     _osm_mod = importlib.reload(_osm_mod)
-if not hasattr(_portal_mod, "render_driver_portal") or not hasattr(_portal_mod, "render_admin_ngo_management"):
+if (
+    not hasattr(_ui_theme_mod, "render_styled_table")
+    or "breadcrumb_prefix" not in inspect.signature(_ui_theme_mod.render_page_header).parameters
+):
+    _ui_theme_mod = importlib.reload(_ui_theme_mod)
+if (
+    not hasattr(_portal_mod, "render_driver_portal")
+    or not hasattr(_portal_mod, "render_admin_ngo_management")
+    or not hasattr(_portal_mod, "render_styled_table")
+):
     _portal_mod = importlib.reload(_portal_mod)
 if not hasattr(_seed_mod, "DEMO_PASSCODES"):
     _seed_mod = importlib.reload(_seed_mod)
-if "breadcrumb_prefix" not in inspect.signature(_ui_theme_mod.render_page_header).parameters:
-    _ui_theme_mod = importlib.reload(_ui_theme_mod)
 
 from db import (
     DEFAULT_DB_PATH,
@@ -92,6 +99,7 @@ from ui_theme import (
     render_kpi_grid,
     render_loop_strip,
     render_page_header,
+    render_styled_table,
 )
 
 st.set_page_config(
@@ -775,7 +783,7 @@ if current_section == "Overview & Map":
                     "FSSAI Check": "Confirmed" if item.get("fssai_confirmed") else "Missing",
                 }
             )
-        st.dataframe(pd.DataFrame(queue_rows), use_container_width=True, hide_index=True)
+        render_styled_table(queue_rows)
 
 
 # =============================================================================
@@ -1136,7 +1144,7 @@ elif current_section == "Match & Escalate":
                 for idx, r in enumerate(ranked_rows)
             ]
         )
-        st.dataframe(display_df, use_container_width=True, hide_index=True)
+        render_styled_table(display_df)
 
     # Interactive OpenStreetMap preview for this batch's Donor <-> NGO coverage & active routes
     if selected_listing is not None:
@@ -1494,7 +1502,7 @@ elif current_section == "Match & Escalate":
                         for o in offers_for_listing
                     ]
                 )
-                st.dataframe(trail_df, use_container_width=True, hide_index=True)
+                render_styled_table(trail_df)
 
 
 # =============================================================================
@@ -1575,7 +1583,7 @@ elif current_section == "Donations Log":
             render_callout("No donation records match the current search or status filter.", kind="info")
         else:
             st.caption(f"Showing {len(filtered_records)} audited batch record(s).")
-            st.dataframe(pd.DataFrame(filtered_records), use_container_width=True, hide_index=True)
+            render_styled_table(filtered_records)
 
     else:
         st.caption(
@@ -1596,7 +1604,7 @@ elif current_section == "Donations Log":
                 for v in fleet
             ]
         )
-        st.dataframe(vol_df, use_container_width=True, hide_index=True)
+        render_styled_table(vol_df)
 
 
 # =============================================================================
@@ -1623,7 +1631,7 @@ elif current_section == "Analytics & Proof":
         mode=current_mode,
         height=250,
     )
-    st.altair_chart(chart_30, use_container_width=True)
+    st.altair_chart(chart_30, use_container_width=True, theme=None)
     st.caption("Impact estimates use 0.4 kg of food per meal and 2.5 kg CO2e avoided per kg rescued (FAO 2013).")
 
     st.markdown("---")
@@ -1699,10 +1707,10 @@ elif current_section == "Analytics & Proof":
             height=260,
             x_sort=list(WEEKDAYS),
         )
-        st.altair_chart(chart_wk, use_container_width=True)
+        st.altair_chart(chart_wk, use_container_width=True, theme=None)
     with bt_col:
         st.caption("Back-Test: Same-Weekday Forecaster vs. Simple Overall Average")
-        st.dataframe(forecast_data["backtest_table"], use_container_width=True, hide_index=True)
+        render_styled_table(forecast_data["backtest_table"])
 
     st.markdown("---")
     st.markdown(
@@ -1756,9 +1764,9 @@ elif current_section == "Analytics & Proof":
                 height=240,
                 use_secondary=True,
             )
-            st.altair_chart(chart_sim, use_container_width=True)
+            st.altair_chart(chart_sim, use_container_width=True, theme=None)
         with table_col:
-            st.dataframe(sim["comparison_table"], use_container_width=True, hide_index=True)
+            render_styled_table(sim["comparison_table"])
     else:
         render_callout(
             "Run the 400-donation multi-seed simulation above to benchmark SurplusLink's ML ranking, 15-minute auto-escalation, and Broadcast-to-All pool against proximity-only dispatch.",

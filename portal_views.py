@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
-import pandas as pd
 import streamlit as st
 
 from db import (
@@ -32,7 +31,7 @@ from db import (
 )
 from intake_ai import parse_surplus_intake
 from osm_map import render_mysuru_osm_map
-from ui_theme import render_callout, render_kpi_grid, render_page_header
+from ui_theme import render_callout, render_kpi_grid, render_page_header, render_styled_table
 
 DONOR_NAV_SECTIONS = (
     "My Kitchen Overview",
@@ -248,7 +247,7 @@ def render_donor_portal(
                         "Safe Window": safe_label,
                     }
                 )
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            render_styled_table(rows)
 
     elif section == "Post Surplus":
         render_page_header(
@@ -549,7 +548,7 @@ def render_donor_portal(
         if not table_rows:
             render_callout("No kitchen records match the selected filter.", kind="info")
         else:
-            st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+            render_styled_table(table_rows)
 
 
 # =============================================================================
@@ -925,7 +924,7 @@ def render_ngo_portal(
                 }
                 for h in data["recent_history"]
             ]
-            st.dataframe(pd.DataFrame(hist_rows), use_container_width=True, hide_index=True)
+            render_styled_table(hist_rows)
 
 
 # =============================================================================
@@ -1173,20 +1172,18 @@ def render_driver_portal(
         if not data["completed_deliveries"]:
             render_callout("No completed volunteer trips logged yet for your account.", kind="info")
         else:
-            df = pd.DataFrame(
-                [
-                    {
-                        "Batch": f"#{r['listing_id']}",
-                        "Date": r["cooked_at"][:16].replace("T", " "),
-                        "Donor Kitchen": r["donor_name"],
-                        "Destination NGO": r.get("ngo_name") or "Verified Mysuru NGO",
-                        "Food Item": r["food_item"],
-                        "Meals": r["quantity"],
-                    }
-                    for r in data["completed_deliveries"]
-                ]
-            )
-            st.dataframe(df, use_container_width=True, hide_index=True)
+            completed_rows = [
+                {
+                    "Batch": f"#{r['listing_id']}",
+                    "Date": r["cooked_at"][:16].replace("T", " "),
+                    "Donor Kitchen": r["donor_name"],
+                    "Destination NGO": r.get("ngo_name") or "Verified Mysuru NGO",
+                    "Food Item": r["food_item"],
+                    "Meals": r["quantity"],
+                }
+                for r in data["completed_deliveries"]
+            ]
+            render_styled_table(completed_rows)
 
 
 # =============================================================================
@@ -1299,22 +1296,20 @@ def render_admin_ngo_management(
     if not filtered_ngos:
         render_callout("No Mysuru NGOs match the selected filter.", kind="info")
     else:
-        dir_df = pd.DataFrame(
-            [
-                {
-                    "NGO Name": n["name"],
-                    "Status": n["verification_status"].upper(),
-                    "Mysuru Area": n["location"],
-                    "Capacity": n["capacity"],
-                    "Dietary Policy": "Veg Only" if n.get("veg_only") else "Veg & Non-Veg",
-                    "Transport": "Own Vehicle" if n["has_vehicle"] else "Volunteer Needed",
-                    "Reliability": f"{n['smoothed_acceptance_rate'] * 100:.0f}%",
-                    "Reg ID": n.get("registration_id", "N/A"),
-                }
-                for n in filtered_ngos
-            ]
-        )
-        st.dataframe(dir_df, use_container_width=True, hide_index=True)
+        dir_rows = [
+            {
+                "NGO Name": n["name"],
+                "Status": n["verification_status"].upper(),
+                "Mysuru Area": n["location"],
+                "Capacity": n["capacity"],
+                "Dietary Policy": "Veg Only" if n.get("veg_only") else "Veg & Non-Veg",
+                "Transport": "Own Vehicle" if n["has_vehicle"] else "Volunteer Needed",
+                "Reliability": f"{n['smoothed_acceptance_rate'] * 100:.0f}%",
+                "Reg ID": n.get("registration_id", "N/A"),
+            }
+            for n in filtered_ngos
+        ]
+        render_styled_table(dir_rows)
 
     # 3. QUICK APPROVE / SUSPEND & FULL INLINE EDIT (UPDATE)
     st.markdown('<div class="sl-section-title">Manage & Edit Selected NGO</div>', unsafe_allow_html=True)

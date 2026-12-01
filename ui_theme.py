@@ -1,5 +1,5 @@
-"""Dual-theme design system (Light: Pure White/Charcoal/Emerald; Dark: Deep Slate/Steel Blue/Warm Amber)
-and theme-synchronized Altair chart builders for SurplusLink.
+"""Dual-theme design system (Light: Pure White/Charcoal/Emerald; Dark: Deep Slate/Steel Blue/Warm Amber),
+theme-synchronized HTML data tables, and Altair chart builders for SurplusLink.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ THEMES: dict[str, dict[str, str]] = {
         "bg_canvas": "#FFFFFF",
         "bg_surface": "#F8FAFC",
         "bg_elevated": "#F1F5F9",
+        "bg_input": "#FFFFFF",
         "bg_sidebar": "#F8FAFC",
         "border": "#E2E8F0",
         "border_strong": "#CBD5E1",
@@ -48,6 +49,7 @@ THEMES: dict[str, dict[str, str]] = {
         "bg_canvas": "#0B1120",
         "bg_surface": "#111827",
         "bg_elevated": "#1E293B",
+        "bg_input": "#172033",
         "bg_sidebar": "#0F172A",
         "border": "#1E293B",
         "border_strong": "#334155",
@@ -85,18 +87,22 @@ def get_theme(mode: str) -> dict[str, str]:
 
 
 def inject_theme_css(mode: str) -> None:
-    """Inject clean typography, tabular numerals, single-elevation surfaces, and Light/Dark CSS tokens."""
+    """Inject complete Light/Dark CSS tokens covering every Streamlit widget, popover, input, button, and table."""
     t = get_theme(mode)
-    accent_highlight = "#38BDF8" if mode == "dark" else t["accent"]
+    is_dark = mode == "dark"
+    accent_highlight = "#38BDF8" if is_dark else t["accent"]
+    color_scheme = "dark" if is_dark else "light"
 
     css = f"""
     <style>
       @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap');
 
       :root {{
+        color-scheme: {color_scheme};
         --sl-canvas: {t['bg_canvas']};
         --sl-surface: {t['bg_surface']};
         --sl-elevated: {t['bg_elevated']};
+        --sl-input: {t['bg_input']};
         --sl-sidebar: {t['bg_sidebar']};
         --sl-border: {t['border']};
         --sl-border-strong: {t['border_strong']};
@@ -111,24 +117,40 @@ def inject_theme_css(mode: str) -> None:
         --sl-danger: {t['danger']};
       }}
 
-      html, body, [data-testid="stAppViewContainer"], .stApp {{
+      html, body, [data-testid="stAppViewContainer"], [data-testid="stMain"], .stApp {{
         background-color: var(--sl-canvas) !important;
         color: var(--sl-ink) !important;
+        color-scheme: {color_scheme};
         font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
       }}
 
-      [data-testid="stHeader"] {{
+      [data-testid="stHeader"], [data-testid="stToolbar"] {{
         background-color: var(--sl-canvas) !important;
+        color: var(--sl-ink) !important;
+      }}
+      [data-testid="stHeader"] {{
         border-bottom: 1px solid var(--sl-border);
       }}
-
-      [data-testid="stSidebar"] {{
-        background-color: var(--sl-sidebar) !important;
-        border-right: 1px solid var(--sl-border) !important;
+      [data-testid="stHeader"] button, [data-testid="stHeader"] svg {{
+        color: var(--sl-ink-secondary) !important;
+        fill: var(--sl-ink-secondary) !important;
       }}
 
-      [data-testid="stSidebar"] * {{
+      [data-testid="stSidebar"], [data-testid="stSidebarContent"] {{
+        background-color: var(--sl-sidebar) !important;
+        color: var(--sl-ink) !important;
+      }}
+      [data-testid="stSidebar"] {{
+        border-right: 1px solid var(--sl-border) !important;
+      }}
+      [data-testid="stSidebar"] p,
+      [data-testid="stSidebar"] span,
+      [data-testid="stSidebar"] label,
+      [data-testid="stSidebar"] small {{
         color: var(--sl-ink);
+      }}
+      [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {{
+        color: var(--sl-ink-muted) !important;
       }}
 
       .block-container {{
@@ -148,12 +170,24 @@ def inject_theme_css(mode: str) -> None:
         color: var(--sl-ink-secondary);
       }}
 
-      .sl-mono, [data-testid="stMetricValue"], [data-testid="stDataFrame"] td {{
+      [data-testid="stCaptionContainer"] p {{
+        color: var(--sl-ink-muted) !important;
+      }}
+
+      code {{
+        background-color: var(--sl-elevated) !important;
+        color: var(--sl-accent-hi) !important;
+        border: 1px solid var(--sl-border-strong) !important;
+        border-radius: 4px !important;
+        padding: 0.1rem 0.35rem !important;
+      }}
+
+      .sl-mono, [data-testid="stMetricValue"] {{
         font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace !important;
         font-variant-numeric: tabular-nums !important;
       }}
 
-      /* Sidebar brand lockup */
+      /* Sidebar brand & user account lockup */
       .sl-brand {{
         padding: 0.25rem 0 0.9rem 0;
         border-bottom: 1px solid var(--sl-border);
@@ -174,7 +208,7 @@ def inject_theme_css(mode: str) -> None:
       }}
       .sl-user-card {{
         background: var(--sl-elevated);
-        border: 1px solid var(--sl-border);
+        border: 1px solid var(--sl-border-strong);
         border-radius: 8px;
         padding: 0.65rem 0.75rem;
         margin-bottom: 0.75rem;
@@ -332,7 +366,7 @@ def inject_theme_css(mode: str) -> None:
         line-height: 1.4;
       }}
 
-      /* Clean hairline callouts (no thick left stripe) */
+      /* Clean hairline callouts */
       .sl-callout {{
         border-radius: 8px;
         padding: 0.9rem 1.05rem;
@@ -377,7 +411,7 @@ def inject_theme_css(mode: str) -> None:
         color: var(--sl-ink-muted);
       }}
 
-      /* Activity items in sidebar & overview */
+      /* Activity items */
       .sl-feed-item {{
         padding: 0.55rem 0;
         border-bottom: 1px solid var(--sl-border);
@@ -412,8 +446,68 @@ def inject_theme_css(mode: str) -> None:
         margin-top: 0.18rem;
       }}
 
-      /* Buttons */
-      .stButton > button, .stFormSubmitButton > button {{
+      /* Theme-synchronized Data Tables (replaces white Glide canvas in Dark Mode) */
+      .sl-table-wrap {{
+        width: 100%;
+        overflow-x: auto;
+        background: var(--sl-surface);
+        border: 1px solid var(--sl-border-strong);
+        border-radius: 10px;
+        margin: 0.5rem 0 1rem 0;
+      }}
+      .sl-table {{
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.84rem;
+        color: var(--sl-ink);
+        background: var(--sl-surface);
+      }}
+      .sl-table thead th {{
+        background: var(--sl-elevated);
+        color: var(--sl-ink-muted);
+        font-family: 'DM Sans', sans-serif;
+        font-weight: 600;
+        font-size: 0.75rem;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        text-align: left;
+        padding: 0.65rem 0.85rem;
+        border-bottom: 1px solid var(--sl-border-strong);
+        white-space: nowrap;
+      }}
+      .sl-table tbody td {{
+        padding: 0.62rem 0.85rem;
+        border-bottom: 1px solid var(--sl-border);
+        color: var(--sl-ink);
+        vertical-align: middle;
+      }}
+      .sl-table tbody tr:last-child td {{
+        border-bottom: none;
+      }}
+      .sl-table tbody tr:hover td {{
+        background: var(--sl-elevated);
+      }}
+      .sl-td-num {{
+        font-family: 'JetBrains Mono', ui-monospace, monospace;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }}
+
+      /* ALL Buttons (supports Streamlit 1.3x kind= AND Streamlit 1.4x+/1.5x stBaseButton-* testids) */
+      .stButton > button,
+      .stFormSubmitButton > button,
+      .stDownloadButton > button,
+      [data-testid="stButton"] button,
+      [data-testid="stFormSubmitButton"] button,
+      [data-testid="stDownloadButton"] button,
+      button[data-testid="stBaseButton-secondary"],
+      button[data-testid="stBaseButton-secondaryFormSubmit"],
+      button[data-testid="baseButton-secondary"],
+      button[data-testid="baseButton-secondaryFormSubmit"],
+      [data-testid="stFileUploaderDropzone"] button {{
+        background-color: var(--sl-surface) !important;
+        color: var(--sl-ink) !important;
+        border: 1px solid var(--sl-border-strong) !important;
         border-radius: 8px !important;
         font-family: 'DM Sans', sans-serif !important;
         font-weight: 500 !important;
@@ -421,41 +515,244 @@ def inject_theme_css(mode: str) -> None:
         padding: 0.45rem 0.95rem !important;
         transition: background-color 150ms ease, border-color 150ms ease !important;
       }}
-      .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {{
+      .stButton > button p,
+      .stFormSubmitButton > button p,
+      .stDownloadButton > button p,
+      [data-testid="stButton"] button p,
+      [data-testid="stFormSubmitButton"] button p,
+      [data-testid="stFileUploaderDropzone"] button p {{
+        color: var(--sl-ink) !important;
+      }}
+      .stButton > button:hover,
+      .stFormSubmitButton > button:hover,
+      .stDownloadButton > button:hover,
+      [data-testid="stButton"] button:hover,
+      [data-testid="stFormSubmitButton"] button:hover,
+      button[data-testid="stBaseButton-secondary"]:hover,
+      button[data-testid="stBaseButton-secondaryFormSubmit"]:hover,
+      [data-testid="stFileUploaderDropzone"] button:hover {{
+        background-color: var(--sl-elevated) !important;
+        border-color: var(--sl-accent-hi) !important;
+        color: var(--sl-ink) !important;
+      }}
+      .stButton > button[kind="primary"],
+      .stFormSubmitButton > button[kind="primary"],
+      button[data-testid="stBaseButton-primary"],
+      button[data-testid="stBaseButton-primaryFormSubmit"],
+      button[data-testid="baseButton-primary"],
+      button[data-testid="baseButton-primaryFormSubmit"] {{
         background-color: var(--sl-accent) !important;
         color: var(--sl-accent-text) !important;
         border: 1px solid var(--sl-accent) !important;
       }}
-      .stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover {{
+      .stButton > button[kind="primary"] p,
+      .stFormSubmitButton > button[kind="primary"] p,
+      button[data-testid="stBaseButton-primary"] p,
+      button[data-testid="stBaseButton-primaryFormSubmit"] p,
+      button[data-testid="baseButton-primary"] p,
+      button[data-testid="baseButton-primaryFormSubmit"] p {{
+        color: var(--sl-accent-text) !important;
+      }}
+      .stButton > button[kind="primary"]:hover,
+      .stFormSubmitButton > button[kind="primary"]:hover,
+      button[data-testid="stBaseButton-primary"]:hover,
+      button[data-testid="stBaseButton-primaryFormSubmit"]:hover,
+      button[data-testid="baseButton-primary"]:hover,
+      button[data-testid="baseButton-primaryFormSubmit"]:hover {{
         background-color: var(--sl-accent-hover) !important;
         border-color: var(--sl-accent-hover) !important;
       }}
-      .stButton > button[kind="secondary"], .stFormSubmitButton > button[kind="secondary"] {{
-        background-color: var(--sl-surface) !important;
-        color: var(--sl-ink) !important;
-        border: 1px solid var(--sl-border-strong) !important;
-      }}
-      .stButton > button[kind="secondary"]:hover {{
-        background-color: var(--sl-elevated) !important;
-        border-color: var(--sl-accent-hi) !important;
+      button:disabled {{
+        opacity: 0.55 !important;
       }}
 
-      /* Form inputs & selects */
-      .stTextInput input, .stTextArea textarea, .stNumberInput input,
+      /* Form inputs, textareas, password boxes, number steppers */
+      [data-testid="stTextInputRootElement"],
+      [data-testid="stNumberInputContainer"],
+      [data-baseweb="input"],
+      [data-baseweb="base-input"],
+      [data-baseweb="textarea"] {{
+        background-color: var(--sl-input) !important;
+        border: 1px solid var(--sl-border-strong) !important;
+        border-radius: 8px !important;
+        color: var(--sl-ink) !important;
+      }}
+      [data-baseweb="input"] > div,
+      [data-baseweb="base-input"] > div,
+      [data-baseweb="textarea"] > div {{
+        background-color: var(--sl-input) !important;
+        color: var(--sl-ink) !important;
+      }}
+      [data-baseweb="input"]:focus-within,
+      [data-baseweb="textarea"]:focus-within,
+      [data-baseweb="select"] > div:focus-within {{
+        background-color: var(--sl-input) !important;
+        border-color: var(--sl-accent-hi) !important;
+        box-shadow: 0 0 0 1px var(--sl-accent-hi) !important;
+      }}
+      .stTextInput input,
+      .stTextArea textarea,
+      .stNumberInput input {{
+        background-color: var(--sl-input) !important;
+        color: var(--sl-ink) !important;
+        -webkit-text-fill-color: var(--sl-ink) !important;
+        caret-color: var(--sl-ink) !important;
+      }}
+      .stTextInput input::placeholder,
+      .stTextArea textarea::placeholder,
+      .stNumberInput input::placeholder {{
+        color: var(--sl-ink-muted) !important;
+        -webkit-text-fill-color: var(--sl-ink-muted) !important;
+        opacity: 1 !important;
+      }}
+      [data-testid="InputInstructions"] {{
+        color: var(--sl-ink-muted) !important;
+      }}
+      [data-testid="stNumberInputStepUp"],
+      [data-testid="stNumberInputStepDown"],
+      [data-baseweb="input"] button,
+      [data-testid="stTextInputRootElement"] button {{
+        background-color: var(--sl-elevated) !important;
+        color: var(--sl-ink) !important;
+        border-color: var(--sl-border-strong) !important;
+      }}
+      [data-testid="stNumberInputStepUp"] svg,
+      [data-testid="stNumberInputStepDown"] svg,
+      [data-baseweb="input"] button svg,
+      [data-baseweb="select"] svg {{
+        fill: var(--sl-ink-secondary) !important;
+        color: var(--sl-ink-secondary) !important;
+      }}
+
+      /* Selectboxes & BaseWeb Portal Dropdown Lists (fixes white dropdown boxes & lists in Dark Mode) */
+      [data-testid="stSelectbox"] [data-baseweb="select"] > div,
       [data-baseweb="select"] > div {{
+        background-color: var(--sl-input) !important;
+        color: var(--sl-ink) !important;
+        border: 1px solid var(--sl-border-strong) !important;
+        border-radius: 8px !important;
+      }}
+      [data-baseweb="select"] > div > div {{
+        background-color: transparent !important;
+      }}
+      [data-baseweb="select"] span,
+      [data-baseweb="select"] div,
+      [data-baseweb="select"] input {{
+        color: var(--sl-ink) !important;
+        -webkit-text-fill-color: var(--sl-ink) !important;
+      }}
+      [data-baseweb="popover"],
+      [data-baseweb="popover"] > div,
+      [data-baseweb="menu"],
+      [data-testid="stSelectboxVirtualDropdown"],
+      [data-testid="stSelectboxVirtualDropdown"] > div,
+      [data-testid="stSelectboxVirtualDropdownEmpty"],
+      ul[role="listbox"],
+      div[role="listbox"] {{
         background-color: var(--sl-surface) !important;
         color: var(--sl-ink) !important;
         border-color: var(--sl-border-strong) !important;
-        border-radius: 8px !important;
       }}
+      [data-baseweb="popover"] > div {{
+        border: 1px solid var(--sl-border-strong) !important;
+        border-radius: 8px !important;
+        overflow: hidden;
+      }}
+      [data-baseweb="menu"] li,
+      [data-testid="stSelectboxVirtualDropdown"] li,
+      li[role="option"],
+      [role="option"] {{
+        background-color: var(--sl-surface) !important;
+        color: var(--sl-ink) !important;
+      }}
+      [role="option"] div,
+      [role="option"] span {{
+        color: inherit !important;
+        background-color: transparent !important;
+      }}
+      [data-baseweb="menu"] li:hover,
+      [data-testid="stSelectboxVirtualDropdown"] li:hover,
+      li[role="option"]:hover,
+      li[role="option"][aria-selected="true"],
+      [role="option"]:hover,
+      [role="option"][aria-selected="true"] {{
+        background-color: var(--sl-elevated) !important;
+        color: var(--sl-accent-hi) !important;
+      }}
+
+      /* File uploader dropzone & uploaded file chips */
+      [data-testid="stFileUploaderDropzone"] {{
+        background-color: var(--sl-input) !important;
+        border: 1px dashed var(--sl-border-strong) !important;
+        border-radius: 8px !important;
+        color: var(--sl-ink) !important;
+      }}
+      [data-testid="stFileUploaderDropzone"] span,
+      [data-testid="stFileUploaderDropzone"] small,
+      [data-testid="stFileUploaderDropzone"] div,
+      [data-testid="stFileUploaderFile"],
+      [data-testid="stFileUploaderFileName"] {{
+        color: var(--sl-ink-secondary) !important;
+      }}
+      [data-testid="stFileUploaderFile"] {{
+        background-color: var(--sl-surface) !important;
+        border: 1px solid var(--sl-border-strong) !important;
+        border-radius: 8px !important;
+        padding: 0.35rem 0.6rem !important;
+      }}
+
+      /* Forms & Expanders */
       [data-testid="stForm"] {{
         background-color: var(--sl-surface) !important;
-        border: 1px solid var(--sl-border) !important;
+        border: 1px solid var(--sl-border-strong) !important;
         border-radius: 10px !important;
         padding: 1.25rem !important;
       }}
+      [data-testid="stExpander"],
+      [data-testid="stExpander"] details {{
+        background-color: var(--sl-surface) !important;
+        border: 1px solid var(--sl-border-strong) !important;
+        border-radius: 8px !important;
+        color: var(--sl-ink) !important;
+      }}
+      [data-testid="stExpander"] summary {{
+        background-color: var(--sl-surface) !important;
+        color: var(--sl-ink) !important;
+        border-radius: 8px !important;
+      }}
+      [data-testid="stExpander"] summary:hover {{
+        background-color: var(--sl-elevated) !important;
+      }}
+      [data-testid="stExpander"] summary p,
+      [data-testid="stExpander"] summary span,
+      [data-testid="stExpander"] summary svg {{
+        color: var(--sl-ink) !important;
+        fill: var(--sl-ink) !important;
+      }}
+      [data-testid="stExpanderDetails"] {{
+        background-color: var(--sl-surface) !important;
+        color: var(--sl-ink) !important;
+      }}
 
-      /* Radio navigation styling in sidebar */
+      /* Radios, checkboxes & sliders */
+      .stRadio label, .stRadio label p,
+      .stCheckbox label, .stCheckbox label p,
+      .stSelectbox label, .stTextInput label, .stTextArea label, .stNumberInput label, .stSlider label {{
+        color: var(--sl-ink) !important;
+      }}
+      [data-baseweb="checkbox"] > span:first-child {{
+        background-color: var(--sl-input) !important;
+        border-color: var(--sl-border-strong) !important;
+      }}
+      [data-baseweb="checkbox"] input:checked + span,
+      [data-baseweb="checkbox"] > span[aria-checked="true"] {{
+        background-color: var(--sl-accent) !important;
+        border-color: var(--sl-accent) !important;
+      }}
+      [data-baseweb="radio"] > div:first-child {{
+        background-color: var(--sl-input) !important;
+        border-color: var(--sl-border-strong) !important;
+      }}
       [data-testid="stSidebar"] .stRadio > div {{
         gap: 0.25rem;
       }}
@@ -469,27 +766,44 @@ def inject_theme_css(mode: str) -> None:
       [data-testid="stSidebar"] .stRadio label:hover {{
         background: var(--sl-elevated);
       }}
+      [data-testid="stSlider"] [data-testid="stTickBarMin"],
+      [data-testid="stSlider"] [data-testid="stTickBarMax"],
+      [data-testid="stSliderThumbValue"] {{
+        color: var(--sl-ink-secondary) !important;
+      }}
 
-      /* Tables */
+      /* Altair / Vega-Lite chart containers & hover tooltips */
+      [data-testid="stVegaLiteChart"] {{
+        background-color: var(--sl-surface) !important;
+        border: 1px solid var(--sl-border-strong) !important;
+        border-radius: 10px !important;
+        padding: 0.75rem 0.6rem 0.25rem 0.6rem !important;
+      }}
+      #vg-tooltip-element {{
+        background-color: var(--sl-elevated) !important;
+        color: var(--sl-ink) !important;
+        border: 1px solid var(--sl-border-strong) !important;
+        border-radius: 6px !important;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25) !important;
+      }}
+      #vg-tooltip-element td.key {{
+        color: var(--sl-ink-muted) !important;
+      }}
+      #vg-tooltip-element td.value {{
+        color: var(--sl-ink) !important;
+      }}
+
+      /* Fallback styling if native stDataFrame is used */
       [data-testid="stDataFrame"] {{
-        border: 1px solid var(--sl-border) !important;
+        border: 1px solid var(--sl-border-strong) !important;
         border-radius: 8px !important;
         overflow: hidden;
       }}
 
-      /* Dividers */
       hr {{
         border-color: var(--sl-border) !important;
       }}
 
-      /* Subtle expander styling */
-      [data-testid="stExpander"] {{
-        background: var(--sl-surface) !important;
-        border: 1px solid var(--sl-border) !important;
-        border-radius: 8px !important;
-      }}
-
-      /* Hide distracting default footer */
       footer {{
         visibility: hidden;
       }}
@@ -549,6 +863,51 @@ def render_kpi_grid(items: list[dict[str, str]]) -> None:
     elif len(items) == 4:
         grid_cls = "sl-kpi-grid sl-kpi-grid-4"
     st.markdown(f'<div class="{grid_cls}">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+
+def render_styled_table(data: Any, empty_message: str = "No records to display.") -> None:
+    """Render a clean, XSS-safe HTML table that synchronizes natively with Light and Dark CSS tokens."""
+    if data is None:
+        st.caption(empty_message)
+        return
+
+    if hasattr(data, "to_dict") and hasattr(data, "columns"):
+        if len(data) == 0:
+            st.caption(empty_message)
+            return
+        columns = [str(c) for c in data.columns]
+        rows = data.to_dict(orient="records")
+    elif isinstance(data, list):
+        if not data:
+            st.caption(empty_message)
+            return
+        columns = [str(k) for k in data[0].keys()]
+        rows = data
+    else:
+        st.caption(empty_message)
+        return
+
+    th_html = "".join(f"<th>{html.escape(col)}</th>" for col in columns)
+    body_rows: list[str] = []
+    for row in rows:
+        cells: list[str] = []
+        for col in columns:
+            raw_val = row.get(col, "")
+            is_num = isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool)
+            val_str = "—" if raw_val is None or raw_val == "" else str(raw_val)
+            cls = ' class="sl-td-num"' if (is_num or val_str.startswith("#") or val_str.endswith("%") or val_str.endswith(" km")) else ""
+            cells.append(f"<td{cls}>{html.escape(val_str)}</td>")
+        body_rows.append(f"<tr>{''.join(cells)}</tr>")
+
+    table_html = (
+        '<div class="sl-table-wrap">'
+        '<table class="sl-table">'
+        f"<thead><tr>{th_html}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        "</table>"
+        "</div>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
 
 
 def render_callout(text: str, kind: str = "info", title: str = "") -> None:
@@ -638,8 +997,8 @@ def build_altair_bar_chart(
             tooltip=[x_col, y_col],
         )
         .properties(height=height)
-        .configure(background="transparent")
-        .configure_view(stroke=t["border"])
+        .configure(background=t["bg_surface"])
+        .configure_view(fill=t["bg_surface"], stroke=t["border"])
         .configure_axis(
             gridColor=t["chart_grid"],
             domainColor=t["border_strong"],
