@@ -113,7 +113,7 @@ def seed_database(
         )
 
     # Anchor history cleanly across `days` consecutive calendar days ending yesterday
-    end_day = datetime(2026, 11, 29, 12, 0, 0)
+    end_day = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=1)
     start_day = end_day - timedelta(days=days - 1)
 
     listings_count = 0

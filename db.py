@@ -81,7 +81,7 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
                 ngo_id INTEGER NOT NULL REFERENCES ngos(id) ON DELETE CASCADE,
-                status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'ignored', 'expired')),
+                status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'declined', 'ignored', 'expired')),
                 reply_minutes REAL,
                 escalated_rank INTEGER NOT NULL DEFAULT 1 CHECK (escalated_rank >= 1),
                 created_at TEXT NOT NULL
@@ -308,9 +308,9 @@ def get_ngo_stats(db_path: str | Path | None = None) -> list[dict[str, Any]]:
                 n.has_vehicle,
                 n.location,
                 n.is_verified,
-                COUNT(CASE WHEN o.status IN ('accepted', 'ignored', 'expired') THEN 1 END) AS total_decided,
+                COUNT(CASE WHEN o.status IN ('accepted', 'declined', 'ignored', 'expired') THEN 1 END) AS total_decided,
                 COUNT(CASE WHEN o.status = 'accepted' THEN 1 END) AS accepted_count,
-                COUNT(CASE WHEN o.status IN ('ignored', 'expired') THEN 1 END) AS ignored_count,
+                COUNT(CASE WHEN o.status IN ('declined', 'ignored', 'expired') THEN 1 END) AS ignored_count,
                 AVG(CASE WHEN o.reply_minutes IS NOT NULL THEN o.reply_minutes END) AS avg_reply_minutes
             FROM ngos n
             LEFT JOIN offers o ON o.ngo_id = n.id
@@ -461,22 +461,28 @@ def respond_to_offer(
     offer_id: int,
     accepted: bool,
     reply_minutes: float = 5.0,
+    outcome: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Record an NGO accepting or ignoring a pending offer."""
+    """Record an NGO accepting, declining, or ignoring a pending offer."""
     with get_connection(db_path) as conn:
         offer = conn.execute("SELECT * FROM offers WHERE id = ?", (offer_id,)).fetchone()
         if offer is None:
             raise ValueError(f"Offer {offer_id} not found.")
 
-        new_offer_status = "accepted" if accepted else "ignored"
+        if outcome in ("accepted", "declined", "ignored"):
+            new_offer_status = outcome
+        else:
+            new_offer_status = "accepted" if accepted else "ignored"
+        is_accepted = new_offer_status == "accepted"
+
         conn.execute(
             "UPDATE offers SET status = ?, reply_minutes = ? WHERE id = ?",
             (new_offer_status, float(reply_minutes), offer_id),
         )
 
         listing_status = "open"
-        if accepted:
+        if is_accepted:
             conn.execute(
                 "UPDATE listings SET status = 'claimed' WHERE id = ?",
                 (offer["listing_id"],),
@@ -645,3 +651,137 @@ def get_impact_summary(db_path: str | Path | None = None) -> dict[str, Any]:
         "food_rescued_kg": food_rescued_kg,
         "co2e_avoided_kg": co2e_avoided_kg,
     }
+
+
+MYSURU_VOLUNTEERS = [
+    {"name": "Kiran Kumar", "vehicle": "Two-Wheeler Crate", "area": "Vijayanagar / Gokulam"},
+    {"name": "Meena Rao", "vehicle": "Hatchback Car", "area": "Nazarbad / Siddhartha Nagar"},
+    {"name": "Arjun Gowda", "vehicle": "Mini Van", "area": "Hebbal / Bannimantap"},
+]
+
+
+def set_ngo_verified(
+    ngo_id: int,
+    is_verified: bool,
+    db_path: str | Path | None = None,
+) -> None:
+    """Admin action: approve or suspend an NGO's verification status."""
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE ngos SET is_verified = ? WHERE id = ?",
+            (1 if is_verified else 0, int(ngo_id)),
+        )
+        conn.commit()
+
+
+def get_last_30_days_meals(
+    days: int = 30,
+    reference_date: datetime | None = None,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return daily delivered/claimed meals across the last N calendar days for impact charts."""
+    end_day = (reference_date or datetime.now()).date()
+    start_day = end_day - timedelta(days=days - 1)
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT DATE(cooked_at) AS day_date, COALESCE(SUM(quantity), 0) AS meals
+            FROM listings
+            WHERE status IN ('claimed', 'delivered')
+              AND DATE(cooked_at) >= ?
+              AND DATE(cooked_at) <= ?
+            GROUP BY DATE(cooked_at)
+            ORDER BY day_date ASC
+            """,
+            (start_day.isoformat(), end_day.isoformat()),
+        ).fetchall()
+
+    meals_by_day = {str(r["day_date"]): int(r["meals"] or 0) for r in rows}
+    timeline: list[dict[str, Any]] = []
+    for offset in range(days):
+        day = start_day + timedelta(days=offset)
+        iso = day.isoformat()
+        timeline.append({"date": iso, "meals_delivered": meals_by_day.get(iso, 0)})
+    return timeline
+
+
+def get_recent_notifications(
+    limit: int = 8,
+    db_path: str | Path | None = None,
+) -> list[dict[str, str]]:
+    """Build a chronological live notification feed from recent listings and offer actions."""
+    with get_connection(db_path) as conn:
+        offer_rows = conn.execute(
+            """
+            SELECT
+                o.id,
+                o.status AS offer_status,
+                o.escalated_rank,
+                o.reply_minutes,
+                o.created_at,
+                n.name AS ngo_name,
+                l.food_item,
+                l.quantity,
+                l.status AS listing_status
+            FROM offers o
+            JOIN ngos n ON n.id = o.ngo_id
+            JOIN listings l ON l.id = o.listing_id
+            ORDER BY o.id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+
+        refused_rows = conn.execute(
+            """
+            SELECT id, donor_name, food_item, quantity, cooked_at
+            FROM listings
+            WHERE status = 'refused'
+            ORDER BY id DESC
+            LIMIT 3
+            """
+        ).fetchall()
+
+    events: list[dict[str, str]] = []
+    for r in refused_rows:
+        dt = datetime.fromisoformat(r["cooked_at"]).strftime("%d %b, %H:%M")
+        events.append(
+            {
+                "timestamp": dt,
+                "kind": "warning",
+                "text": f"Safety check refused '{r['food_item']}' ({r['quantity']} meals) from {r['donor_name']}.",
+            }
+        )
+
+    for r in offer_rows:
+        dt = datetime.fromisoformat(r["created_at"]).strftime("%d %b, %H:%M")
+        food = r["food_item"]
+        qty = r["quantity"]
+        ngo = r["ngo_name"]
+        ostatus = r["offer_status"]
+        lstatus = r["listing_status"]
+
+        if ostatus == "accepted" and lstatus == "delivered":
+            msg = f"'{food}' reached people in need via {ngo} ({qty} meals)."
+            kind = "success"
+        elif ostatus == "accepted":
+            msg = f"{ngo} claimed '{food}' ({qty} meals) in {r['reply_minutes']:.0f} min."
+            kind = "success"
+        elif ostatus == "pending":
+            msg = f"Priority Offer #{r['escalated_rank']}: waiting on {ngo} for '{food}' ({qty} meals)."
+            kind = "info"
+        elif ostatus == "declined":
+            msg = f"{ngo} declined '{food}' — moved to next-best NGO."
+            kind = "warning"
+        elif ostatus == "ignored":
+            msg = f"No reply from {ngo} in 15 min for '{food}' — auto-escalated."
+            kind = "warning"
+        else:
+            msg = f"Offer to {ngo} for '{food}' expired."
+            kind = "warning"
+
+        events.append({"timestamp": dt, "kind": kind, "text": msg})
+
+    return events[:limit]
+
