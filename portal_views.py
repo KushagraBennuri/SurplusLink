@@ -15,6 +15,7 @@ from db import (
     NON_PERISHABLE_STORAGE_MODES,
     PICKUP_WINDOW_MINUTES,
     assign_pickup_driver,
+    broadcast_to_remaining_drivers,
     build_audit_csv,
     build_fssai_handover_certificate_html,
     build_whatsapp_dispatch_url,
@@ -31,6 +32,7 @@ from db import (
     get_volunteer_driver_statuses,
     handle_claimed_pickup_failure,
     mark_delivered,
+    opt_in_open_pickup_driver,
     plan_multi_ngo_split,
     release_pickup_driver,
     rescind_listing_by_donor,
@@ -1131,17 +1133,17 @@ def render_donor_portal(
                 needs_vol = not bool(accepted["has_vehicle"])
                 pending_drv = item.get("pending_driver_offer")
                 pending_drv_b = item.get("pending_driver_broadcasts") or []
-                if needs_vol and not item.get("assigned_driver"):
+                if not item.get("assigned_driver"):
                     if pending_drv:
                         render_callout(
-                            f"**{accepted['ngo_name']}** has no pickup vehicle. Opt-in Priority Offer #{pending_drv['escalated_rank']} "
+                            f"Opt-in Priority Offer #{pending_drv['escalated_rank']} "
                             f"is currently open to **{pending_drv['driver_name']}** (~{float(pending_drv.get('distance_km') or 0.0):.1f} km).",
                             kind="info",
                             title="Awaiting Volunteer Driver Opt-In",
                         )
                     elif pending_drv_b:
                         render_callout(
-                            f"**{accepted['ngo_name']}** has no pickup vehicle. Pickup offer is broadcast to **{len(pending_drv_b)}** eligible volunteer driver(s).",
+                            f"Pickup offer is broadcast to **{len(pending_drv_b)}** eligible volunteer driver(s).",
                             kind="warn",
                             title="Broadcast Volunteer Driver Pool",
                         )
@@ -1151,7 +1153,7 @@ def render_donor_portal(
                 elif needs_vol:
                     vol_opts = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
                 else:
-                    vol_opts = ["NGO Own Vehicle"]
+                    vol_opts = ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"]
 
                 t_col, pin_col = st.columns([2, 1])
                 chosen_driver = t_col.selectbox(
@@ -1179,28 +1181,35 @@ def render_donor_portal(
 
                 d_col1, d_col2 = st.columns(2)
                 if d_col1.button("Verify PIN & Confirm Pickup Delivered", key=f"donor_deliver_{lid}", type="primary", use_container_width=True):
-                    try:
-                        p_bytes = donor_proof_photo.getvalue() if donor_proof_photo is not None else None
-                        p_name = donor_proof_photo.name if donor_proof_photo is not None else None
-                        p_mime = donor_proof_photo.type if donor_proof_photo is not None else None
-                        mark_delivered(
-                            lid,
-                            assigned_driver=chosen_driver,
-                            handover_pin=entered_pin,
-                            require_pin=True,
-                            delivery_photo_bytes=p_bytes,
-                            delivery_photo_name=p_name,
-                            delivery_photo_mime=p_mime,
-                            db_path=DEFAULT_DB_PATH,
+                    if chosen_driver == "Awaiting Volunteer Driver Accept":
+                        render_callout(
+                            "Wait for a volunteer driver to accept the offer, or switch Pickup Transport Status to 'NGO Own Vehicle' before confirming delivery.",
+                            kind="warn",
+                            title="Awaiting Volunteer Driver Opt-In",
                         )
-                        photo_note = " with verified handover photo proof" if p_bytes else ""
-                        st.session_state["last_feedback"] = (
-                            "success",
-                            f"Handover PIN verified! Batch #{lid} delivered ({chosen_driver}){photo_note} and logged in your FSSAI Delivery Log.",
-                        )
-                        st.rerun()
-                    except ValueError as exc:
-                        render_callout(str(exc), kind="danger", title="Handover Verification Error")
+                    else:
+                        try:
+                            p_bytes = donor_proof_photo.getvalue() if donor_proof_photo is not None else None
+                            p_name = donor_proof_photo.name if donor_proof_photo is not None else None
+                            p_mime = donor_proof_photo.type if donor_proof_photo is not None else None
+                            mark_delivered(
+                                lid,
+                                assigned_driver=chosen_driver,
+                                handover_pin=entered_pin,
+                                require_pin=True,
+                                delivery_photo_bytes=p_bytes,
+                                delivery_photo_name=p_name,
+                                delivery_photo_mime=p_mime,
+                                db_path=DEFAULT_DB_PATH,
+                            )
+                            photo_note = " with verified handover photo proof" if p_bytes else ""
+                            st.session_state["last_feedback"] = (
+                                "success",
+                                f"Handover PIN verified! Batch #{lid} delivered ({chosen_driver}){photo_note} and logged in your FSSAI Delivery Log.",
+                            )
+                            st.rerun()
+                        except ValueError as exc:
+                            render_callout(str(exc), kind="danger", title="Handover Verification Error")
 
                 if d_col2.button("Report NGO No-Show (Reassign Next NGO)", key=f"donor_noshow_{lid}", use_container_width=True):
                     res = handle_claimed_pickup_failure(
@@ -1641,7 +1650,7 @@ def render_ngo_portal(
                     f"Volunteer driver accepted & attached: **{pk['assigned_driver']}**. Handover PIN **{pk.get('handover_pin') or '----'}** is active for **{pk['donor_name']}**.",
                     kind="success",
                 )
-            elif needs_vol:
+            else:
                 drv_rank_res = rank_drivers_with_ml(
                     quantity=int(pk["quantity"]),
                     donor_lat=float(pk["donor_lat"]),
@@ -1654,21 +1663,25 @@ def render_ngo_portal(
                     drv_dl = datetime.fromisoformat(pending_drv["created_at"]) + timedelta(minutes=15)
                     _, drv_win = _format_window_countdown(drv_dl, now, "Ready to escalate")
                     render_callout(
-                        f"**{ngo['name']}** relies on opt-in volunteer transport. Priority Driver Offer #{pending_drv['escalated_rank']} "
-                        f"is currently waiting for **{pending_drv['driver_name']}** ({drv_win}). Only a driver who accepts is attached.",
-                        kind="warn",
+                        f"Priority Driver Offer #{pending_drv['escalated_rank']} is currently waiting for **{pending_drv['driver_name']}** ({drv_win}). Only a driver who accepts is attached.",
+                        kind="warn" if needs_vol else "info",
                         title="Awaiting Volunteer Driver Opt-In",
                     )
                 elif pending_drv_b:
                     render_callout(
-                        f"**{ngo['name']}** relies on opt-in volunteer transport. Broadcast Driver Pool is open to **{len(pending_drv_b)}** eligible volunteer driver(s).",
+                        f"Broadcast Driver Pool is open to **{len(pending_drv_b)}** eligible volunteer driver(s).",
                         kind="warn",
                         title="Broadcast Volunteer Driver Pool Open",
                     )
+                elif needs_vol:
+                    render_callout(
+                        f"**{ngo['name']}** relies on Mysuru volunteer transport. Send an opt-in offer to a ranked driver below.",
+                        kind="warn",
+                    )
                 else:
                     render_callout(
-                        f"**{ngo['name']}** relies on Mysuru volunteer transport. Send an opt-in offer to the top-ranked available driver below.",
-                        kind="warn",
+                        f"**{ngo['name']}** operates its own vehicle, or you can request an opt-in Mysuru volunteer driver below if extra transport is needed.",
+                        kind="info",
                     )
                 if drv_rank_res["ranked_drivers"]:
                     render_styled_table(
@@ -1692,7 +1705,7 @@ def render_ngo_portal(
             elif needs_vol:
                 vol_opts = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
             else:
-                vol_opts = ["NGO Own Vehicle"]
+                vol_opts = ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"]
 
             chosen_driver = st.selectbox(
                 "Pickup Transport Status",
@@ -1707,40 +1720,78 @@ def render_ngo_portal(
                 key=f"ngo_deliv_photo_{lid}",
             )
 
-            act_c1, act_c2 = st.columns(2)
-            if needs_vol and not pk.get("assigned_driver") and not pending_drv and not pending_drv_b:
-                if act_c1.button("Send Opt-In Offer to Top-Ranked Driver", key=f"ngo_offer_drv_{lid}", use_container_width=True):
-                    d_off = create_priority_driver_offer(lid, db_path=DEFAULT_DB_PATH)
+            if not pk.get("assigned_driver") and not pending_drv and not pending_drv_b and drv_rank_res["ranked_drivers"]:
+                ngo_drv_opts = ["auto"] + [str(d["username"]) for d in drv_rank_res["ranked_drivers"]]
+                ngo_drv_labels = {"auto": f"Top-Ranked Driver (#1: {drv_rank_res['ranked_drivers'][0]['name']})"}
+                for d in drv_rank_res["ranked_drivers"]:
+                    ngo_drv_labels[str(d["username"])] = (
+                        f"{d['name']} — {d['vehicle']} (Cap {d['capacity_meals']} · ~{d['distance_km']:.1f} km)"
+                    )
+                sel_ngo_drv = st.selectbox(
+                    "Choose Volunteer Driver for Opt-In Offer",
+                    options=ngo_drv_opts,
+                    format_func=lambda u: ngo_drv_labels.get(u, u),
+                    key=f"ngo_drv_pick_{lid}",
+                )
+                act_c1, act_c2 = st.columns(2)
+                if act_c1.button("Send Opt-In Offer to Selected Driver", key=f"ngo_offer_drv_{lid}", use_container_width=True):
+                    try:
+                        d_off = create_priority_driver_offer(
+                            lid,
+                            driver_username=None if sel_ngo_drv == "auto" else sel_ngo_drv,
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        st.session_state["last_feedback"] = (
+                            ("success", f"Dispatched Opt-In Driver Offer #{d_off['escalated_rank']} to **{d_off['driver_name']}**.")
+                            if d_off.get("created")
+                            else ("warn", d_off.get("reason", "No eligible driver available."))
+                        )
+                        st.rerun()
+                    except ValueError as exc:
+                        render_callout(str(exc), kind="danger")
+                if act_c2.button("Broadcast Offer to All Eligible Drivers", key=f"ngo_bcast_drv_{lid}", use_container_width=True):
+                    b_res = broadcast_to_remaining_drivers(
+                        lid,
+                        include_previously_declined=True,
+                        db_path=DEFAULT_DB_PATH,
+                    )
                     st.session_state["last_feedback"] = (
-                        ("success", f"Dispatched Priority Driver Offer #{d_off['escalated_rank']} to **{d_off['driver_name']}**.")
-                        if d_off.get("created")
-                        else ("warn", d_off.get("reason", "No eligible driver available."))
+                        ("success", f"Broadcast opt-in pickup offer to: **{', '.join(b_res['driver_names'])}**.")
+                        if b_res.get("broadcasted")
+                        else ("warn", b_res.get("reason", "No eligible drivers available."))
                     )
                     st.rerun()
 
-            if act_c2.button("Mark Collected & Delivered (Auto-Verify My PIN)", key=f"ngo_done_{lid}", type="primary", use_container_width=True):
-                try:
-                    p_bytes = ngo_proof_photo.getvalue() if ngo_proof_photo is not None else None
-                    p_name = ngo_proof_photo.name if ngo_proof_photo is not None else None
-                    p_mime = ngo_proof_photo.type if ngo_proof_photo is not None else None
-                    mark_delivered(
-                        lid,
-                        assigned_driver=chosen_driver,
-                        handover_pin=pk.get("handover_pin"),
-                        require_pin=True,
-                        delivery_photo_bytes=p_bytes,
-                        delivery_photo_name=p_name,
-                        delivery_photo_mime=p_mime,
-                        db_path=DEFAULT_DB_PATH,
+            if st.button("Mark Collected & Delivered (Auto-Verify My PIN)", key=f"ngo_done_{lid}", type="primary", use_container_width=True):
+                if chosen_driver == "Awaiting Volunteer Driver Accept":
+                    render_callout(
+                        "Wait for a volunteer driver to accept the offer, or switch Pickup Transport Status to 'NGO Own Vehicle' before marking delivered.",
+                        kind="warn",
+                        title="Awaiting Volunteer Driver Opt-In",
                     )
-                    photo_note = " with verified doorstep photo proof" if p_bytes else ""
-                    st.session_state["last_feedback"] = (
-                        "success",
-                        f"Marked **Batch #{lid}** as collected and delivered ({chosen_driver}){photo_note}.",
-                    )
-                    st.rerun()
-                except ValueError as exc:
-                    render_callout(str(exc), kind="danger", title="Delivery Proof Error")
+                else:
+                    try:
+                        p_bytes = ngo_proof_photo.getvalue() if ngo_proof_photo is not None else None
+                        p_name = ngo_proof_photo.name if ngo_proof_photo is not None else None
+                        p_mime = ngo_proof_photo.type if ngo_proof_photo is not None else None
+                        mark_delivered(
+                            lid,
+                            assigned_driver=chosen_driver,
+                            handover_pin=pk.get("handover_pin"),
+                            require_pin=True,
+                            delivery_photo_bytes=p_bytes,
+                            delivery_photo_name=p_name,
+                            delivery_photo_mime=p_mime,
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        photo_note = " with verified doorstep photo proof" if p_bytes else ""
+                        st.session_state["last_feedback"] = (
+                            "success",
+                            f"Marked **Batch #{lid}** as collected and delivered ({chosen_driver}){photo_note}.",
+                        )
+                        st.rerun()
+                    except ValueError as exc:
+                        render_callout(str(exc), kind="danger", title="Delivery Proof Error")
 
             ngo_wa_url = build_whatsapp_dispatch_url(
                 recipient_phone="",
@@ -2014,10 +2065,10 @@ def render_driver_portal(
                 )
                 if st.button(f"Accept Pickup Dispatch for Batch #{lid}", key=f"drv_accept_{lid}", type="primary"):
                     try:
-                        assign_pickup_driver(lid, driver["name"], db_path=DEFAULT_DB_PATH)
+                        opt_in_open_pickup_driver(lid, driver["name"], db_path=DEFAULT_DB_PATH)
                         st.session_state["last_feedback"] = (
                             "success",
-                            f"Assigned to **Batch #{lid}**! Your vehicle is now locked on this pickup. View your OpenStreetMap route and 4-digit Handover PIN below.",
+                            f"Accepted & locked onto **Batch #{lid}**! View your OpenStreetMap route and 4-digit Handover PIN below.",
                         )
                         _queue_nav("driver_nav_section", "My Active Pickup")
                         st.rerun()

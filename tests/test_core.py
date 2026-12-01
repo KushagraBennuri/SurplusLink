@@ -20,6 +20,7 @@ from db import (
     assign_pickup_driver,
     authenticate_user,
     authenticate_user_detailed,
+    broadcast_to_remaining_drivers,
     build_audit_csv,
     build_fssai_handover_certificate_html,
     build_whatsapp_dispatch_url,
@@ -60,6 +61,7 @@ from db import (
     handle_claimed_pickup_failure,
     init_db,
     mark_delivered,
+    opt_in_open_pickup_driver,
     plan_multi_ngo_split,
     rank_drivers_for_listing,
     rank_ngos_for_listing,
@@ -1850,6 +1852,81 @@ def test_volunteer_driver_opt_in_offers_ranking_and_escalation() -> None:
         ranked = rank_drivers_for_listing(quantity=50, donor_lat=12.322, donor_lng=76.631, db_path=db_path)
         assert ranked
         assert all("explanation" in r and "score" in r for r in ranked)
+
+        # NGO WITH its own vehicle can still send/reopen opt-in driver offers, and open-pickup opt-in closes pending offers cleanly
+        annadata = ngos["Annadata Foundation Mysuru"]
+        assert bool(annadata["has_vehicle"])
+        res2 = create_listing(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Masala Dosa & Sambar",
+            quantity=35,
+            is_veg=True,
+            safe_hours=4.0,
+            fssai_confirmed=True,
+            cooked_at=now,
+            now=now,
+            db_path=db_path,
+        )
+        lid2 = int(res2["listing_id"])
+        off2 = create_priority_offer(listing_id=lid2, ngo_id=annadata["id"], created_at=now, db_path=db_path)
+        respond_to_offer(off2["offer_id"], accepted=True, reply_minutes=2.0, now=now, db_path=db_path)
+
+        avail_drivers = [d for d in get_volunteer_driver_statuses(quantity=35, db_path=db_path) if d["eligible"]]
+        assert len(avail_drivers) >= 2
+        d_target = avail_drivers[0]
+        d_optin = avail_drivers[1]
+
+        targeted_drv = create_priority_driver_offer(
+            listing_id=lid2,
+            driver_username=d_target["username"],
+            created_at=now,
+            db_path=db_path,
+        )
+        assert targeted_drv["created"] is True
+        assert targeted_drv["driver_username"] == d_target["username"]
+
+        # Another eligible driver opts into the claimed batch directly via Available Pickups
+        opt_res = opt_in_open_pickup_driver(
+            listing_id=lid2,
+            driver_name=d_optin["name"],
+            now=now + timedelta(minutes=2),
+            db_path=db_path,
+        )
+        assert opt_res["assigned"] is True
+        with get_connection(db_path) as conn:
+            d_rows = conn.execute(
+                "SELECT driver_username, status FROM driver_offers WHERE listing_id = ?",
+                (lid2,),
+            ).fetchall()
+        by_user = {r["driver_username"]: r["status"] for r in d_rows}
+        assert by_user[d_target["username"]] == "expired"
+        assert by_user[d_optin["username"]] == "accepted"
+
+        # Broadcast with include_previously_declined=True can reopen driver pool if all prior offers closed without acceptance
+        res3 = create_listing(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Veg Fried Rice",
+            quantity=40,
+            is_veg=True,
+            safe_hours=4.0,
+            fssai_confirmed=True,
+            cooked_at=now,
+            now=now,
+            db_path=db_path,
+        )
+        lid3 = int(res3["listing_id"])
+        off3 = create_priority_offer(listing_id=lid3, ngo_id=annadata["id"], created_at=now, db_path=db_path)
+        respond_to_offer(off3["offer_id"], accepted=True, reply_minutes=2.0, now=now, db_path=db_path)
+        reopen_bcast = broadcast_to_remaining_drivers(
+            listing_id=lid3,
+            created_at=now,
+            include_previously_declined=True,
+            db_path=db_path,
+        )
+        assert reopen_bcast["broadcasted"] is True
+        assert len(reopen_bcast["driver_names"]) >= 1
 
 
 def test_bugfix_regressions_split_whatsapp_and_session_persistence() -> None:

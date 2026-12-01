@@ -3682,6 +3682,85 @@ def assign_pickup_driver(
     }
 
 
+def opt_in_open_pickup_driver(
+    listing_id: int,
+    driver_name: str,
+    now: datetime | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Attach a volunteer driver who opts into an open claimed pickup and keep driver_offers history consistent."""
+    current = now or datetime.now()
+    assign_res = assign_pickup_driver(
+        listing_id=int(listing_id),
+        driver_name=driver_name,
+        db_path=db_path,
+    )
+    statuses = get_volunteer_driver_statuses(db_path=db_path)
+    drv = next((d for d in statuses if d["name"].lower() == assign_res["driver_name"].lower()), None)
+    drv_username = str(drv["username"]) if drv else assign_res["driver_name"].lower().replace(" ", "_")
+
+    with get_connection(db_path) as conn:
+        existing = conn.execute(
+            """
+            SELECT id, created_at FROM driver_offers
+            WHERE listing_id = ? AND LOWER(driver_username) = ? AND status = 'pending'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (int(listing_id), drv_username.lower()),
+        ).fetchone()
+
+        if existing is not None:
+            try:
+                elapsed = max(
+                    0.5,
+                    min(15.0, (current - datetime.fromisoformat(existing["created_at"])).total_seconds() / 60.0),
+                )
+            except Exception:
+                elapsed = 2.0
+            conn.execute(
+                "UPDATE driver_offers SET status = 'accepted', reply_minutes = ? WHERE id = ?",
+                (round(elapsed, 1), int(existing["id"])),
+            )
+            conn.execute(
+                "UPDATE driver_offers SET status = 'expired' WHERE listing_id = ? AND id != ? AND status = 'pending'",
+                (int(listing_id), int(existing["id"])),
+            )
+        else:
+            listing = conn.execute("SELECT latitude, longitude FROM listings WHERE id = ?", (int(listing_id),)).fetchone()
+            rank_row = conn.execute(
+                "SELECT MAX(escalated_rank) AS max_rank FROM driver_offers WHERE listing_id = ?",
+                (int(listing_id),),
+            ).fetchone()
+            next_rank = int(rank_row["max_rank"] or 0) + 1 if rank_row else 1
+            dist_km = 0.0
+            if listing is not None and listing["latitude"] is not None and listing["longitude"] is not None and drv:
+                drv_lat, drv_lng = resolve_mysuru_coords(drv["area"])
+                dist_km = compute_mysuru_distance_km(listing["latitude"], listing["longitude"], drv_lat, drv_lng)
+            conn.execute(
+                "UPDATE driver_offers SET status = 'expired' WHERE listing_id = ? AND status = 'pending'",
+                (int(listing_id),),
+            )
+            conn.execute(
+                """
+                INSERT INTO driver_offers (
+                    listing_id, driver_username, driver_name, status, reply_minutes,
+                    escalated_rank, is_broadcast, distance_km, exploration_bonus, tie_break_reason, created_at
+                )
+                VALUES (?, ?, ?, 'accepted', 2.0, ?, 1, ?, 0.0, NULL, ?)
+                """,
+                (
+                    int(listing_id),
+                    drv_username,
+                    assign_res["driver_name"],
+                    next_rank,
+                    float(dist_km),
+                    current.isoformat(timespec="seconds"),
+                ),
+            )
+        conn.commit()
+    return assign_res
+
+
 def release_pickup_driver(
     listing_id: int,
     driver_name: str,
@@ -4088,6 +4167,7 @@ def create_priority_driver_offer(
 def broadcast_to_remaining_drivers(
     listing_id: int,
     created_at: datetime | str | None = None,
+    include_previously_declined: bool = False,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Open parallel pickup offers to all remaining eligible volunteer drivers."""
@@ -4107,13 +4187,18 @@ def broadcast_to_remaining_drivers(
             "SELECT MAX(escalated_rank) AS max_rank FROM driver_offers WHERE listing_id = ?",
             (int(listing_id),),
         ).fetchone()
+        excluded_statuses = (
+            "('pending', 'accepted')"
+            if include_previously_declined
+            else "('pending', 'accepted', 'declined', 'ignored', 'driver_released')"
+        )
         asked_usernames = {
             str(r["driver_username"]).lower()
             for r in conn.execute(
-                """
+                f"""
                 SELECT driver_username FROM driver_offers
                 WHERE listing_id = ?
-                  AND status IN ('pending', 'accepted', 'declined', 'ignored', 'driver_released')
+                  AND status IN {excluded_statuses}
                 """,
                 (int(listing_id),),
             ).fetchall()
@@ -4472,15 +4557,15 @@ def get_driver_portal_data(
                     l.split_label,
                     l.urgency_broadcast,
                     n.id AS ngo_id,
-                    n.name AS ngo_name,
-                    n.location AS ngo_location,
+                    COALESCE(n.name, 'Verified Mysuru NGO') AS ngo_name,
+                    COALESCE(n.location, 'Central Mysuru') AS ngo_location,
                     n.latitude AS ngo_lat,
                     n.longitude AS ngo_lng,
                     n.contact_phone AS ngo_contact_phone,
-                    n.has_vehicle AS ngo_has_vehicle
+                    COALESCE(n.has_vehicle, 0) AS ngo_has_vehicle
                 FROM listings l
-                JOIN offers o ON o.listing_id = l.id AND o.status = 'accepted'
-                JOIN ngos n ON n.id = o.ngo_id
+                LEFT JOIN offers o ON o.listing_id = l.id AND o.status = 'accepted'
+                LEFT JOIN ngos n ON n.id = o.ngo_id
                 WHERE l.status = 'claimed'
                 ORDER BY l.pickup_deadline ASC, l.id DESC
                 """
@@ -4531,9 +4616,12 @@ def get_driver_portal_data(
     oversized_available_count = 0
 
     for item in claimed_rows:
-        item["distance_km"] = compute_mysuru_distance_km(
-            item["donor_lat"], item["donor_lng"], item["ngo_lat"], item["ngo_lng"]
-        )
+        if item.get("ngo_lat") is not None and item.get("ngo_lng") is not None:
+            item["distance_km"] = compute_mysuru_distance_km(
+                item["donor_lat"], item["donor_lng"], item["ngo_lat"], item["ngo_lng"]
+            )
+        else:
+            item["distance_km"] = 0.0
         assigned = str(item.get("assigned_driver") or "").strip()
         if assigned and driver["name"].lower() in assigned.lower():
             active_pickup = item
