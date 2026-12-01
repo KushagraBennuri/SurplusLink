@@ -1632,13 +1632,13 @@ def estimate_portions_from_input(
 # 5. FREE IN-BROWSER WEB SPEECH API LIVE DICTATION (EN-IN / KN-IN / HI-IN)
 # =============================================================================
 def build_browser_voice_dictation_html(theme_mode: str = "light") -> str:
-    """Build a zero-cost Web Speech API dictation widget for English, Kannada, and Hindi (zero innerHTML)."""
+    """Build a compact Web Speech API mic bar that streams English/Kannada/Hindi speech directly into the single surplus food note input."""
     is_dark = theme_mode == "dark"
-    bg_card = "#111827" if is_dark else "#F8FAFC"
-    bg_box = "#0B1120" if is_dark else "#FFFFFF"
-    border = "#334155" if is_dark else "#CBD5E1"
-    ink = "#F8FAFC" if is_dark else "#111827"
-    muted = "#94A3B8" if is_dark else "#475569"
+    bg_card = "#111827" if is_dark else "#FFFFFF"
+    bg_box = "#172033" if is_dark else "#F8FAFC"
+    border = "#334155" if is_dark else "#C3D3B6"
+    ink = "#F8FAFC" if is_dark else "#123D24"
+    muted = "#94A3B8" if is_dark else "#4F6B59"
     accent = "#38BDF8" if is_dark else "#059669"
     accent_ink = "#0B1120" if is_dark else "#FFFFFF"
     danger = "#EF4444" if is_dark else "#DC2626"
@@ -1654,221 +1654,140 @@ def build_browser_voice_dictation_html(theme_mode: str = "light") -> str:
     margin: 0;
     padding: 0;
     background: transparent;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: 'Figtree', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     color: {ink};
   }}
-  .sl-mic-card {{
+  .sl-mic-bar {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
     background: {bg_card};
     border: 1px solid {border};
     border-radius: 10px;
-    padding: 12px;
-    transition: border-color 0.2s ease;
+    min-height: 48px;
+    transition: border-color 0.15s ease;
   }}
-  .sl-mic-card.listening {{
+  .sl-mic-bar.listening {{
     border-color: {danger};
-    box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.18);
-  }}
-  .sl-mic-top {{
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 8px;
-  }}
-  .sl-mic-title {{
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
-    color: {ink};
-  }}
-  .sl-mic-badge {{
-    font-size: 11px;
-    font-weight: 700;
-    padding: 2px 8px;
-    border-radius: 6px;
-    border: 1px solid {border};
-    background: {bg_box};
-    color: {muted};
-  }}
-  .sl-mic-badge.live {{
-    color: {danger};
-    border-color: {danger};
-  }}
-  .sl-mic-controls {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    align-items: center;
-    margin-bottom: 8px;
   }}
   .sl-mic-select {{
-    min-height: 44px;
-    padding: 0 10px;
-    border-radius: 8px;
+    height: 36px;
+    padding: 0 8px;
+    border-radius: 7px;
     border: 1px solid {border};
     background: {bg_box};
     color: {ink};
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
-    flex: 1 1 155px;
+    flex: 0 0 auto;
   }}
   .sl-mic-btn {{
-    min-height: 48px;
+    height: 36px;
     padding: 0 14px;
-    border-radius: 8px;
+    border-radius: 7px;
     border: 1px solid {accent};
     background: {accent};
     color: {accent_ink};
-    font-size: 13px;
-    font-weight: 700;
+    font-size: 12.5px;
+    font-weight: 600;
     cursor: pointer;
-    flex: 1 1 165px;
+    white-space: nowrap;
+    flex: 0 0 auto;
   }}
   .sl-mic-btn.recording {{
     background: {danger};
     border-color: {danger};
     color: #FFFFFF;
   }}
-  .sl-mic-btn-sec {{
-    min-height: 44px;
-    padding: 0 12px;
-    border-radius: 8px;
-    border: 1px solid {border};
-    background: {bg_box};
-    color: {ink};
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-  }}
-  .sl-mic-out {{
-    width: 100%;
-    min-height: 44px;
-    padding: 8px 10px;
-    border-radius: 8px;
-    border: 1px solid {border};
-    background: {bg_box};
-    color: {ink};
-    font-size: 13px;
-    line-height: 1.45;
-    margin-bottom: 8px;
-    word-break: break-word;
-  }}
-  .sl-mic-actions {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    align-items: center;
-    justify-content: space-between;
-  }}
   .sl-mic-status {{
     font-size: 12px;
     color: {muted};
-    flex: 1 1 180px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1 1 auto;
   }}
-  .sl-mic-btn-group {{
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
+  .sl-mic-status.live {{
+    color: {danger};
+    font-weight: 600;
   }}
 </style>
 </head>
 <body>
-<div class="sl-mic-card" id="mic-card">
-  <div class="sl-mic-top">
-    <span class="sl-mic-title">Free Live Browser Dictation (English / Kannada / Hindi)</span>
-    <span class="sl-mic-badge" id="mic-badge">READY</span>
-  </div>
-  <div class="sl-mic-controls">
-    <select class="sl-mic-select" id="mic-lang" aria-label="Dictation language">
-      <option value="en-IN">English (India)</option>
-      <option value="kn-IN">Kannada (ಕನ್ನಡ)</option>
-      <option value="hi-IN">Hindi (हिन्दी)</option>
-    </select>
-    <button type="button" class="sl-mic-btn" id="mic-toggle">Start Live Dictation</button>
-  </div>
-  <div class="sl-mic-out" id="mic-out">Tap Start Live Dictation and speak your surplus items, portions, and safe hours.</div>
-  <div class="sl-mic-actions">
-    <span class="sl-mic-status" id="mic-status">Works free in Chrome / Edge / Android without API quota.</span>
-    <div class="sl-mic-btn-group">
-      <button type="button" class="sl-mic-btn-sec" id="mic-send">Send to Note</button>
-      <button type="button" class="sl-mic-btn-sec" id="mic-copy">Copy</button>
-    </div>
-  </div>
+<div class="sl-mic-bar" id="mic-card" data-target="surplus food note">
+  <select class="sl-mic-select" id="mic-lang" aria-label="Dictation language">
+    <option value="en-IN">English</option>
+    <option value="kn-IN">Kannada (ಕನ್ನಡ)</option>
+    <option value="hi-IN">Hindi (हिन्दी)</option>
+  </select>
+  <button type="button" class="sl-mic-btn" id="mic-toggle">Speak</button>
+  <span class="sl-mic-status" id="mic-status">Dictate directly into the surplus food note bar</span>
 </div>
 <script>
 (function() {{
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
   const card = document.getElementById("mic-card");
-  const badge = document.getElementById("mic-badge");
   const langEl = document.getElementById("mic-lang");
   const toggleBtn = document.getElementById("mic-toggle");
-  const outEl = document.getElementById("mic-out");
   const statusEl = document.getElementById("mic-status");
-  const sendBtn = document.getElementById("mic-send");
-  const copyBtn = document.getElementById("mic-copy");
 
   let recognition = null;
   let isListening = false;
   let finalText = "";
 
-  function pushToParentTextarea(textValue) {{
-    if (!textValue) return false;
+  function findParentInput() {{
     try {{
       const pDoc = window.parent && window.parent.document;
-      if (!pDoc) return false;
-      const areas = pDoc.querySelectorAll("textarea");
-      let target = null;
-      for (let i = 0; i < areas.length; i++) {{
-        const aria = (areas[i].getAttribute("aria-label") || "").toLowerCase();
-        const ph = (areas[i].getAttribute("placeholder") || "").toLowerCase();
+      if (!pDoc) return null;
+      const fields = pDoc.querySelectorAll('textarea, input[type="text"]');
+      for (let i = 0; i < fields.length; i++) {{
+        const aria = (fields[i].getAttribute("aria-label") || "").toLowerCase();
+        const ph = (fields[i].getAttribute("placeholder") || "").toLowerCase();
         if (
           aria.indexOf("surplus food note") !== -1
           || aria.indexOf("describe surplus") !== -1
           || ph.indexOf("pulao") !== -1
+          || ph.indexOf("type or speak") !== -1
         ) {{
-          target = areas[i];
-          break;
+          return fields[i];
         }}
       }}
-      if (!target && areas.length > 0) target = areas[0];
+      return fields.length > 0 ? fields[0] : null;
+    }} catch (_err) {{
+      return null;
+    }}
+  }}
+
+  function pushToParentInput(textValue) {{
+    if (!textValue) return false;
+    try {{
+      const target = findParentInput();
       if (!target) return false;
-      const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, "value").set;
+      const proto = target.tagName === "TEXTAREA"
+        ? window.parent.HTMLTextAreaElement.prototype
+        : window.parent.HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
       setter.call(target, textValue);
       target.dispatchEvent(new Event("input", {{ bubbles: true }}));
       target.dispatchEvent(new Event("change", {{ bubbles: true }}));
-      target.focus();
       return true;
     }} catch (_err) {{
       return false;
     }}
   }}
 
-  function copyText(textValue) {{
-    if (!textValue) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {{
-      navigator.clipboard.writeText(textValue).then(function() {{
-        statusEl.textContent = "Transcript copied! Paste into the surplus description box above.";
-      }}).catch(function() {{
-        statusEl.textContent = "Select the transcript text above and paste it into the description box.";
-      }});
-    }} else {{
-      statusEl.textContent = "Select the transcript text above and paste it into the description box.";
-    }}
-  }}
-
   if (!SpeechRec) {{
-    badge.textContent = "UNSUPPORTED";
     toggleBtn.disabled = true;
-    statusEl.textContent = "Live browser dictation is unavailable in this browser. Use the audio recorder below.";
+    statusEl.textContent = "Speech recognition unavailable here; type in the bar.";
   }} else {{
     toggleBtn.addEventListener("click", function() {{
       if (isListening && recognition) {{
         recognition.stop();
         return;
       }}
-      finalText = "";
+      const existing = findParentInput();
+      finalText = existing && existing.value ? existing.value.trim() : "";
       recognition = new SpeechRec();
       recognition.lang = langEl.value || "en-IN";
       recognition.continuous = true;
@@ -1877,79 +1796,60 @@ def build_browser_voice_dictation_html(theme_mode: str = "light") -> str:
       recognition.onstart = function() {{
         isListening = true;
         card.classList.add("listening");
-        badge.classList.add("live");
-        badge.textContent = "LISTENING";
+        statusEl.classList.add("live");
         toggleBtn.classList.add("recording");
-        toggleBtn.textContent = "Stop Dictation";
-        statusEl.textContent = "Listening (" + recognition.lang + ") — speak clearly now...";
+        toggleBtn.textContent = "Stop";
+        statusEl.textContent = "Listening (" + recognition.lang + ")...";
       }};
 
       recognition.onresult = function(ev) {{
         let interim = "";
-        for (let i = ev.resultIndex; i < ev.results.length; i++) {{
+        let sessionFinal = "";
+        for (let i = 0; i < ev.results.length; i++) {{
           const chunk = ev.results[i][0].transcript;
           if (ev.results[i].isFinal) {{
-            finalText += (finalText ? " " : "") + chunk.trim();
+            sessionFinal += (sessionFinal ? " " : "") + chunk.trim();
           }} else {{
             interim += chunk;
           }}
         }}
-        const combined = (finalText + (interim ? " " + interim : "")).trim();
+        const base = finalText ? finalText + " " : "";
+        const combined = (base + sessionFinal + (interim ? " " + interim : "")).trim();
         if (combined) {{
-          outEl.textContent = combined;
+          pushToParentInput(combined);
+          statusEl.textContent = combined;
         }}
       }};
 
       recognition.onerror = function(ev) {{
-        statusEl.textContent = "Microphone status: " + (ev.error || "unavailable") + ". Check mic permission or use audio clip below.";
+        statusEl.classList.remove("live");
+        statusEl.textContent = "Mic error: " + (ev.error || "unavailable") + " — type in the bar.";
       }};
 
       recognition.onend = function() {{
         isListening = false;
         card.classList.remove("listening");
-        badge.classList.remove("live");
-        badge.textContent = finalText ? "CAPTURED" : "READY";
+        statusEl.classList.remove("live");
         toggleBtn.classList.remove("recording");
-        toggleBtn.textContent = "Start Live Dictation";
-        const captured = (finalText || outEl.textContent || "").trim();
-        if (captured && finalText) {{
-          const synced = pushToParentTextarea(captured);
-          statusEl.textContent = synced
-            ? "Sent directly to the Surplus Description box! Tap Auto-Fill Details below."
-            : "Captured! Tap Copy and paste into the Surplus Description box above.";
+        toggleBtn.textContent = "Speak";
+        const cur = findParentInput();
+        if (cur && cur.value) {{
+          statusEl.textContent = "Captured into input bar. Click Post Surplus Batch.";
+        }} else {{
+          statusEl.textContent = "Dictate directly into the surplus food note bar";
         }}
       }};
 
       try {{
         recognition.start();
       }} catch (_e) {{
-        statusEl.textContent = "Could not start browser microphone. Use the recorded voice input below.";
+        statusEl.textContent = "Could not start microphone — type in the bar.";
       }}
     }});
   }}
-
-  sendBtn.addEventListener("click", function() {{
-    const txt = (finalText || "").trim();
-    if (!txt) {{
-      statusEl.textContent = "Record a short phrase first before sending.";
-      return;
-    }}
-    const ok = pushToParentTextarea(txt);
-    statusEl.textContent = ok
-      ? "Applied to Surplus Description! Click Auto-Fill Details below."
-      : "Direct fill blocked by browser iframe policy — tap Copy and paste above.";
-  }});
-
-  copyBtn.addEventListener("click", function() {{
-    const txt = (finalText || "").trim();
-    if (!txt) {{
-      statusEl.textContent = "Record a short phrase first before copying.";
-      return;
-    }}
-    copyText(txt);
-  }});
 }})();
 </script>
 </body>
 </html>"""
+
 

@@ -211,6 +211,13 @@ const server = createServer(async (req, res) => {
 
     if (pathname === "/" || pathname === "/index.html") {
       if (serveStaticFile(res, PUBLIC_DIR, "index.html")) return;
+      const preview = await runBridge("render_preview_html", {});
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(preview.html || "");
+      return;
     } else {
       const cleanRel = pathname.replace(/^\/+/, "");
       if (serveStaticFile(res, PUBLIC_DIR, cleanRel)) return;
@@ -222,8 +229,12 @@ const server = createServer(async (req, res) => {
     }
 
     if (serveStaticFile(res, PUBLIC_DIR, "index.html")) return;
-    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("Not found");
+    const fallbackPreview = await runBridge("render_preview_html", {});
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(fallbackPreview.html || "");
   } catch (err) {
     sendJson(res, 500, { ok: false, error: err?.message || "Internal server error" });
   }

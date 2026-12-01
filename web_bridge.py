@@ -397,7 +397,488 @@ def _handle(action: str, payload: dict[str, Any]) -> dict[str, Any]:
                 new_sid = None
         return _build_bootstrap(sid=new_sid)
 
+    if action == "render_preview_html":
+        _ensure_ready()
+        return {"ok": True, "html": _build_preview_html()}
+
     return {"ok": False, "error": f"Unknown bridge action '{action}'."}
+
+
+def _build_preview_html() -> str:
+    """Render a clean, Python-generated web interface for the port-3000 bridge."""
+    return """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SurplusLink — Byte Crew</title>
+  <meta name="description" content="Closed-loop surplus cooked food redistribution platform with AI intake, ML NGO ranking, two-stage 15-minute auto-escalation and broadcast, FSSAI delivery logs, weekday forecasting, and 400-donation simulation." />
+  <meta property="og:title" content="SurplusLink — Byte Crew" />
+  <meta property="og:description" content="Closed-loop surplus cooked food redistribution platform with AI intake, ML NGO ranking, two-stage 15-minute auto-escalation and broadcast, FSSAI delivery logs, weekday forecasting, and 400-donation simulation." />
+  <link rel="manifest" href="/static/manifest.webmanifest" />
+  <style>
+    :root {
+      --bg: #FAF9F6; --surface: #FFFFFF; --surface-2: #F4F1EA;
+      --ink: #111827; --muted: #6B7280; --border: #E5E7EB;
+      --accent: #059669; --accent-ink: #FFFFFF; --accent-soft: #ECFDF5;
+      --warn: #B45309; --warn-soft: #FFFBEB; --danger: #B91C1C; --danger-soft: #FEF2F2;
+    }
+    [data-theme="dark"] {
+      --bg: #0B1117; --surface: #111827; --surface-2: #161F2C;
+      --ink: #F3F4F6; --muted: #9CA3AF; --border: #1F2937;
+      --accent: #38BDF8; --accent-ink: #082F49; --accent-soft: rgba(56,189,248,.12);
+      --warn: #FBBF24; --warn-soft: rgba(251,191,36,.12); --danger: #F87171; --danger-soft: rgba(248,113,113,.12);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); line-height: 1.45; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 18px 48px; }
+    .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+    .brand { font-size: 20px; font-weight: 800; letter-spacing: -0.02em; }
+    .brand small { font-weight: 500; font-size: 12px; color: var(--muted); margin-left: 8px; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .grid-kpi { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .kpi-lbl { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+    .kpi-val { font-size: 24px; font-weight: 800; margin-top: 4px; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-bottom: 16px; }
+    .tab-btn { background: transparent; border: 1px solid transparent; color: var(--muted); padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 14px; }
+    .tab-btn.active { background: var(--accent-soft); color: var(--accent); border-color: var(--border); }
+    button { font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); padding: 8px 14px; font-weight: 600; font-size: 13px; }
+    button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+    button:disabled { opacity: .6; cursor: not-allowed; }
+    input, select { font: inherit; background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font-size: 14px; }
+    .composer-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .composer-bar input[type="text"] { flex: 1 1 320px; font-size: 15px; padding: 11px 13px; }
+    details { margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; background: var(--surface-2); }
+    summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--ink); }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-top: 12px; }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 600; }
+    .banner { padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border); margin-bottom: 14px; font-size: 13px; background: var(--surface); }
+    .banner.ok { background: var(--accent-soft); border-color: var(--accent); }
+    .banner.warn { background: var(--warn-soft); border-color: var(--warn); }
+    .banner.err { background: var(--danger-soft); border-color: var(--danger); }
+    .list { display: grid; gap: 10px; }
+    .batch { border: 1px solid var(--border); background: var(--surface); border-radius: 12px; padding: 14px; }
+    .batch-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }
+    .batch-title { font-weight: 700; font-size: 15px; }
+    .batch-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .pin { display: inline-block; font-family: ui-monospace, monospace; font-weight: 800; padding: 3px 9px; border-radius: 6px; border: 1px dashed var(--accent); background: var(--accent-soft); color: var(--accent); }
+    .hidden { display: none !important; }
+    .muted { color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">SurplusLink <small>Byte Crew · Mysuru Food Rescue</small></div>
+      <div class="row">
+        <span id="userPill" class="muted">Not signed in</span>
+        <button id="themeBtn" type="button">Dark Mode</button>
+        <button id="signOutBtn" type="button" class="hidden">Sign Out</button>
+      </div>
+    </div>
+
+    <div id="feedback" class="banner hidden"></div>
+
+    <div id="authView" class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:12px;">
+        <div>
+          <h2 style="margin:0 0 4px;">Cooked food has hours, not days.</h2>
+          <div class="muted">Sign in to post surplus food, claim priority offers, or coordinate Mysuru pickups.</div>
+        </div>
+      </div>
+      <div class="form-grid" style="max-width:680px;">
+        <label>Role
+          <select id="loginRole">
+            <option value="admin">Admin</option>
+            <option value="donor">Donor</option>
+            <option value="ngo">NGO</option>
+            <option value="driver">Driver</option>
+          </select>
+        </label>
+        <label>Username<input id="loginUser" type="text" placeholder="Username" /></label>
+        <label>Passcode<input id="loginPass" type="password" placeholder="Passcode" /></label>
+      </div>
+      <div class="row" style="margin-top:12px;">
+        <button id="signInBtn" type="button" class="primary">Sign In</button>
+        <details style="margin:0; padding:6px 12px;">
+          <summary>Quick Demo Accounts</summary>
+          <div id="demoBtns" class="row" style="margin-top:8px;"></div>
+        </details>
+      </div>
+    </div>
+
+    <div id="kpiGrid" class="grid-kpi" style="margin-top:16px;"></div>
+
+    <div id="appView" class="hidden">
+      <div id="navTabs" class="tabs"></div>
+
+      <div id="composerSection" class="card hidden">
+        <div class="composer-bar">
+          <input id="surplusNote" type="text" aria-label="Surplus food note" placeholder="Type or speak surplus food (e.g., 50 veg pulao ready now, safe 4 hours — EN / KN / HI)" />
+          <select id="micLang" aria-label="Speech language">
+            <option value="en-IN">EN</option>
+            <option value="kn-IN">KN</option>
+            <option value="hi-IN">HI</option>
+          </select>
+          <button id="micBtn" type="button">Speak</button>
+          <button id="submitBatchBtn" type="button" class="primary">Post Surplus Batch</button>
+        </div>
+        <details>
+          <summary>Customize Details (Kitchen, Storage, Allergens, Expiry &amp; Split)</summary>
+          <div class="form-grid">
+            <label>Donor Kitchen<select id="donorSelect"></select></label>
+            <label>Pickup Area<select id="locSelect"></select></label>
+            <label>Food Category
+              <select id="perishSelect">
+                <option value="perishable">Perishable (Cooked / Fresh)</option>
+                <option value="non_perishable">Non-Perishable (Packaged / Dry)</option>
+              </select>
+            </label>
+            <label>Storage Mode<select id="storageSelect"></select></label>
+            <label>Measured Temp °C (Optional)<input id="tempInput" type="text" placeholder="e.g. 68" /></label>
+            <label>Safe Window (hours)<input id="safeHoursInput" type="number" min="1" max="72" value="4" step="0.5" /></label>
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <label style="flex-direction:row; align-items:center; gap:6px;"><input id="fssaiCheck" type="checkbox" checked /> FSSAI hygienic preparation attested</label>
+            <label style="flex-direction:row; align-items:center; gap:6px;"><input id="splitCheck" type="checkbox" checked /> Auto-split large batches (&gt;120 meals)</label>
+          </div>
+        </details>
+      </div>
+
+      <div id="queueSection" class="list" style="margin-top:14px;"></div>
+    </div>
+  </div>
+
+  <script>
+    const state = { sid: localStorage.getItem("sl_sid") || "", data: null, tab: "post", theme: localStorage.getItem("sl_theme") || "light" };
+    const $ = (id) => document.getElementById(id);
+
+    function applyTheme() {
+      document.documentElement.setAttribute("data-theme", state.theme);
+      $("themeBtn").textContent = state.theme === "dark" ? "Light Mode" : "Dark Mode";
+    }
+    $("themeBtn").addEventListener("click", () => {
+      state.theme = state.theme === "dark" ? "light" : "dark";
+      localStorage.setItem("sl_theme", state.theme);
+      applyTheme();
+    });
+    applyTheme();
+
+    function showFeedback(text, kind) {
+      const box = $("feedback");
+      if (!text) { box.className = "banner hidden"; box.textContent = ""; return; }
+      box.className = "banner " + (kind || "ok");
+      box.textContent = text;
+    }
+
+    async function api(url, method, body) {
+      const res = await fetch(url, {
+        method: method || "GET",
+        headers: body ? { "Content-Type": "application/json" } : undefined,
+        body: body ? JSON.stringify(body) : undefined
+      });
+      const json = await res.json();
+      if (!res.ok || json.ok === false) throw new Error(json.error || "Request failed");
+      return json;
+    }
+
+    function clearEl(el) {
+      while (el.firstChild) el.removeChild(el.firstChild);
+    }
+
+    function renderKpis(impact) {
+      const grid = $("kpiGrid");
+      clearEl(grid);
+      const items = [
+        ["Meals Delivered", String(impact.meals_delivered || 0), (impact.food_rescued_kg || 0).toFixed(1) + " kg rescued"],
+        ["CO2e Avoided", (impact.co2e_avoided_kg || 0).toFixed(1) + " kg", "FAO 2.5 kg/kg factor"],
+        ["Avg Claim Time", (impact.avg_time_to_claim_min || 0).toFixed(1) + " min", "ML + 15m escalation"],
+        ["Rescued Before Expiry", (impact.rescued_before_expiry_pct || 0).toFixed(1) + "%", String(impact.deliveries || 0) + " verified transfers"]
+      ];
+      for (const [lbl, val, sub] of items) {
+        const c = document.createElement("div");
+        c.className = "card";
+        const l = document.createElement("div"); l.className = "kpi-lbl"; l.textContent = lbl;
+        const v = document.createElement("div"); v.className = "kpi-val"; v.textContent = val;
+        const s = document.createElement("div"); s.className = "kpi-sub"; s.textContent = sub;
+        c.append(l, v, s);
+        grid.appendChild(c);
+      }
+    }
+
+    function populateOptions(d) {
+      const donorSel = $("donorSelect");
+      if (!donorSel.options.length) {
+        for (const item of d.sample_donors || []) {
+          const opt = document.createElement("option");
+          opt.value = item.name;
+          opt.textContent = item.name;
+          donorSel.appendChild(opt);
+        }
+      }
+      const locSel = $("locSelect");
+      if (!locSel.options.length) {
+        for (const loc of d.neighborhoods || []) {
+          const opt = document.createElement("option");
+          opt.value = loc;
+          opt.textContent = loc;
+          locSel.appendChild(opt);
+        }
+      }
+      const stSel = $("storageSelect");
+      if (!stSel.options.length) {
+        for (const mode of d.perishable_storage_modes || []) {
+          const opt = document.createElement("option");
+          opt.value = mode;
+          opt.textContent = mode;
+          stSel.appendChild(opt);
+        }
+      }
+      const demos = $("demoBtns");
+      clearEl(demos);
+      const roleFilter = $("loginRole").value;
+      for (const acc of (d.demo_accounts || []).filter(a => a.role === roleFilter)) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = acc.display_name + " (@" + acc.username + ")";
+        b.addEventListener("click", () => {
+          $("loginUser").value = acc.username;
+          $("loginPass").value = acc.demo_passcode || "";
+        });
+        demos.appendChild(b);
+      }
+    }
+
+    function renderBatches(d) {
+      const q = $("queueSection");
+      clearEl(q);
+      const role = d.user ? d.user.role : "admin";
+      const rows = (d.listings || []).filter(l => l.status === "open" || l.status === "claimed").slice(0, 15);
+      if (!rows.length) {
+        const empty = document.createElement("div");
+        empty.className = "card muted";
+        empty.textContent = "No active open or claimed batches right now. Use the bar above to post a batch.";
+        q.appendChild(empty);
+        return;
+      }
+      for (const b of rows) {
+        const card = document.createElement("div");
+        card.className = "batch";
+        const head = document.createElement("div");
+        head.className = "batch-head";
+        const title = document.createElement("div");
+        title.className = "batch-title";
+        title.textContent = "#" + b.id + " · " + b.food_item + " (" + b.quantity + " " + (b.is_veg ? "Veg" : "Non-Veg") + ")";
+        const right = document.createElement("div");
+        right.className = "row";
+        if (b.handover_pin) {
+          const pin = document.createElement("span");
+          pin.className = "pin";
+          pin.textContent = "PIN " + b.handover_pin;
+          right.appendChild(pin);
+        }
+        head.append(title, right);
+        const meta = document.createElement("div");
+        meta.className = "batch-meta";
+        meta.textContent = b.donor_name + " (" + b.location + ") · Status: " + b.status.toUpperCase() + (b.assigned_driver ? " · Transport: " + b.assigned_driver : "");
+        card.append(head, meta);
+
+        const actions = document.createElement("div");
+        actions.className = "row";
+        actions.style.marginTop = "10px";
+        if (b.status === "open" && b.pending_offer && (role === "admin" || role === "ngo")) {
+          const accBtn = document.createElement("button");
+          accBtn.className = "primary";
+          accBtn.textContent = "Accept Offer (" + b.pending_offer.ngo_name + ")";
+          accBtn.addEventListener("click", async () => {
+            try {
+              await api("/api/offers/respond", "POST", { offer_id: b.pending_offer.id, accepted: true });
+              showFeedback("Claimed batch #" + b.id + ".", "ok");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          actions.appendChild(accBtn);
+          if (role === "admin") {
+            const escBtn = document.createElement("button");
+            escBtn.textContent = "Escalate 15m Timeout";
+            escBtn.addEventListener("click", async () => {
+              try {
+                await api("/api/offers/escalate", "POST", { listing_id: b.id });
+                showFeedback("Escalated batch #" + b.id + " to next NGO.", "warn");
+                await loadBootstrap();
+              } catch (e) { showFeedback(e.message, "err"); }
+            });
+            actions.appendChild(escBtn);
+          }
+        }
+        if (b.status === "claimed" && (role === "admin" || role === "donor" || role === "driver" || role === "ngo")) {
+          const pinIn = document.createElement("input");
+          pinIn.type = "text";
+          pinIn.maxLength = 4;
+          pinIn.placeholder = "4-digit PIN";
+          pinIn.style.width = "110px";
+          const delBtn = document.createElement("button");
+          delBtn.className = "primary";
+          delBtn.textContent = "Confirm Delivered";
+          delBtn.addEventListener("click", async () => {
+            try {
+              await api("/api/listings/deliver", "POST", {
+                listing_id: b.id,
+                handover_pin: pinIn.value.trim(),
+                assigned_driver: b.assigned_driver || "NGO Own Vehicle",
+                require_pin: true
+              });
+              showFeedback("Verified Handover PIN and marked batch #" + b.id + " delivered!", "ok");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          actions.append(pinIn, delBtn);
+        }
+        if (actions.childNodes.length) card.appendChild(actions);
+        q.appendChild(card);
+      }
+    }
+
+    function renderApp() {
+      const d = state.data;
+      if (!d) return;
+      renderKpis(d.impact || {});
+      populateOptions(d);
+      const signedIn = Boolean(d.user);
+      $("authView").classList.toggle("hidden", signedIn);
+      $("appView").classList.toggle("hidden", !signedIn);
+      $("signOutBtn").classList.toggle("hidden", !signedIn);
+      $("userPill").textContent = signedIn ? d.user.display_name + " (" + d.user.role.toUpperCase() + ")" : "Not signed in";
+      if (!signedIn) return;
+
+      const tabs = $("navTabs");
+      clearEl(tabs);
+      const role = d.user.role;
+      const tabDefs = role === "admin" || role === "donor"
+        ? [["post", "Post Surplus & Active Queue"], ["queue", "Active Dispatches"]]
+        : [["queue", "Active Offers & Pickups"]];
+      if (!tabDefs.some(t => t[0] === state.tab)) state.tab = tabDefs[0][0];
+      for (const [id, label] of tabDefs) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "tab-btn" + (state.tab === id ? " active" : "");
+        b.textContent = label;
+        b.addEventListener("click", () => { state.tab = id; renderApp(); });
+        tabs.appendChild(b);
+      }
+      $("composerSection").classList.toggle("hidden", state.tab !== "post");
+      renderBatches(d);
+    }
+
+    async function loadBootstrap() {
+      const q = state.sid ? "?sid=" + encodeURIComponent(state.sid) : "";
+      const data = await api("/api/bootstrap" + q);
+      state.data = data;
+      if (!data.user && state.sid) {
+        state.sid = "";
+        localStorage.removeItem("sl_sid");
+      }
+      renderApp();
+    }
+
+    $("loginRole").addEventListener("change", () => state.data && populateOptions(state.data));
+    $("signInBtn").addEventListener("click", async () => {
+      try {
+        const data = await api("/api/login", "POST", {
+          role: $("loginRole").value,
+          username: $("loginUser").value.trim(),
+          passcode: $("loginPass").value
+        });
+        state.sid = data.sid || "";
+        localStorage.setItem("sl_sid", state.sid);
+        state.data = data;
+        showFeedback("Signed in as " + data.user.display_name + ".", "ok");
+        renderApp();
+      } catch (e) { showFeedback(e.message, "err"); }
+    });
+
+    $("signOutBtn").addEventListener("click", async () => {
+      try {
+        await api("/api/logout", "POST", { sid: state.sid });
+      } catch {}
+      state.sid = "";
+      localStorage.removeItem("sl_sid");
+      showFeedback("Signed out.", "ok");
+      await loadBootstrap();
+    });
+
+    $("submitBatchBtn").addEventListener("click", async () => {
+      const note = $("surplusNote").value.trim();
+      if (!note) { showFeedback("Type or speak surplus food details first.", "warn"); return; }
+      $("submitBatchBtn").disabled = true;
+      try {
+        const parsedRes = await api("/api/intake/parse", "POST", {
+          sentence: note,
+          storage_mode: $("storageSelect").value
+        });
+        if (!parsedRes.validation.is_valid) {
+          showFeedback(parsedRes.validation.reason || "Please enter a valid dish name.", "err");
+          return;
+        }
+        const p = parsedRes.parsed;
+        const postRes = await api("/api/surplus", "POST", {
+          donor_name: $("donorSelect").value,
+          location: $("locSelect").value,
+          food_item: p.food_name || note,
+          quantity: p.quantity || 50,
+          is_veg: p.is_veg !== false,
+          safe_hours: Number($("safeHoursInput").value || p.safe_hours || 4),
+          perishability_type: p.perishability_type || $("perishSelect").value,
+          storage_mode: $("storageSelect").value,
+          temperature_c: $("tempInput").value.trim() || null,
+          fssai_confirmed: $("fssaiCheck").checked,
+          allergens: p.allergens || [],
+          allergen_notes: p.allergen_notes || "",
+          auto_split: $("splitCheck").checked
+        });
+        if (!postRes.result.accepted) {
+          showFeedback(postRes.result.reason || "Safety gate refused listing.", "err");
+          return;
+        }
+        $("surplusNote").value = "";
+        showFeedback("Posted batch #" + postRes.result.primary_listing_id + " and dispatched priority match.", "ok");
+        await loadBootstrap();
+      } catch (e) {
+        showFeedback(e.message, "err");
+      } finally {
+        $("submitBatchBtn").disabled = false;
+      }
+    });
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let rec = null;
+    $("micBtn").addEventListener("click", () => {
+      if (!SpeechRecognition) {
+        showFeedback("Voice dictation needs Chrome/Edge; type directly in the input bar.", "warn");
+        return;
+      }
+      if (rec) { rec.stop(); return; }
+      rec = new SpeechRecognition();
+      rec.lang = $("micLang").value;
+      rec.interimResults = true;
+      $("micBtn").textContent = "Stop";
+      const base = $("surplusNote").value.trim();
+      rec.onresult = (ev) => {
+        let txt = "";
+        for (let i = 0; i < ev.results.length; i++) txt += ev.results[i][0].transcript + " ";
+        $("surplusNote").value = (base ? base + " " : "") + txt.trim();
+      };
+      rec.onend = () => { rec = null; $("micBtn").textContent = "Speak"; };
+      rec.onerror = () => { rec = null; $("micBtn").textContent = "Speak"; };
+      rec.start();
+    });
+
+    loadBootstrap().catch(e => showFeedback(e.message, "err"));
+  </script>
+</body>
+</html>"""
 
 
 def main() -> int:

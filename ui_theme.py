@@ -1075,6 +1075,72 @@ def inject_theme_css(mode: str) -> None:
         font-weight: 700 !important;
         color: var(--sl-accent-hi) !important;
       }}
+      /* Clean Tabs & Popovers for Progressive Disclosure */
+      [data-baseweb="tab-list"] {{
+        gap: 0.4rem !important;
+        border-bottom: 1px solid var(--sl-border) !important;
+        padding-bottom: 0.25rem !important;
+        margin-bottom: 1rem !important;
+      }}
+      [data-baseweb="tab"] {{
+        background: transparent !important;
+        color: var(--sl-ink-secondary) !important;
+        border-radius: 8px !important;
+        padding: 0.45rem 0.9rem !important;
+        font-weight: 600 !important;
+        font-size: 0.88rem !important;
+      }}
+      [data-baseweb="tab"][aria-selected="true"] {{
+        background: var(--sl-elevated) !important;
+        color: var(--sl-accent-hi) !important;
+      }}
+      [data-baseweb="tab-highlight"] {{
+        background-color: var(--sl-accent-hi) !important;
+      }}
+      [data-testid="stPopover"] button {{
+        border-radius: 10px !important;
+      }}
+
+      /* Compact Batch Card Summary Strip */
+      .sl-batch-card {{
+        background: var(--sl-surface);
+        border: 1px solid var(--sl-border);
+        border-radius: 14px;
+        padding: 0.95rem 1.15rem;
+        margin-bottom: 0.65rem;
+      }}
+      .sl-batch-top {{
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.65rem;
+      }}
+      .sl-batch-title {{
+        font-family: var(--sl-font-display);
+        font-size: 1.08rem;
+        font-weight: 700;
+        color: var(--sl-ink);
+      }}
+      .sl-batch-meta {{
+        font-size: 0.83rem;
+        color: var(--sl-ink-secondary);
+        margin-top: 0.28rem;
+        line-height: 1.45;
+      }}
+      .sl-pin-box {{
+        font-family: var(--sl-font-mono);
+        font-variant-numeric: tabular-nums;
+        font-size: 0.92rem;
+        font-weight: 700;
+        padding: 0.28rem 0.7rem;
+        border-radius: 8px;
+        background: var(--sl-pill-ok-bg);
+        color: var(--sl-pill-ok-ink);
+        border: 1px solid var(--sl-border-strong);
+        white-space: nowrap;
+      }}
+
       @media (max-width: 768px) {{
         [data-testid="stHorizontalBlock"]:has(.sl-hero-marker) {{
           border-radius: 56px var(--sl-radius-card) 56px var(--sl-radius-card);
@@ -1515,12 +1581,40 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
     components.html(widget_html, height=132, scrolling=False)
 
 
+def render_batch_card_header(
+    title: str,
+    meta_lines: list[str],
+    pin_code: str | None = None,
+    right_label: str | None = None,
+) -> None:
+    """Render a scannable single-elevation batch summary card without nested KPI walls."""
+    badge_html = ""
+    if pin_code:
+        badge_html = f'<div class="sl-pin-box">PIN {html.escape(str(pin_code))}</div>'
+    elif right_label:
+        badge_html = f'<div class="sl-pin-box">{html.escape(str(right_label))}</div>'
+    meta_html = "".join(
+        f'<div class="sl-batch-meta">{html.escape(line)}</div>' for line in meta_lines if line
+    )
+    st.markdown(
+        '<div class="sl-batch-card">'
+        '<div class="sl-batch-top">'
+        f'<div class="sl-batch-title">{html.escape(title)}</div>'
+        f"{badge_html}"
+        "</div>"
+        f"{meta_html}"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+
 def render_browser_voice_dictation_widget(theme_mode: str = "light") -> None:
-    """Render the zero-cost in-browser Web Speech API live dictation control (English, Kannada, Hindi)."""
+    """Render the compact in-browser Web Speech API live dictation control (English, Kannada, Hindi)."""
     import streamlit.components.v1 as components
     from intake_ai import build_browser_voice_dictation_html
 
     widget_html = build_browser_voice_dictation_html(theme_mode=theme_mode)
-    components.html(widget_html, height=204, scrolling=False)
+    components.html(widget_html, height=58, scrolling=False)
+
 
 

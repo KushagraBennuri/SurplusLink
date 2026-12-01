@@ -9,10 +9,12 @@ tracking, zero-flicker bound sidebar widgets, and live ML + 400-donation proof.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import html
 import importlib
 import inspect
+from typing import Any, Iterator
 
 import pandas as pd
 import streamlit as st
@@ -328,6 +330,17 @@ def _apply_pending_nav_update() -> None:
 
 def _queue_nav(state_key: str, target_section: str) -> None:
     st.session_state["pending_nav_update"] = (state_key, target_section)
+
+
+@contextmanager
+def _admin_action_panel(label: str) -> Iterator[Any]:
+    """Use st.popover when available, falling back cleanly to st.expander."""
+    if hasattr(st, "popover"):
+        with st.popover(label, use_container_width=True) as panel:
+            yield panel
+    else:
+        with st.expander(label, expanded=False) as panel:
+            yield panel
 
 
 def _on_zone_change() -> None:
@@ -797,39 +810,38 @@ def _render_login_screen() -> None:
             except ValueError as exc:
                 render_callout(str(exc), kind="danger", title="Registration Error")
 
-    # ---- Quick demo sign-in (same autofill buttons and keys) ----
-    demo_accounts = []
+    # ---- Quick demo sign-in tucked neatly inside a popover/drawer ----
     if auth_mode == "Sign In":
-        st.markdown('<div class="sl-section-title">Quick demo sign-in</div>', unsafe_allow_html=True)
         demo_accounts = get_demo_accounts(role=selected_role, db_path=DEFAULT_DB_PATH)
-        st.caption(
-            f"Choose a {role_display[selected_role]} demo account to fill in its username and passcode, then press Sign In."
-        )
-        if not demo_accounts:
-            st.caption("No demo accounts for this role. Use Reset Demo Data in the sidebar.")
-
-    demo_cols = st.columns(2)
-    for acc_idx, acc in enumerate(demo_accounts[:6]):
-        tag = ""
-        if acc["role"] == "ngo":
-            v_status = str(acc.get("verification_status", "verified")).title()
-            tag = f" · {v_status}"
-        elif acc["role"] == "driver":
-            drv_info = next(
-                (d for d in get_volunteer_driver_statuses(db_path=DEFAULT_DB_PATH) if d["name"] == acc["entity_ref"]),
-                None,
+        with _admin_action_panel(f"Quick Demo Accounts ({role_display[selected_role]})"):
+            st.caption(
+                f"Pick a {role_display[selected_role]} demo account to fill username and passcode, then press Sign In."
             )
-            if drv_info:
-                tag = f" · Cap {drv_info['capacity_meals']} ({'Busy' if drv_info['is_busy'] else 'Available'})"
+            if not demo_accounts:
+                st.caption("No demo accounts for this role. Use Reset Demo Data in the sidebar.")
+            else:
+                demo_cols = st.columns(2)
+                for acc_idx, acc in enumerate(demo_accounts[:6]):
+                    tag = ""
+                    if acc["role"] == "ngo":
+                        v_status = str(acc.get("verification_status", "verified")).title()
+                        tag = f" · {v_status}"
+                    elif acc["role"] == "driver":
+                        drv_info = next(
+                            (d for d in get_volunteer_driver_statuses(db_path=DEFAULT_DB_PATH) if d["name"] == acc["entity_ref"]),
+                            None,
+                        )
+                        if drv_info:
+                            tag = f" · Cap {drv_info['capacity_meals']} ({'Busy' if drv_info['is_busy'] else 'Available'})"
 
-        btn_text = f"Autofill: {acc['display_name']} (@{acc['username']}){tag}"
-        demo_cols[acc_idx % 2].button(
-            btn_text,
-            key=f"autofill_{acc['role']}_{acc['username']}",
-            use_container_width=True,
-            on_click=_autofill_demo_account,
-            args=(acc["role"], acc["username"], acc["display_name"]),
-        )
+                    btn_text = f"Autofill: {acc['display_name']} (@{acc['username']}){tag}"
+                    demo_cols[acc_idx % 2].button(
+                        btn_text,
+                        key=f"autofill_{acc['role']}_{acc['username']}",
+                        use_container_width=True,
+                        on_click=_autofill_demo_account,
+                        args=(acc["role"], acc["username"], acc["display_name"]),
+                    )
 
     st.markdown("---")
     impact = get_impact_summary(db_path=DEFAULT_DB_PATH)
@@ -1062,9 +1074,12 @@ if current_section == "Overview & Map":
     impact = get_impact_summary(db_path=DEFAULT_DB_PATH)
     render_kpi_grid(
         [
-            {"label": "Meals Delivered", "value": f"{impact['meals_delivered']:,}", "sub": "Claimed & confirmed"},
-            {"label": "Food Rescued", "value": f"{impact['food_rescued_kg']:,.1f} kg", "sub": "0.4 kg per meal"},
-            {"label": "CO2e Avoided", "value": f"{impact['co2e_avoided_kg']:,.1f} kg", "sub": "2.5 kg CO2e per kg (FAO)"},
+            {
+                "label": "Meals Delivered",
+                "value": f"{impact['meals_delivered']:,}",
+                "sub": f"{impact['food_rescued_kg']:,.1f} kg · {impact['deliveries']:,} transfers",
+            },
+            {"label": "CO2e Avoided", "value": f"{impact['co2e_avoided_kg']:,.1f} kg", "sub": "FAO 2.5 kg / kg factor"},
             {
                 "label": "Avg Time to Claim",
                 "value": f"{impact['avg_time_to_claim_min']:.1f} min",
@@ -1072,17 +1087,12 @@ if current_section == "Overview & Map":
                 "tone": "positive" if impact["avg_time_to_claim_min"] <= 15.0 else "warn",
                 "highlight": True,
             },
-        ]
-    )
-    render_kpi_grid(
-        [
             {
-                "label": "Collected Before Expiry",
+                "label": "Rescued Before Expiry",
                 "value": f"{impact['rescued_before_expiry_pct']:.1f}%",
                 "sub": "Of resolved batches",
                 "tone": "positive" if impact["rescued_before_expiry_pct"] >= 85.0 else "warn",
             },
-            {"label": "Confirmed Deliveries", "value": f"{impact['deliveries']:,}", "sub": "Audited transfers"},
         ]
     )
 
@@ -1153,39 +1163,12 @@ if current_section == "Overview & Map":
         kitchens=overlay["kitchens"],
         routes=overlay["active_routes"],
         theme_mode=current_mode,
-        height_px=440,
+        height_px=430,
         focus_label=st.session_state["mysuru_zone"],
     )
 
-    action_col1, action_col2, action_col3, action_col4 = st.columns(4)
-    action_col1.button(
-        "Manage Approved NGOs",
-        type="primary",
-        use_container_width=True,
-        on_click=_queue_nav,
-        args=("nav_section", "NGO Management"),
-    )
-    action_col2.button(
-        "Post Surplus Batch",
-        use_container_width=True,
-        on_click=_queue_nav,
-        args=("nav_section", "Post Surplus"),
-    )
-    action_col3.button(
-        "Open Match & Escalate",
-        use_container_width=True,
-        on_click=_queue_nav,
-        args=("nav_section", "Match & Escalate"),
-    )
-    action_col4.button(
-        "Analytics & 400-Batch Proof",
-        use_container_width=True,
-        on_click=_queue_nav,
-        args=("nav_section", "Analytics & Proof"),
-    )
-
-    st.markdown('<div class="sl-section-title">How a batch moves</div>', unsafe_allow_html=True)
-    render_loop_strip()
+    with st.expander("How a batch moves (6-step loop)", expanded=False):
+        render_loop_strip()
 
 
 # =============================================================================
@@ -1207,86 +1190,93 @@ elif current_section == "NGO Management":
 elif current_section == "Post Surplus":
     render_page_header(
         section="Post Surplus",
-        title="Perceive & Post Surplus Food",
-        subtitle="Use one-tap Mysuru kitchen templates or multimodal OpenRouter AI intake. Non-Veg batches automatically exclude Veg-Only Mysuru NGOs.",
+        title="Post Surplus Food",
+        subtitle="Type or speak in English, Kannada, or Hindi — one input bar and one submit button for intake, safety checks, and Mysuru NGO matching.",
         context_text=header_ctx,
         breadcrumb_prefix="SurplusLink · Admin",
     )
 
-    st.markdown('<div class="sl-section-title">One-Tap Repeat Donations (Mysuru)</div>', unsafe_allow_html=True)
-    r1, r2, r3 = st.columns(3)
-    quick_result: tuple[bool, str] | None = None
-    if r1.button("Gokulam Grand · 60 Veg Pulao", use_container_width=True):
-        ok, msg, _ = _post_and_match_now(
-            "Gokulam Grand Banquet",
-            "Gokulam 3rd Stage, Mysuru",
-            "Vegetable Pulao & Kurma",
-            60,
-            True,
-            4.0,
-            allergens=["Dairy / Milk", "Tree Nuts"],
+    if st.session_state.get("admin_gate_test_msg"):
+        render_callout(
+            st.session_state["admin_gate_test_msg"],
+            kind="danger",
+            title="FSSAI Safety Gate Triggered",
         )
-        quick_result = (ok, msg)
-    if r2.button("Vijayanagar Courtyard · 55 Bisi Bele", use_container_width=True):
-        ok, msg, _ = _post_and_match_now(
-            "Vijayanagar Courtyard Kitchen",
-            "Vijayanagar 2nd Stage, Mysuru",
-            "Bisi Bele Bath",
-            55,
-            True,
-            4.0,
-            allergens=["Mustard"],
-        )
-        quick_result = (ok, msg)
-    if r3.button("Royal Pavilion · 70 Chicken Biryani (Non-Veg)", use_container_width=True):
-        ok, msg, _ = _post_and_match_now(
-            "Royal Pavilion Event Caterers",
-            "Sayyaji Rao Road, Mysuru",
-            "Chicken Biryani",
-            70,
-            False,
-            3.5,
-            allergens=["Dairy / Milk"],
-        )
-        quick_result = (ok, msg)
+        st.session_state["admin_gate_test_msg"] = None
 
-    if quick_result is not None:
-        render_callout(quick_result[1], kind="success" if quick_result[0] else "danger")
+    admin_quick_templates = [
+        {
+            "label": "Gokulam Grand · 60 Veg Pulao",
+            "kwargs": {
+                "donor_name": "Gokulam Grand Banquet",
+                "location": "Gokulam 3rd Stage, Mysuru",
+                "food_item": "Vegetable Pulao & Kurma",
+                "quantity": 60,
+                "is_veg": True,
+                "safe_hours": 4.0,
+                "allergens": ["Dairy / Milk", "Tree Nuts"],
+            },
+        },
+        {
+            "label": "Vijayanagar Courtyard · 55 Bisi Bele",
+            "kwargs": {
+                "donor_name": "Vijayanagar Courtyard Kitchen",
+                "location": "Vijayanagar 2nd Stage, Mysuru",
+                "food_item": "Bisi Bele Bath",
+                "quantity": 55,
+                "is_veg": True,
+                "safe_hours": 4.0,
+                "allergens": ["Mustard"],
+            },
+        },
+        {
+            "label": "Royal Pavilion · 70 Chicken Biryani",
+            "kwargs": {
+                "donor_name": "Royal Pavilion Event Caterers",
+                "location": "Sayyaji Rao Road, Mysuru",
+                "food_item": "Chicken Biryani",
+                "quantity": 70,
+                "is_veg": False,
+                "safe_hours": 3.5,
+                "allergens": ["Dairy / Milk"],
+            },
+        },
+    ]
 
-    st.markdown("---")
-    st.markdown('<div class="sl-section-title">Quick Safety Gate Verification Tests</div>', unsafe_allow_html=True)
-    tg1, tg2 = st.columns(2)
-    if tg1.button("Test Gate: 32°C Danger Zone (Refused)", use_container_width=True):
-        temp_res = create_listing(
-            donor_name="Vinoba Road Residency Banquet",
-            location="Vinoba Road, Mysuru",
-            food_item="Sambar Rice (Lukewarm 32°C)",
-            quantity=35,
-            is_veg=True,
-            safe_hours=4.0,
-            fssai_confirmed=True,
-            storage_mode="Hot Held (>60°C)",
-            temperature_c=32.0,
-            db_path=DEFAULT_DB_PATH,
-        )
-        render_callout(temp_res["reason"], kind="danger", title="FSSAI Temperature Gate Triggered")
-    if tg2.button("Test Gate: Expired Cooked Batch (Refused)", use_container_width=True):
-        now = datetime.now()
-        expired_res = create_listing(
-            donor_name="Vinoba Road Residency Banquet",
-            location="Vinoba Road, Mysuru",
-            food_item="Curd Rice (Cooked 6h ago)",
-            quantity=35,
-            is_veg=True,
-            cooked_at=now - timedelta(hours=6),
-            safe_hours=4.0,
-            fssai_confirmed=True,
-            now=now,
-            db_path=DEFAULT_DB_PATH,
-        )
-        render_callout(expired_res["reason"], kind="danger", title="Safety Gate Triggered")
+    def _render_admin_gate_tests() -> None:
+        st.caption("Safety gate verification tests:")
+        if st.button("Test Gate: 32°C Danger Zone (Refused)", use_container_width=True, key="admin_gate_temp"):
+            temp_res = create_listing(
+                donor_name="Vinoba Road Residency Banquet",
+                location="Vinoba Road, Mysuru",
+                food_item="Sambar Rice (Lukewarm 32°C)",
+                quantity=35,
+                is_veg=True,
+                safe_hours=4.0,
+                fssai_confirmed=True,
+                storage_mode="Hot Held (>60°C)",
+                temperature_c=32.0,
+                db_path=DEFAULT_DB_PATH,
+            )
+            st.session_state["admin_gate_test_msg"] = temp_res["reason"]
+            st.rerun()
+        if st.button("Test Gate: Expired Batch (Refused)", use_container_width=True, key="admin_gate_exp"):
+            now_g = datetime.now()
+            expired_res = create_listing(
+                donor_name="Vinoba Road Residency Banquet",
+                location="Vinoba Road, Mysuru",
+                food_item="Curd Rice (Cooked 6h ago)",
+                quantity=35,
+                is_veg=True,
+                cooked_at=now_g - timedelta(hours=6),
+                safe_hours=4.0,
+                fssai_confirmed=True,
+                now=now_g,
+                db_path=DEFAULT_DB_PATH,
+            )
+            st.session_state["admin_gate_test_msg"] = expired_res["reason"]
+            st.rerun()
 
-    st.markdown("---")
     donor_options = [d[0] for d in SAMPLE_DONORS] + ["Other Mysuru Commercial Kitchen"]
     render_surplus_composer(
         prefix="admin_cmp",
@@ -1298,6 +1288,8 @@ elif current_section == "Post Surplus":
         redirect_nav_key="nav_section",
         redirect_section="Match & Escalate",
         theme_mode=current_mode,
+        quick_templates=admin_quick_templates,
+        extra_admin_tests_fn=_render_admin_gate_tests,
     )
 
 
@@ -1485,204 +1477,77 @@ elif current_section == "Match & Escalate":
         else "perishable"
     )
 
-    # Configurable UCB Cold-Start Exploration weight
-    ucb_col1, ucb_col2 = st.columns([2.2, 1])
-    current_alpha = get_cold_start_alpha(db_path=DEFAULT_DB_PATH)
-    chosen_alpha = ucb_col1.slider(
-        "UCB Cold-Start Exploration Weight (alpha for newly verified NGOs with < 3 decided offers)",
-        min_value=0.0,
-        max_value=0.25,
-        value=float(current_alpha),
-        step=0.01,
-        key="admin_ucb_alpha_slider",
-    )
-    if abs(float(chosen_alpha) - float(current_alpha)) >= 0.005:
-        set_cold_start_alpha(float(chosen_alpha), db_path=DEFAULT_DB_PATH)
-    ucb_col2.caption(
-        "Deterministic 4-tier tie-breaker activates automatically when top scores are within 0.02."
+    tab_ngo, tab_driver, tab_handover = st.tabs(
+        ["NGO Matching & Escalation", "Volunteer Driver Opt-In", "Handover, Map & Overrides"]
     )
 
-    ml_result = rank_ngos_with_ml(
-        quantity=preview_qty,
-        weekday=selected_listing["weekday"] if selected_listing else None,
-        hour_of_day=cooked_dt.hour,
-        max_distance_km=current_radius,
-        is_veg=preview_is_veg,
-        donor_lat=preview_lat,
-        donor_lng=preview_lng,
-        perishability_type=preview_perish,
-        cold_start_alpha=float(chosen_alpha),
-        db_path=DEFAULT_DB_PATH,
-    )
-
-    render_callout(ml_result["why_summary"], kind="info", title="ML Ranking, UCB Fairness & Tie-Breaker Rationale")
-
-    ranked_rows = ml_result["ranked_ngos"]
-    if ranked_rows:
-        display_df = pd.DataFrame(
-            [
-                {
-                    "Rank": idx + 1,
-                    "NGO Name": r["name"],
-                    "Road Distance (km)": r["distance_km"],
-                    "Capacity": r["capacity"],
-                    "24h Load / Cap": r.get("daily_load_label", f"{r.get('daily_load_meals', 0)} / {r.get('daily_cap_meals', 120)}"),
-                    "Dietary Policy": r["dietary_policy"],
-                    "Transport": r["vehicle_label"],
-                    "Predicted Acceptance (%)": r["predicted_acceptance_pct"],
-                    "Typical Reply (min)": r["smoothed_wait_minutes"],
-                    "UCB / Fairness": r.get("fairness_note", "Standard"),
-                    "Tie-Breaker": r.get("tie_break_reason") or "—",
-                    "Score": r["score"],
-                }
-                for idx, r in enumerate(ranked_rows)
-            ]
+    with tab_ngo:
+        ucb_col1, ucb_col2 = st.columns([2.2, 1])
+        current_alpha = get_cold_start_alpha(db_path=DEFAULT_DB_PATH)
+        chosen_alpha = ucb_col1.slider(
+            "UCB Cold-Start Exploration Weight (alpha for newly verified NGOs with < 3 decided offers)",
+            min_value=0.0,
+            max_value=0.25,
+            value=float(current_alpha),
+            step=0.01,
+            key="admin_ucb_alpha_slider",
         )
-        render_styled_table(display_df)
+        if abs(float(chosen_alpha) - float(current_alpha)) >= 0.005:
+            set_cold_start_alpha(float(chosen_alpha), db_path=DEFAULT_DB_PATH)
+        ucb_col2.caption(
+            "Deterministic 4-tier tie-breaker activates automatically when top scores are within 0.02."
+        )
 
-    # Interactive OpenStreetMap preview for this batch's Donor <-> NGO coverage & active routes
-    if selected_listing is not None:
-        overlay = get_map_overlay_data(db_path=DEFAULT_DB_PATH)
-        listing_routes = [r for r in overlay["active_routes"] if r["listing_id"] == int(selected_listing["id"])]
-        with st.expander("OpenStreetMap Coverage & Route View for Selected Batch", expanded=True):
-            render_mysuru_osm_map(
-                center_lat=preview_lat,
-                center_lng=preview_lng,
-                radius_km=current_radius,
-                ngos=overlay["ngos"],
-                kitchens=[
+        ml_result = rank_ngos_with_ml(
+            quantity=preview_qty,
+            weekday=selected_listing["weekday"] if selected_listing else None,
+            hour_of_day=cooked_dt.hour,
+            max_distance_km=current_radius,
+            is_veg=preview_is_veg,
+            donor_lat=preview_lat,
+            donor_lng=preview_lng,
+            perishability_type=preview_perish,
+            cold_start_alpha=float(chosen_alpha),
+            db_path=DEFAULT_DB_PATH,
+        )
+
+        render_callout(ml_result["why_summary"], kind="info", title="ML Ranking, UCB Fairness & Tie-Breaker Rationale")
+
+        ranked_rows = ml_result["ranked_ngos"]
+        if ranked_rows:
+            display_df = pd.DataFrame(
+                [
                     {
-                        "name": selected_listing["donor_name"],
-                        "location": selected_listing["location"],
-                        "latitude": preview_lat,
-                        "longitude": preview_lng,
-                        "active_count": 1,
-                        "delivered_meals": 0,
+                        "Rank": idx + 1,
+                        "NGO Name": r["name"],
+                        "Road Distance (km)": r["distance_km"],
+                        "Capacity": r["capacity"],
+                        "24h Load / Cap": r.get("daily_load_label", f"{r.get('daily_load_meals', 0)} / {r.get('daily_cap_meals', 120)}"),
+                        "Dietary Policy": r["dietary_policy"],
+                        "Transport": r["vehicle_label"],
+                        "Predicted Acceptance (%)": r["predicted_acceptance_pct"],
+                        "Typical Reply (min)": r["smoothed_wait_minutes"],
+                        "UCB / Fairness": r.get("fairness_note", "Standard"),
+                        "Tie-Breaker": r.get("tie_break_reason") or "—",
+                        "Score": r["score"],
                     }
-                ],
-                routes=listing_routes,
-                theme_mode=current_mode,
-                height_px=340,
-                focus_label=f"{selected_listing['donor_name']} ({selected_listing['location']})",
+                    for idx, r in enumerate(ranked_rows)
+                ]
             )
+            render_styled_table(display_df)
 
-        if selected_listing["status"] == "open" and pending_priority is not None:
-            st.markdown(
-                f'<div class="sl-section-title">Priority Offer #{pending_priority["escalated_rank"]} · {pending_priority["ngo_name"]} (~{pending_priority["distance_km"]:.1f} km · Awaiting Reply)</div>',
-                unsafe_allow_html=True,
-            )
-            b1, b2, b3 = st.columns(3)
-            if b1.button("Simulate NGO Accept", type="primary", use_container_width=True):
-                acc_res = respond_to_offer(
-                    offer_id=int(pending_priority["id"]),
-                    accepted=True,
-                    reply_minutes=4.5,
-                    outcome="accepted",
-                    db_path=DEFAULT_DB_PATH,
+        if selected_listing is not None:
+            if selected_listing["status"] == "open" and pending_priority is not None:
+                st.markdown(
+                    f'<div class="sl-section-title">Priority Offer #{pending_priority["escalated_rank"]} · {pending_priority["ngo_name"]} (~{pending_priority["distance_km"]:.1f} km · Awaiting Reply)</div>',
+                    unsafe_allow_html=True,
                 )
-                deadline_hm = (
-                    datetime.fromisoformat(acc_res["pickup_deadline"]).strftime("%H:%M")
-                    if acc_res.get("pickup_deadline")
-                    else ""
-                )
-                drv_offer = acc_res.get("driver_offer") or {}
-                drv_note = (
-                    f" NGO has no vehicle — sent Priority Driver Offer #{drv_offer['escalated_rank']} to **{drv_offer['driver_name']}**."
-                    if acc_res.get("ngo_needs_driver") and drv_offer.get("created")
-                    else ""
-                )
-                st.session_state["last_feedback"] = (
-                    "success",
-                    f"**{pending_priority['ngo_name']}** accepted Offer #{pending_priority['escalated_rank']}. "
-                    f"Generated Handover PIN **{acc_res.get('handover_pin', '----')}** · Pickup limit **{deadline_hm}**.{drv_note}",
-                )
-                st.rerun()
-
-            if b2.button("Simulate NGO Decline", use_container_width=True):
-                esc = escalate_offer(
-                    listing_id=int(selected_listing["id"]),
-                    timeout_minutes=3.5,
-                    max_distance_km=current_radius,
-                    mark_outcome="declined",
-                    db_path=DEFAULT_DB_PATH,
-                )
-                if esc.get("broadcasted"):
-                    joined = ", ".join(esc["ngo_names"])
-                    st.session_state["last_feedback"] = (
-                        "warn",
-                        f"**{pending_priority['ngo_name']}** declined. Escalated to **Broadcast Pool** for all remaining Mysuru NGOs in radius: {joined}.",
-                    )
-                elif esc.get("escalated"):
-                    st.session_state["last_feedback"] = (
-                        "warn",
-                        f"**{pending_priority['ngo_name']}** declined. Escalated immediately to **{esc['ngo_name']}** (Priority #{esc['escalated_rank']}).",
-                    )
-                else:
-                    st.session_state["last_feedback"] = ("danger", esc.get("reason", "No further NGOs available."))
-                st.rerun()
-
-            if b3.button("Simulate 15-Min Timeout (Escalate)", use_container_width=True):
-                esc = escalate_offer(
-                    listing_id=int(selected_listing["id"]),
-                    timeout_minutes=15.0,
-                    max_distance_km=current_radius,
-                    mark_outcome="ignored",
-                    db_path=DEFAULT_DB_PATH,
-                )
-                if esc.get("broadcasted"):
-                    joined = ", ".join(esc["ngo_names"])
-                    st.session_state["last_feedback"] = (
-                        "warn",
-                        f"**{pending_priority['ngo_name']}** did not reply within 15 min. Automatically opened **Broadcast to All Eligible NGOs**: {joined}.",
-                    )
-                elif esc.get("escalated"):
-                    st.session_state["last_feedback"] = (
-                        "warn",
-                        f"**{pending_priority['ngo_name']}** timed out (15 min). Auto-escalated to **{esc['ngo_name']}** (Priority #{esc['escalated_rank']}).",
-                    )
-                else:
-                    st.session_state["last_feedback"] = ("danger", esc.get("reason", "Escalation ended."))
-                st.rerun()
-
-            wa_admin_pend = build_whatsapp_dispatch_url(
-                recipient_phone=str(pending_priority.get("ngo_contact_phone") or ""),
-                listing_id=int(selected_listing["id"]),
-                donor_name=selected_listing["donor_name"],
-                donor_location=selected_listing["location"],
-                food_item=selected_listing["food_item"],
-                quantity=int(selected_listing["quantity"]),
-                is_veg=bool(selected_listing["is_veg"]),
-                perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
-                allergens=selected_listing.get("allergens"),
-                allergen_notes=selected_listing.get("allergen_notes"),
-                ngo_name=pending_priority["ngo_name"],
-                donor_lat=selected_listing.get("latitude"),
-                donor_lng=selected_listing.get("longitude"),
-                stage="Priority Offer",
-            )
-            render_whatsapp_link_button(
-                wa_admin_pend,
-                label=f"WhatsApp {pending_priority['ngo_name']} Priority Offer Alert (Free 1-Tap)",
-            )
-
-        elif selected_listing["status"] == "open" and pending_broadcasts:
-            st.markdown(
-                '<div class="sl-section-title">Stage 2 Broadcast Active · All Remaining Eligible Mysuru NGOs</div>',
-                unsafe_allow_html=True,
-            )
-            render_callout(
-                "Priority rounds timed out or were declined. This batch is now broadcast simultaneously to all remaining verified, diet-compatible Mysuru NGOs within the active radius.",
-                kind="warn",
-            )
-            cols = st.columns(min(3, len(pending_broadcasts)))
-            for idx, b_offer in enumerate(pending_broadcasts):
-                col = cols[idx % len(cols)]
-                btn_label = f"Claim as {b_offer['ngo_name']} (~{b_offer['distance_km']:.1f} km)"
-                if col.button(btn_label, key=f"bcast_claim_{b_offer['id']}", type="primary" if idx == 0 else "secondary", use_container_width=True):
+                b1, b2, b3 = st.columns(3)
+                if b1.button("Simulate NGO Accept", type="primary", use_container_width=True):
                     acc_res = respond_to_offer(
-                        offer_id=int(b_offer["id"]),
+                        offer_id=int(pending_priority["id"]),
                         accepted=True,
-                        reply_minutes=3.0,
+                        reply_minutes=4.5,
                         outcome="accepted",
                         db_path=DEFAULT_DB_PATH,
                     )
@@ -1699,15 +1564,145 @@ elif current_section == "Match & Escalate":
                     )
                     st.session_state["last_feedback"] = (
                         "success",
-                        f"**{b_offer['ngo_name']}** claimed from Broadcast Pool! Handover PIN: **{acc_res.get('handover_pin', '----')}** · Pickup limit **{deadline_hm}**.{drv_note}",
+                        f"**{pending_priority['ngo_name']}** accepted Offer #{pending_priority['escalated_rank']}. "
+                        f"Generated Handover PIN **{acc_res.get('handover_pin', '----')}** · Pickup limit **{deadline_hm}**.{drv_note}",
                     )
                     st.rerun()
 
-        elif selected_listing["status"] == "claimed":
-            st.markdown('<div class="sl-section-title">Volunteer Driver Opt-In Dispatch &amp; 4-Digit Handover PIN</div>', unsafe_allow_html=True)
+                if b2.button("Simulate NGO Decline", use_container_width=True):
+                    esc = escalate_offer(
+                        listing_id=int(selected_listing["id"]),
+                        timeout_minutes=3.5,
+                        max_distance_km=current_radius,
+                        mark_outcome="declined",
+                        db_path=DEFAULT_DB_PATH,
+                    )
+                    if esc.get("broadcasted"):
+                        joined = ", ".join(esc["ngo_names"])
+                        st.session_state["last_feedback"] = (
+                            "warn",
+                            f"**{pending_priority['ngo_name']}** declined. Escalated to **Broadcast Pool** for all remaining Mysuru NGOs in radius: {joined}.",
+                        )
+                    elif esc.get("escalated"):
+                        st.session_state["last_feedback"] = (
+                            "warn",
+                            f"**{pending_priority['ngo_name']}** declined. Escalated immediately to **{esc['ngo_name']}** (Priority #{esc['escalated_rank']}).",
+                        )
+                    else:
+                        st.session_state["last_feedback"] = ("danger", esc.get("reason", "No further NGOs available."))
+                    st.rerun()
+
+                if b3.button("Simulate 15-Min Timeout (Escalate)", use_container_width=True):
+                    esc = escalate_offer(
+                        listing_id=int(selected_listing["id"]),
+                        timeout_minutes=15.0,
+                        max_distance_km=current_radius,
+                        mark_outcome="ignored",
+                        db_path=DEFAULT_DB_PATH,
+                    )
+                    if esc.get("broadcasted"):
+                        joined = ", ".join(esc["ngo_names"])
+                        st.session_state["last_feedback"] = (
+                            "warn",
+                            f"**{pending_priority['ngo_name']}** did not reply within 15 min. Automatically opened **Broadcast to All Eligible NGOs**: {joined}.",
+                        )
+                    elif esc.get("escalated"):
+                        st.session_state["last_feedback"] = (
+                            "warn",
+                            f"**{pending_priority['ngo_name']}** timed out (15 min). Auto-escalated to **{esc['ngo_name']}** (Priority #{esc['escalated_rank']}).",
+                        )
+                    else:
+                        st.session_state["last_feedback"] = ("danger", esc.get("reason", "Escalation ended."))
+                    st.rerun()
+
+                wa_admin_pend = build_whatsapp_dispatch_url(
+                    recipient_phone=str(pending_priority.get("ngo_contact_phone") or ""),
+                    listing_id=int(selected_listing["id"]),
+                    donor_name=selected_listing["donor_name"],
+                    donor_location=selected_listing["location"],
+                    food_item=selected_listing["food_item"],
+                    quantity=int(selected_listing["quantity"]),
+                    is_veg=bool(selected_listing["is_veg"]),
+                    perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
+                    allergens=selected_listing.get("allergens"),
+                    allergen_notes=selected_listing.get("allergen_notes"),
+                    ngo_name=pending_priority["ngo_name"],
+                    donor_lat=selected_listing.get("latitude"),
+                    donor_lng=selected_listing.get("longitude"),
+                    stage="Priority Offer",
+                )
+                render_whatsapp_link_button(
+                    wa_admin_pend,
+                    label=f"WhatsApp {pending_priority['ngo_name']} Priority Offer Alert (Free 1-Tap)",
+                )
+
+            elif selected_listing["status"] == "open" and pending_broadcasts:
+                st.markdown(
+                    '<div class="sl-section-title">Stage 2 Broadcast Active · All Remaining Eligible Mysuru NGOs</div>',
+                    unsafe_allow_html=True,
+                )
+                render_callout(
+                    "Priority rounds timed out or were declined. This batch is now broadcast simultaneously to all remaining verified, diet-compatible Mysuru NGOs within the active radius.",
+                    kind="warn",
+                )
+                cols = st.columns(min(3, len(pending_broadcasts)))
+                for idx, b_offer in enumerate(pending_broadcasts):
+                    col = cols[idx % len(cols)]
+                    btn_label = f"Claim as {b_offer['ngo_name']} (~{b_offer['distance_km']:.1f} km)"
+                    if col.button(btn_label, key=f"bcast_claim_{b_offer['id']}", type="primary" if idx == 0 else "secondary", use_container_width=True):
+                        acc_res = respond_to_offer(
+                            offer_id=int(b_offer["id"]),
+                            accepted=True,
+                            reply_minutes=3.0,
+                            outcome="accepted",
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        deadline_hm = (
+                            datetime.fromisoformat(acc_res["pickup_deadline"]).strftime("%H:%M")
+                            if acc_res.get("pickup_deadline")
+                            else ""
+                        )
+                        drv_offer = acc_res.get("driver_offer") or {}
+                        drv_note = (
+                            f" NGO has no vehicle — sent Priority Driver Offer #{drv_offer['escalated_rank']} to **{drv_offer['driver_name']}**."
+                            if acc_res.get("ngo_needs_driver") and drv_offer.get("created")
+                            else ""
+                        )
+                        st.session_state["last_feedback"] = (
+                            "success",
+                            f"**{b_offer['ngo_name']}** claimed from Broadcast Pool! Handover PIN: **{acc_res.get('handover_pin', '----')}** · Pickup limit **{deadline_hm}**.{drv_note}",
+                        )
+                        st.rerun()
+
+            if offers_for_listing:
+                with st.expander("Offer Learning & Escalation Trail", expanded=False):
+                    trail_df = pd.DataFrame(
+                        [
+                            {
+                                "Round": "Broadcast" if o["is_broadcast"] else f"Priority #{o['escalated_rank']}",
+                                "NGO": o["ngo_name"],
+                                "Road km": o["distance_km"],
+                                "Status": o["status"].replace("_", " ").title(),
+                                "Reply (min)": f"{o['reply_minutes']:.1f}" if o["reply_minutes"] is not None else "Pending",
+                                "UCB Bonus": f"+{float(o.get('exploration_bonus') or 0.0):.3f}" if float(o.get("exploration_bonus") or 0.0) > 0 else "—",
+                                "Tie-Breaker": o.get("tie_break_reason") or "—",
+                                "Notes / Reason": o.get("cancel_reason") or "—",
+                                "Dispatched At": o["created_at"],
+                            }
+                            for o in offers_for_listing
+                        ]
+                    )
+                    render_styled_table(trail_df)
+
+    with tab_driver:
+        if selected_listing is None or selected_listing["status"] != "claimed":
+            render_callout(
+                "Volunteer driver opt-in dispatch activates once an NGO claims the selected batch under **NGO Matching & Escalation**.",
+                kind="info",
+            )
+        else:
             needs_volunteer = accepted_offer is not None and not bool(accepted_offer["has_vehicle"])
             listing_key = str(selected_listing["id"])
-
             with get_connection(DEFAULT_DB_PATH) as conn:
                 driver_offers_for_listing = [
                     dict(r)
@@ -1725,7 +1720,12 @@ elif current_section == "Match & Escalate":
             ]
 
             current_assigned = selected_listing.get("assigned_driver")
-            if not current_assigned:
+            if current_assigned:
+                render_callout(
+                    f"Volunteer transport confirmed: **{current_assigned}** is assigned to Batch #{listing_key}.",
+                    kind="success",
+                )
+            else:
                 drv_rank_res = rank_drivers_with_ml(
                     quantity=int(selected_listing["quantity"]),
                     donor_lat=preview_lat,
@@ -1904,281 +1904,273 @@ elif current_section == "Match & Escalate":
                         )
                         st.rerun()
 
-                if driver_offers_for_listing:
-                    with st.expander("Volunteer Driver Offer & Escalation Trail", expanded=False):
-                        drv_trail_df = pd.DataFrame(
-                            [
-                                {
-                                    "Round": "Broadcast" if d["is_broadcast"] else f"Priority #{d['escalated_rank']}",
-                                    "Driver": d["driver_name"],
-                                    "Road km": d["distance_km"],
-                                    "Status": str(d["status"]).replace("_", " ").title(),
-                                    "Reply (min)": f"{d['reply_minutes']:.1f}" if d["reply_minutes"] is not None else "Pending",
-                                    "Dispatched At": d["created_at"],
-                                }
-                                for d in driver_offers_for_listing
-                            ]
-                        )
-                        render_styled_table(drv_trail_df)
-
-            if current_assigned:
-                volunteer_options = [current_assigned, "NGO Own Vehicle"]
-                default_idx = 0
-            elif needs_volunteer:
-                volunteer_options = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
-                default_idx = 0
-            else:
-                volunteer_options = ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"]
-                default_idx = 0
-
-            tr_col, pin_col = st.columns([2, 1])
-            chosen_driver = tr_col.selectbox(
-                "Pickup Transport Status",
-                volunteer_options,
-                index=default_idx,
-                key=f"driver_select_{listing_key}",
-            )
-            admin_pin_in = pin_col.text_input(
-                "4-Digit Pickup Handover PIN",
-                max_chars=4,
-                placeholder="Enter batch PIN",
-                key=f"admin_pin_input_{listing_key}",
-            )
-            admin_proof_photo = st.file_uploader(
-                "Optional Doorstep Delivery Photo Proof (JPEG/PNG/WebP, max 2 MB)",
-                type=["jpg", "jpeg", "png", "webp"],
-                key=f"admin_deliv_photo_{listing_key}",
-            )
-            if selected_listing.get("handover_pin"):
-                st.caption(
-                    f"Active batch Handover PIN (held by {accepted_offer['ngo_name'] if accepted_offer else 'NGO'} / driver): "
-                    f"`{selected_listing['handover_pin']}`"
-                )
-
-            if st.button("Verify PIN & Confirm Delivered", type="primary"):
-                if chosen_driver == "Awaiting Volunteer Driver Accept":
-                    render_callout(
-                        "No volunteer driver has accepted yet. Accept/simulate a driver offer above, or switch Pickup Transport Status to 'NGO Own Vehicle'.",
-                        kind="warn",
-                        title="Awaiting Volunteer Driver Opt-In",
+            if driver_offers_for_listing:
+                with st.expander("Volunteer Driver Offer & Escalation Trail", expanded=False):
+                    drv_trail_df = pd.DataFrame(
+                        [
+                            {
+                                "Round": "Broadcast" if d["is_broadcast"] else f"Priority #{d['escalated_rank']}",
+                                "Driver": d["driver_name"],
+                                "Road km": d["distance_km"],
+                                "Status": str(d["status"]).replace("_", " ").title(),
+                                "Reply (min)": f"{d['reply_minutes']:.1f}" if d["reply_minutes"] is not None else "Pending",
+                                "Dispatched At": d["created_at"],
+                            }
+                            for d in driver_offers_for_listing
+                        ]
                     )
+                    render_styled_table(drv_trail_df)
+
+    with tab_handover:
+        if selected_listing is None:
+            render_callout("Select or create a batch to inspect its live OpenStreetMap route and handover PIN controls.", kind="info")
+        else:
+            overlay = get_map_overlay_data(db_path=DEFAULT_DB_PATH)
+            listing_routes = [r for r in overlay["active_routes"] if r["listing_id"] == int(selected_listing["id"])]
+            render_mysuru_osm_map(
+                center_lat=preview_lat,
+                center_lng=preview_lng,
+                radius_km=current_radius,
+                ngos=overlay["ngos"],
+                kitchens=[
+                    {
+                        "name": selected_listing["donor_name"],
+                        "location": selected_listing["location"],
+                        "latitude": preview_lat,
+                        "longitude": preview_lng,
+                        "active_count": 1,
+                        "delivered_meals": 0,
+                    }
+                ],
+                routes=listing_routes,
+                theme_mode=current_mode,
+                height_px=340,
+                focus_label=f"{selected_listing['donor_name']} ({selected_listing['location']})",
+            )
+
+            listing_key = str(selected_listing["id"])
+            if selected_listing["status"] == "claimed":
+                needs_volunteer = accepted_offer is not None and not bool(accepted_offer["has_vehicle"])
+                current_assigned = selected_listing.get("assigned_driver")
+                if current_assigned:
+                    volunteer_options = [current_assigned, "NGO Own Vehicle"]
+                elif needs_volunteer:
+                    volunteer_options = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
                 else:
-                    try:
-                        p_bytes = admin_proof_photo.getvalue() if admin_proof_photo is not None else None
-                        p_name = admin_proof_photo.name if admin_proof_photo is not None else None
-                        p_mime = admin_proof_photo.type if admin_proof_photo is not None else None
-                        mark_delivered(
-                            int(selected_listing["id"]),
-                            assigned_driver=chosen_driver,
-                            handover_pin=admin_pin_in,
-                            require_pin=True,
-                            delivery_photo_bytes=p_bytes,
-                            delivery_photo_name=p_name,
-                            delivery_photo_mime=p_mime,
-                            db_path=DEFAULT_DB_PATH,
-                        )
-                        photo_note = " with verified doorstep photo proof" if p_bytes else ""
-                        st.session_state["last_feedback"] = (
-                            "success",
-                            f"Handover PIN verified! Delivery confirmed ({chosen_driver}){photo_note} and permanently recorded in Donations Log.",
-                        )
-                        st.rerun()
-                    except ValueError as exc:
-                        render_callout(str(exc), kind="danger", title="Handover Verification Error")
+                    volunteer_options = ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"]
 
-            if accepted_offer is not None:
-                wa_admin_claimed = build_whatsapp_dispatch_url(
-                    recipient_phone=str(accepted_offer.get("ngo_contact_phone") or ""),
-                    listing_id=int(selected_listing["id"]),
-                    donor_name=selected_listing["donor_name"],
-                    donor_location=selected_listing["location"],
-                    food_item=selected_listing["food_item"],
-                    quantity=int(selected_listing["quantity"]),
-                    is_veg=bool(selected_listing["is_veg"]),
-                    perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
-                    allergens=selected_listing.get("allergens"),
-                    allergen_notes=selected_listing.get("allergen_notes"),
-                    ngo_name=accepted_offer["ngo_name"],
-                    handover_pin=selected_listing.get("handover_pin"),
-                    pickup_deadline=selected_listing.get("pickup_deadline") or _format_pickup_deadline(selected_listing.get("pickup_deadline"), now)[1],
-                    donor_lat=selected_listing.get("latitude"),
-                    donor_lng=selected_listing.get("longitude"),
-                    stage="Claimed Pickup",
-                )
-                render_whatsapp_link_button(
-                    wa_admin_claimed,
-                    label=f"WhatsApp {accepted_offer['ngo_name']} Pickup Manifest & PIN (Free 1-Tap)",
-                )
-
-            st.markdown("---")
-            st.markdown(
-                '<div class="sl-section-title">Pickup Accountability, No-Show & Rescind Controls</div>',
-                unsafe_allow_html=True,
-            )
-            render_callout(
-                f"Claimed batches have a **{PICKUP_WINDOW_MINUTES}-minute pickup limit** (capped at safe-until). "
-                "If the NGO cancels or fails to arrive in time, their old Handover PIN is invalidated, their ML reliability score is penalized, and the next ranked NGO is alerted automatically.",
-                kind="info",
-            )
-
-            acc_c1, acc_c2 = st.columns(2)
-            with acc_c1:
-                st.caption("NGO Side — Cancel After Accepting or Missed Pickup")
-                ngo_cancel_choice = st.selectbox(
-                    "NGO cancellation reason",
-                    options=list(NGO_CANCEL_REASONS),
-                    key=f"ngo_cancel_reason_{listing_key}",
-                )
-                ngo_custom_reason = ""
-                if ngo_cancel_choice.startswith("Other"):
-                    ngo_custom_reason = st.text_input(
-                        "Specify NGO cancellation reason",
-                        key=f"ngo_cancel_custom_{listing_key}",
-                        placeholder="Brief reason for backing out...",
+                if selected_listing.get("handover_pin"):
+                    st.caption(
+                        f"Active Handover PIN (held by {accepted_offer['ngo_name'] if accepted_offer else 'NGO'} / driver): "
+                        f"`{selected_listing['handover_pin']}`"
                     )
-                resolved_ngo_reason = (
-                    ngo_custom_reason.strip()
-                    if ngo_cancel_choice.startswith("Other")
-                    else ngo_cancel_choice
-                )
 
-                n_btn1, n_btn2 = st.columns(2)
-                if n_btn1.button(
-                    "NGO Cancel Pickup & Reassign",
-                    key=f"btn_ngo_cancel_{listing_key}",
-                    use_container_width=True,
-                ):
-                    if not resolved_ngo_reason:
-                        render_callout("Enter a cancellation reason before cancelling.", kind="warn")
-                    else:
-                        res = handle_claimed_pickup_failure(
+                tr_col, pin_col, btn_col = st.columns([1.4, 1, 1])
+                chosen_driver = tr_col.selectbox(
+                    "Pickup Transport Status",
+                    volunteer_options,
+                    index=0,
+                    key=f"driver_select_{listing_key}",
+                )
+                admin_pin_in = pin_col.text_input(
+                    "4-Digit Pickup Handover PIN",
+                    max_chars=4,
+                    placeholder="Enter batch PIN",
+                    key=f"admin_pin_input_{listing_key}",
+                )
+                with btn_col:
+                    st.markdown("<div style='height: 1.7rem'></div>", unsafe_allow_html=True)
+                    confirm_deliv_btn = st.button(
+                        "Confirm Delivered",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"adm_confirm_deliv_{listing_key}",
+                    )
+
+                ex_photo_col, ex_wa_col, ex_ov_col = st.columns(3)
+                with ex_photo_col:
+                    with _admin_action_panel("Attach Photo Proof"):
+                        admin_proof_photo = st.file_uploader(
+                            "Doorstep Delivery Photo (JPEG/PNG/WebP, max 2 MB)",
+                            type=["jpg", "jpeg", "png", "webp"],
+                            key=f"admin_deliv_photo_{listing_key}",
+                        )
+                with ex_wa_col:
+                    if accepted_offer is not None:
+                        wa_admin_claimed = build_whatsapp_dispatch_url(
+                            recipient_phone=str(accepted_offer.get("ngo_contact_phone") or ""),
                             listing_id=int(selected_listing["id"]),
-                            outcome="ngo_cancelled",
-                            reason=resolved_ngo_reason,
-                            max_distance_km=current_radius,
-                            db_path=DEFAULT_DB_PATH,
+                            donor_name=selected_listing["donor_name"],
+                            donor_location=selected_listing["location"],
+                            food_item=selected_listing["food_item"],
+                            quantity=int(selected_listing["quantity"]),
+                            is_veg=bool(selected_listing["is_veg"]),
+                            perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
+                            allergens=selected_listing.get("allergens"),
+                            allergen_notes=selected_listing.get("allergen_notes"),
+                            ngo_name=accepted_offer["ngo_name"],
+                            handover_pin=selected_listing.get("handover_pin"),
+                            pickup_deadline=selected_listing.get("pickup_deadline") or _format_pickup_deadline(selected_listing.get("pickup_deadline"), now)[1],
+                            donor_lat=selected_listing.get("latitude"),
+                            donor_lng=selected_listing.get("longitude"),
+                            stage="Claimed Pickup",
                         )
-                        st.session_state["last_feedback"] = _format_reassignment_feedback(
-                            res, f"cancelled accepted pickup ({resolved_ngo_reason})"
+                        render_whatsapp_link_button(
+                            wa_admin_claimed,
+                            label=f"WhatsApp {accepted_offer['ngo_name']}",
                         )
-                        st.rerun()
+                with ex_ov_col:
+                    with _admin_action_panel("No-Show / Cancel / Rescind"):
+                        st.caption("NGO Side — Cancel or 30-Min No-Show")
+                        ngo_cancel_choice = st.selectbox(
+                            "NGO cancellation reason",
+                            options=list(NGO_CANCEL_REASONS),
+                            key=f"ngo_cancel_reason_{listing_key}",
+                        )
+                        ngo_custom_reason = ""
+                        if ngo_cancel_choice.startswith("Other"):
+                            ngo_custom_reason = st.text_input(
+                                "Specify NGO cancellation reason",
+                                key=f"ngo_cancel_custom_{listing_key}",
+                                placeholder="Brief reason for backing out...",
+                            )
+                        resolved_ngo_reason = (
+                            ngo_custom_reason.strip()
+                            if ngo_cancel_choice.startswith("Other")
+                            else ngo_cancel_choice
+                        )
+                        n_btn1, n_btn2 = st.columns(2)
+                        if n_btn1.button("NGO Cancel & Reassign", key=f"btn_ngo_cancel_{listing_key}", use_container_width=True):
+                            if not resolved_ngo_reason:
+                                render_callout("Enter a cancellation reason before cancelling.", kind="warn")
+                            else:
+                                res = handle_claimed_pickup_failure(
+                                    listing_id=int(selected_listing["id"]),
+                                    outcome="ngo_cancelled",
+                                    reason=resolved_ngo_reason,
+                                    max_distance_km=current_radius,
+                                    db_path=DEFAULT_DB_PATH,
+                                )
+                                st.session_state["last_feedback"] = _format_reassignment_feedback(
+                                    res, f"cancelled accepted pickup ({resolved_ngo_reason})"
+                                )
+                                st.rerun()
+                        if n_btn2.button("Report 30-Min No-Show", key=f"btn_no_show_{listing_key}", use_container_width=True):
+                            res = handle_claimed_pickup_failure(
+                                listing_id=int(selected_listing["id"]),
+                                outcome="no_show",
+                                reason="NGO did not arrive within the 30-minute pickup collection limit.",
+                                max_distance_km=current_radius,
+                                db_path=DEFAULT_DB_PATH,
+                            )
+                            st.session_state["last_feedback"] = _format_reassignment_feedback(
+                                res, "missed the 30-min pickup deadline (No-Show)"
+                            )
+                            st.rerun()
 
-                if n_btn2.button(
-                    "Report 30-Min No-Show (Reassign)",
-                    key=f"btn_no_show_{listing_key}",
-                    use_container_width=True,
-                ):
-                    res = handle_claimed_pickup_failure(
-                        listing_id=int(selected_listing["id"]),
-                        outcome="no_show",
-                        reason="NGO did not arrive within the 30-minute pickup collection limit.",
-                        max_distance_km=current_radius,
-                        db_path=DEFAULT_DB_PATH,
-                    )
-                    st.session_state["last_feedback"] = _format_reassignment_feedback(
-                        res, "missed the 30-min pickup deadline (No-Show)"
-                    )
-                    st.rerun()
+                        st.markdown("---")
+                        st.caption("Donor Side — Rescind Without NGO Penalty")
+                        donor_rescind_choice = st.selectbox(
+                            "Donor rescind reason",
+                            options=list(DONOR_RESCIND_REASONS),
+                            key=f"donor_rescind_claimed_{listing_key}",
+                        )
+                        donor_custom_reason = ""
+                        if donor_rescind_choice.startswith("Other"):
+                            donor_custom_reason = st.text_input(
+                                "Specify donor rescind reason",
+                                key=f"donor_rescind_custom_{listing_key}",
+                                placeholder="Why is this batch being withdrawn?",
+                            )
+                        resolved_donor_reason = (
+                            donor_custom_reason.strip()
+                            if donor_rescind_choice.startswith("Other")
+                            else donor_rescind_choice
+                        )
+                        if st.button("Donor Rescind Offer", key=f"btn_donor_rescind_claimed_{listing_key}", use_container_width=True):
+                            if not resolved_donor_reason:
+                                render_callout("Please provide a reason before rescinding this donation.", kind="warn")
+                            else:
+                                rescind_res = rescind_listing_by_donor(
+                                    listing_id=int(selected_listing["id"]),
+                                    reason=resolved_donor_reason,
+                                    db_path=DEFAULT_DB_PATH,
+                                )
+                                notified = ", ".join(rescind_res["notified_ngos"]) or "active queue"
+                                st.session_state["last_feedback"] = (
+                                    "info",
+                                    f"Donor rescinded Listing #{selected_listing['id']} ({resolved_donor_reason}). "
+                                    f"Notified **{notified}** with zero reliability penalty.",
+                                )
+                                st.rerun()
 
-            with acc_c2:
-                st.caption("Donor Side — Rescind Donation Before Pickup (No NGO Penalty)")
-                donor_rescind_choice = st.selectbox(
-                    "Donor rescind reason",
-                    options=list(DONOR_RESCIND_REASONS),
-                    key=f"donor_rescind_claimed_{listing_key}",
-                )
-                donor_custom_reason = ""
-                if donor_rescind_choice.startswith("Other"):
-                    donor_custom_reason = st.text_input(
-                        "Specify donor rescind reason",
-                        key=f"donor_rescind_custom_{listing_key}",
-                        placeholder="Why is this batch being withdrawn?",
-                    )
-                resolved_donor_reason = (
-                    donor_custom_reason.strip()
-                    if donor_rescind_choice.startswith("Other")
-                    else donor_rescind_choice
-                )
-                if st.button(
-                    "Donor Rescind Offer (No NGO Penalty)",
-                    key=f"btn_donor_rescind_claimed_{listing_key}",
-                    use_container_width=True,
-                ):
-                    if not resolved_donor_reason:
-                        render_callout("Please provide a reason before rescinding this donation.", kind="warn")
+                if confirm_deliv_btn:
+                    if chosen_driver == "Awaiting Volunteer Driver Accept":
+                        render_callout(
+                            "No volunteer driver has accepted yet. Accept/simulate a driver offer under Volunteer Driver Opt-In, or switch Pickup Transport Status to 'NGO Own Vehicle'.",
+                            kind="warn",
+                            title="Awaiting Volunteer Driver Opt-In",
+                        )
                     else:
-                        rescind_res = rescind_listing_by_donor(
-                            listing_id=int(selected_listing["id"]),
-                            reason=resolved_donor_reason,
-                            db_path=DEFAULT_DB_PATH,
-                        )
-                        notified = ", ".join(rescind_res["notified_ngos"]) or "active queue"
-                        st.session_state["last_feedback"] = (
-                            "info",
-                            f"Donor rescinded Listing #{selected_listing['id']} ({resolved_donor_reason}). "
-                            f"Notified **{notified}** with zero reliability penalty.",
-                        )
-                        st.rerun()
+                        try:
+                            p_bytes = admin_proof_photo.getvalue() if admin_proof_photo is not None else None
+                            p_name = admin_proof_photo.name if admin_proof_photo is not None else None
+                            p_mime = admin_proof_photo.type if admin_proof_photo is not None else None
+                            mark_delivered(
+                                int(selected_listing["id"]),
+                                assigned_driver=chosen_driver,
+                                handover_pin=admin_pin_in,
+                                require_pin=True,
+                                delivery_photo_bytes=p_bytes,
+                                delivery_photo_name=p_name,
+                                delivery_photo_mime=p_mime,
+                                db_path=DEFAULT_DB_PATH,
+                            )
+                            photo_note = " with verified doorstep photo proof" if p_bytes else ""
+                            st.session_state["last_feedback"] = (
+                                "success",
+                                f"Handover PIN verified! Delivery confirmed ({chosen_driver}){photo_note} and permanently recorded in Donations Log.",
+                            )
+                            st.rerun()
+                        except ValueError as exc:
+                            render_callout(str(exc), kind="danger", title="Handover Verification Error")
 
-        if selected_listing["status"] == "open":
-            open_key = str(selected_listing["id"])
-            with st.expander("Donor Rescind Donation (Before NGO Claims)", expanded=False):
-                open_rescind_choice = st.selectbox(
-                    "Reason for withdrawing donation",
-                    options=list(DONOR_RESCIND_REASONS),
-                    key=f"donor_rescind_open_{open_key}",
-                )
-                open_custom = ""
-                if open_rescind_choice.startswith("Other"):
-                    open_custom = st.text_input(
-                        "Specify reason",
-                        key=f"donor_rescind_open_custom_{open_key}",
-                        placeholder="Why is this donation being withdrawn?",
+            elif selected_listing["status"] == "open":
+                open_key = str(selected_listing["id"])
+                with _admin_action_panel("Donor Rescind Open Batch (No NGO Penalty)"):
+                    open_rescind_choice = st.selectbox(
+                        "Reason for withdrawing donation",
+                        options=list(DONOR_RESCIND_REASONS),
+                        key=f"donor_rescind_open_{open_key}",
                     )
-                resolved_open_reason = (
-                    open_custom.strip()
-                    if open_rescind_choice.startswith("Other")
-                    else open_rescind_choice
-                )
-                if st.button(
-                    "Rescind Open Donation (No NGO Penalty)",
-                    key=f"btn_donor_rescind_open_{open_key}",
-                ):
-                    if not resolved_open_reason:
-                        render_callout("Please provide a reason before rescinding.", kind="warn")
-                    else:
-                        rescind_res = rescind_listing_by_donor(
-                            listing_id=int(selected_listing["id"]),
-                            reason=resolved_open_reason,
-                            db_path=DEFAULT_DB_PATH,
+                    open_custom = ""
+                    if open_rescind_choice.startswith("Other"):
+                        open_custom = st.text_input(
+                            "Specify reason",
+                            key=f"donor_rescind_open_custom_{open_key}",
+                            placeholder="Why is this donation being withdrawn?",
                         )
-                        notified = ", ".join(rescind_res["notified_ngos"]) or "pending queue"
-                        st.session_state["last_feedback"] = (
-                            "info",
-                            f"Donor rescinded Listing #{selected_listing['id']} ({resolved_open_reason}). "
-                            f"Closed pending alerts for **{notified}** with zero NGO penalty.",
-                        )
-                        st.rerun()
-
-        if offers_for_listing:
-            with st.expander("Offer Learning & Escalation Trail", expanded=False):
-                trail_df = pd.DataFrame(
-                    [
-                        {
-                            "Round": "Broadcast" if o["is_broadcast"] else f"Priority #{o['escalated_rank']}",
-                            "NGO": o["ngo_name"],
-                            "Road km": o["distance_km"],
-                            "Status": o["status"].replace("_", " ").title(),
-                            "Reply (min)": f"{o['reply_minutes']:.1f}" if o["reply_minutes"] is not None else "Pending",
-                            "UCB Bonus": f"+{float(o.get('exploration_bonus') or 0.0):.3f}" if float(o.get("exploration_bonus") or 0.0) > 0 else "—",
-                            "Tie-Breaker": o.get("tie_break_reason") or "—",
-                            "Notes / Reason": o.get("cancel_reason") or "—",
-                            "Dispatched At": o["created_at"],
-                        }
-                        for o in offers_for_listing
-                    ]
-                )
-                render_styled_table(trail_df)
+                    resolved_open_reason = (
+                        open_custom.strip()
+                        if open_rescind_choice.startswith("Other")
+                        else open_rescind_choice
+                    )
+                    if st.button("Rescind Open Donation", key=f"btn_donor_rescind_open_{open_key}", use_container_width=True):
+                        if not resolved_open_reason:
+                            render_callout("Please provide a reason before rescinding.", kind="warn")
+                        else:
+                            rescind_res = rescind_listing_by_donor(
+                                listing_id=int(selected_listing["id"]),
+                                reason=resolved_open_reason,
+                                db_path=DEFAULT_DB_PATH,
+                            )
+                            notified = ", ".join(rescind_res["notified_ngos"]) or "pending queue"
+                            st.session_state["last_feedback"] = (
+                                "info",
+                                f"Donor rescinded Listing #{selected_listing['id']} ({resolved_open_reason}). "
+                                f"Closed pending alerts for **{notified}** with zero NGO penalty.",
+                            )
+                            st.rerun()
 
 
 # =============================================================================
@@ -2275,35 +2267,36 @@ elif current_section == "Donations Log":
         if not filtered_records:
             render_callout("No donation records match the current search or status filter.", kind="info")
         else:
-            st.caption(f"Showing {len(filtered_records)} audited batch record(s). Exports sanitize spreadsheet formulas automatically.")
-            ex1, ex2, ex3 = st.columns([1.2, 1.5, 1.2])
-            ex1.download_button(
-                "Download CSR & FSSAI Audit CSV",
-                data=build_audit_csv(filtered_raw),
-                file_name="surpluslink_mysuru_csr_fssai_audit.csv",
-                mime="text/csv",
-                use_container_width=True,
-                key="admin_download_audit_csv",
-            )
-            cert_rows = [r for r in filtered_raw if r["status"] in ("delivered", "claimed")]
-            if cert_rows:
-                cert_ids = [int(r["id"]) for r in cert_rows]
-                cert_lookup = {int(r["id"]): r for r in cert_rows}
-                chosen_cert_id = ex2.selectbox(
-                    "Select Batch for FSSAI Certificate",
-                    options=cert_ids,
-                    format_func=lambda cid: f"Batch #{cid} · {cert_lookup[cid]['donor_name']} ({cert_lookup[cid]['quantity']} meals)",
-                    label_visibility="collapsed",
-                    key="admin_cert_batch_select",
-                )
-                ex3.download_button(
-                    "Download FSSAI Receipt (HTML)",
-                    data=build_fssai_handover_certificate_html(chosen_cert_id, db_path=DEFAULT_DB_PATH),
-                    file_name=f"fssai_handover_batch_{chosen_cert_id}.html",
-                    mime="text/html",
-                    use_container_width=True,
-                    key=f"admin_download_cert_{chosen_cert_id}",
-                )
+            hd_l, hd_r = st.columns([2, 1])
+            hd_l.caption(f"Showing {len(filtered_records)} audited batch record(s). Exports sanitize spreadsheet formulas automatically.")
+            with hd_r:
+                with _admin_action_panel("Exports & FSSAI Receipt"):
+                    st.download_button(
+                        "Download CSR & FSSAI Audit CSV",
+                        data=build_audit_csv(filtered_raw),
+                        file_name="surpluslink_mysuru_csr_fssai_audit.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key="admin_download_audit_csv",
+                    )
+                    cert_rows = [r for r in filtered_raw if r["status"] in ("delivered", "claimed")]
+                    if cert_rows:
+                        cert_ids = [int(r["id"]) for r in cert_rows]
+                        cert_lookup = {int(r["id"]): r for r in cert_rows}
+                        chosen_cert_id = st.selectbox(
+                            "Select Batch for FSSAI Certificate",
+                            options=cert_ids,
+                            format_func=lambda cid: f"Batch #{cid} · {cert_lookup[cid]['donor_name']} ({cert_lookup[cid]['quantity']} meals)",
+                            key="admin_cert_batch_select",
+                        )
+                        st.download_button(
+                            "Download FSSAI Receipt (HTML)",
+                            data=build_fssai_handover_certificate_html(chosen_cert_id, db_path=DEFAULT_DB_PATH),
+                            file_name=f"fssai_handover_batch_{chosen_cert_id}.html",
+                            mime="text/html",
+                            use_container_width=True,
+                            key=f"admin_download_cert_{chosen_cert_id}",
+                        )
             render_styled_table(filtered_records)
 
     elif sub_view == "Live Volunteer Transport Pool":
@@ -2354,156 +2347,161 @@ elif current_section == "Analytics & Proof":
         breadcrumb_prefix="SurplusLink · Admin",
     )
 
-    st.markdown('<div class="sl-section-title">Meals Delivered in the Last 30 Days</div>', unsafe_allow_html=True)
-    meals_30_df = pd.DataFrame(get_last_30_days_meals(days=30, db_path=DEFAULT_DB_PATH))
-    meals_30_df["Day"] = meals_30_df["date"].str.slice(5)
-    chart_30 = build_altair_bar_chart(
-        df=meals_30_df,
-        x_col="Day",
-        y_col="meals_delivered",
-        x_title="Date (MM-DD)",
-        y_title="Meals Delivered",
-        mode=current_mode,
-        height=250,
-    )
-    st.altair_chart(chart_30, use_container_width=True, theme=None)
-    st.caption("Impact estimates use 0.4 kg of food per meal and 2.5 kg CO2e avoided per kg rescued (FAO 2013).")
-
-    st.markdown("---")
-    st.markdown('<div class="sl-section-title">NGO Acceptance Classifier (scikit-learn)</div>', unsafe_allow_html=True)
-    model_info = train_acceptance_model(db_path=DEFAULT_DB_PATH)
-    render_kpi_grid(
-        [
-            {"label": "Model", "value": "Logistic Regression", "sub": "OneHot + StandardScaler"},
-            {
-                "label": "Test Accuracy",
-                "value": f"{model_info['test_accuracy'] * 100:.1f}%" if model_info["test_accuracy"] is not None else "N/A",
-                "sub": "Stratified 75 / 25 holdout",
-                "tone": "positive",
-            },
-            {
-                "label": "Train / Test Split",
-                "value": f"{model_info['train_size']} / {model_info['test_size']}",
-                "sub": "Historical offers",
-            },
-            {
-                "label": "Decided Offers",
-                "value": f"{model_info['total_offers']}",
-                "sub": "Updates live on replies",
-            },
-        ]
+    tab_impact, tab_forecast, tab_sim = st.tabs(
+        ["Impact & ML Classifier", "Weekday Forecast & Back-Test", "400-Batch Simulation"]
     )
 
-    st.markdown("---")
-    forecast_data = forecast_tomorrow_and_backtest(db_path=DEFAULT_DB_PATH)
-    st.markdown(
-        f'<div class="sl-section-title">Tomorrow\'s Surplus Forecast ({forecast_data["tomorrow_weekday"]})</div>',
-        unsafe_allow_html=True,
-    )
-    mae_diff = forecast_data["backtest_mae"] - forecast_data["simple_avg_mae"]
-    render_kpi_grid(
-        [
-            {
-                "label": "Same-Weekday Forecast",
-                "value": f"{forecast_data['tomorrow_forecast_meals']:.1f} meals",
-                "sub": f"Expected for {forecast_data['tomorrow_weekday']}",
-            },
-            {
-                "label": "Zero-Surplus Days Counted",
-                "value": f"{forecast_data['tomorrow_zero_days']} / {forecast_data['tomorrow_total_days']}",
-                "sub": "Prevents upward forecast bias",
-            },
-            {
-                "label": "Weekday Forecaster MAE",
-                "value": f"{forecast_data['backtest_mae']:.1f} meals",
-                "sub": f"{mae_diff:+.1f} vs. Simple Avg ({forecast_data['simple_avg_mae']:.1f})",
-                "tone": "positive" if mae_diff <= 0 else "warn",
-            },
-            {
-                "label": "Beats Simple Average",
-                "value": "Yes" if forecast_data["beats_simple_average"] else "Close",
-                "sub": "14-day rolling back-test",
-                "tone": "positive" if forecast_data["beats_simple_average"] else "",
-            },
-        ]
-    )
-
-    fc_col, bt_col = st.columns(2)
-    with fc_col:
-        st.caption("Same-Weekday Averages (including zero-surplus days)")
-        wk_df = forecast_data["weekday_table"]
-        chart_wk = build_altair_bar_chart(
-            df=wk_df,
-            x_col="weekday",
-            y_col="avg_meals",
-            x_title="Weekday",
-            y_title="Average Meals",
+    with tab_impact:
+        st.markdown('<div class="sl-section-title">Meals Delivered in the Last 30 Days</div>', unsafe_allow_html=True)
+        meals_30_df = pd.DataFrame(get_last_30_days_meals(days=30, db_path=DEFAULT_DB_PATH))
+        meals_30_df["Day"] = meals_30_df["date"].str.slice(5)
+        chart_30 = build_altair_bar_chart(
+            df=meals_30_df,
+            x_col="Day",
+            y_col="meals_delivered",
+            x_title="Date (MM-DD)",
+            y_title="Meals Delivered",
             mode=current_mode,
-            height=260,
-            x_sort=list(WEEKDAYS),
+            height=250,
         )
-        st.altair_chart(chart_wk, use_container_width=True, theme=None)
-    with bt_col:
-        st.caption("Back-Test: Same-Weekday Forecaster vs. Simple Overall Average")
-        render_styled_table(forecast_data["backtest_table"])
+        st.altair_chart(chart_30, use_container_width=True, theme=None)
+        st.caption("Impact estimates use 0.4 kg of food per meal and 2.5 kg CO2e avoided per kg rescued (FAO 2013).")
 
-    st.markdown("---")
-    st.markdown(
-        '<div class="sl-section-title">400-Donation Multi-Seed Simulation (ML + 15m Escalation + Broadcast)</div>',
-        unsafe_allow_html=True,
-    )
-    if st.button("Run 400-Donation Simulation", type="primary"):
-        with st.spinner("Running 400-donation simulation across 5 random seeds..."):
-            st.session_state["sim_results"] = run_400_listing_simulation(
-                n_listings=400,
-                max_distance_km=current_radius,
-                db_path=DEFAULT_DB_PATH,
-            )
-
-    sim = st.session_state["sim_results"]
-    if sim is not None:
-        wait_delta = sim["smart_avg_wait_min"] - sim["baseline_avg_wait_min"]
+        st.markdown("---")
+        st.markdown('<div class="sl-section-title">NGO Acceptance Classifier (scikit-learn)</div>', unsafe_allow_html=True)
+        model_info = train_acceptance_model(db_path=DEFAULT_DB_PATH)
         render_kpi_grid(
             [
+                {"label": "Model", "value": "Logistic Regression", "sub": "OneHot + StandardScaler"},
                 {
-                    "label": "Smart Matching Avg Wait",
-                    "value": f"{sim['smart_avg_wait_min']} min",
-                    "sub": f"{wait_delta:+.1f} min vs. Proximity-Only ({sim['baseline_avg_wait_min']} min)",
+                    "label": "Test Accuracy",
+                    "value": f"{model_info['test_accuracy'] * 100:.1f}%" if model_info["test_accuracy"] is not None else "N/A",
+                    "sub": "Stratified 75 / 25 holdout",
                     "tone": "positive",
                 },
                 {
-                    "label": "SurplusLink Rescue Rate",
-                    "value": f"{sim['smart_rescue_pct']}%",
-                    "sub": f"+{sim['rescue_gain_pct']}% vs. Proximity-Only ({sim['baseline_rescue_pct']}%)",
-                    "tone": "positive",
+                    "label": "Train / Test Split",
+                    "value": f"{model_info['train_size']} / {model_info['test_size']}",
+                    "sub": "Historical offers",
                 },
                 {
-                    "label": "Extra Meals Rescued / 400",
-                    "value": f"+{sim['extra_meals_per_400']:,}",
-                    "sub": "Averaged across 5 seeds",
-                    "tone": "positive",
+                    "label": "Decided Offers",
+                    "value": f"{model_info['total_offers']}",
+                    "sub": "Updates live on replies",
                 },
             ]
         )
 
-        chart_col, table_col = st.columns(2)
-        with chart_col:
-            comp_df = sim["comparison_table"]
-            chart_sim = build_altair_bar_chart(
-                df=comp_df,
-                x_col="Strategy",
-                y_col="Avg Time to Claim (min)",
-                x_title="Dispatch Strategy",
-                y_title="Avg Time to Claim (min)",
-                mode=current_mode,
-                height=240,
-                use_secondary=True,
-            )
-            st.altair_chart(chart_sim, use_container_width=True, theme=None)
-        with table_col:
-            render_styled_table(sim["comparison_table"])
-    else:
-        render_callout(
-            "Run the 400-donation multi-seed simulation above to benchmark SurplusLink's ML ranking, 15-minute auto-escalation, and Broadcast-to-All pool against proximity-only dispatch.",
-            kind="info",
+    with tab_forecast:
+        forecast_data = forecast_tomorrow_and_backtest(db_path=DEFAULT_DB_PATH)
+        st.markdown(
+            f'<div class="sl-section-title">Tomorrow\'s Surplus Forecast ({forecast_data["tomorrow_weekday"]})</div>',
+            unsafe_allow_html=True,
         )
+        mae_diff = forecast_data["backtest_mae"] - forecast_data["simple_avg_mae"]
+        render_kpi_grid(
+            [
+                {
+                    "label": "Same-Weekday Forecast",
+                    "value": f"{forecast_data['tomorrow_forecast_meals']:.1f} meals",
+                    "sub": f"Expected for {forecast_data['tomorrow_weekday']}",
+                },
+                {
+                    "label": "Zero-Surplus Days Counted",
+                    "value": f"{forecast_data['tomorrow_zero_days']} / {forecast_data['tomorrow_total_days']}",
+                    "sub": "Prevents upward forecast bias",
+                },
+                {
+                    "label": "Weekday Forecaster MAE",
+                    "value": f"{forecast_data['backtest_mae']:.1f} meals",
+                    "sub": f"{mae_diff:+.1f} vs. Simple Avg ({forecast_data['simple_avg_mae']:.1f})",
+                    "tone": "positive" if mae_diff <= 0 else "warn",
+                },
+                {
+                    "label": "Beats Simple Average",
+                    "value": "Yes" if forecast_data["beats_simple_average"] else "Close",
+                    "sub": "14-day rolling back-test",
+                    "tone": "positive" if forecast_data["beats_simple_average"] else "",
+                },
+            ]
+        )
+
+        fc_col, bt_col = st.columns(2)
+        with fc_col:
+            st.caption("Same-Weekday Averages (including zero-surplus days)")
+            wk_df = forecast_data["weekday_table"]
+            chart_wk = build_altair_bar_chart(
+                df=wk_df,
+                x_col="weekday",
+                y_col="avg_meals",
+                x_title="Weekday",
+                y_title="Average Meals",
+                mode=current_mode,
+                height=260,
+                x_sort=list(WEEKDAYS),
+            )
+            st.altair_chart(chart_wk, use_container_width=True, theme=None)
+        with bt_col:
+            st.caption("Back-Test: Same-Weekday Forecaster vs. Simple Overall Average")
+            render_styled_table(forecast_data["backtest_table"])
+
+    with tab_sim:
+        st.markdown(
+            '<div class="sl-section-title">400-Donation Multi-Seed Simulation (ML + 15m Escalation + Broadcast)</div>',
+            unsafe_allow_html=True,
+        )
+        if st.button("Run 400-Donation Simulation", type="primary"):
+            with st.spinner("Running 400-donation simulation across 5 random seeds..."):
+                st.session_state["sim_results"] = run_400_listing_simulation(
+                    n_listings=400,
+                    max_distance_km=current_radius,
+                    db_path=DEFAULT_DB_PATH,
+                )
+
+        sim = st.session_state["sim_results"]
+        if sim is not None:
+            wait_delta = sim["smart_avg_wait_min"] - sim["baseline_avg_wait_min"]
+            render_kpi_grid(
+                [
+                    {
+                        "label": "Smart Matching Avg Wait",
+                        "value": f"{sim['smart_avg_wait_min']} min",
+                        "sub": f"{wait_delta:+.1f} min vs. Proximity-Only ({sim['baseline_avg_wait_min']} min)",
+                        "tone": "positive",
+                    },
+                    {
+                        "label": "SurplusLink Rescue Rate",
+                        "value": f"{sim['smart_rescue_pct']}%",
+                        "sub": f"+{sim['rescue_gain_pct']}% vs. Proximity-Only ({sim['baseline_rescue_pct']}%)",
+                        "tone": "positive",
+                    },
+                    {
+                        "label": "Extra Meals Rescued / 400",
+                        "value": f"+{sim['extra_meals_per_400']:,}",
+                        "sub": "Averaged across 5 seeds",
+                        "tone": "positive",
+                    },
+                ]
+            )
+
+            chart_col, table_col = st.columns(2)
+            with chart_col:
+                comp_df = sim["comparison_table"]
+                chart_sim = build_altair_bar_chart(
+                    df=comp_df,
+                    x_col="Strategy",
+                    y_col="Avg Time to Claim (min)",
+                    x_title="Dispatch Strategy",
+                    y_title="Avg Time to Claim (min)",
+                    mode=current_mode,
+                    height=240,
+                    use_secondary=True,
+                )
+                st.altair_chart(chart_sim, use_container_width=True, theme=None)
+            with table_col:
+                render_styled_table(sim["comparison_table"])
+        else:
+            render_callout(
+                "Run the 400-donation multi-seed simulation above to benchmark SurplusLink's ML ranking, 15-minute auto-escalation, and Broadcast-to-All pool against proximity-only dispatch.",
+                kind="info",
+            )
