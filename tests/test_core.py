@@ -14,6 +14,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from db import (
+    FSSAI_ALLERGENS,
     PICKUP_WINDOW_MINUTES,
     add_ngo,
     apply_deterministic_tie_breaker,
@@ -39,6 +40,7 @@ from db import (
     escalate_driver_offer,
     escalate_offer,
     expire_stale_listings,
+    format_allergen_display,
     get_auth_session,
     get_cold_start_alpha,
     get_connection,
@@ -61,6 +63,7 @@ from db import (
     handle_claimed_pickup_failure,
     init_db,
     mark_delivered,
+    normalize_allergens,
     opt_in_open_pickup_driver,
     plan_multi_ngo_split,
     rank_drivers_for_listing,
@@ -87,6 +90,7 @@ from intake_ai import (
     get_openrouter_model,
     get_openrouter_models,
     get_openrouter_status,
+    infer_allergens_from_food,
     list_openrouter_models,
     parse_surplus_intake,
     suggest_expiry_window,
@@ -95,6 +99,7 @@ from intake_ai import (
 )
 from osm_map import build_mysuru_osm_html, build_osm_directions_url
 from seed import DEMO_PASSCODES, seed_database
+import web_bridge
 
 
 def _make_seeded_db(tmp_dir: Path) -> Path:
@@ -2125,6 +2130,181 @@ def test_openrouter_model_switching_on_timeout_and_errors() -> None:
             os.environ["OPENROUTER_FALLBACK_MODELS"] = old_fb
 
 
+def test_allergen_detection_propagation_and_exports() -> None:
+    """Verify FSSAI/Indian allergen normalization, multilingual intake detection, split inheritance, portal views, WhatsApp, CSV, and FSSAI cert."""
+    # 1. Canonicalization & custom notes
+    csv_tags, clean_note = normalize_allergens(
+        ["ghee", "cashews", "Peanuts", "unknown spice"],
+        "  Shared   wok with coconut  ",
+    )
+    assert csv_tags == "Dairy / Milk, Peanuts, Tree Nuts"
+    assert "Shared wok with coconut" in clean_note
+    assert "unknown spice" in clean_note
+    assert "Dairy / Milk" in format_allergen_display(csv_tags, clean_note)
+    assert format_allergen_display("", "") == "None declared"
+
+    # 2. Multilingual EN/KN/HI inference + negation guard
+    en_tags, en_note = infer_allergens_from_food("Paneer Butter Masala & Naan", "Prepared with cashew gravy, shared nut kitchen")
+    assert "Dairy / Milk" in en_tags
+    assert "Gluten / Wheat" in en_tags
+    assert "Tree Nuts" in en_tags
+    assert "shared" in en_note.lower()
+
+    neg_tags, _ = infer_allergens_from_food("Steamed Rice & Dal", "dairy-free and nut-free preparation")
+    assert "Dairy / Milk" not in neg_tags
+    assert "Tree Nuts" not in neg_tags
+
+    kn_parsed = parse_surplus_intake("40 ಪ್ಲೇಟ್ ಮೊಸರನ್ನ ಮತ್ತು ಗೋಡಂಬಿ ಪಾಯಸ 3 ಗಂಟೆ ಸುರಕ್ಷಿತ", offline_mode=True)
+    assert kn_parsed["ok"] is True
+    assert "Dairy / Milk" in kn_parsed["allergens"]
+    assert "Tree Nuts" in kn_parsed["allergens"]
+
+    hi_parsed = parse_surplus_intake("50 प्लेट पनीर बटर मसाला और चपाती 4 घंटे सुरक्षित", offline_mode=True)
+    assert hi_parsed["ok"] is True
+    assert "Dairy / Milk" in hi_parsed["allergens"]
+    assert "Gluten / Wheat" in hi_parsed["allergens"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 19, 0, 0)
+
+        # 3. Informational-only: NGOs with Veg-Only or standard policies are NOT blocked by allergen tags
+        split_res = create_and_dispatch_surplus(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Vegetable Pulao & Cashew Kurma",
+            quantity=230,
+            is_veg=True,
+            safe_hours=4.0,
+            storage_mode="Hot Held (>60°C)",
+            temperature_c=68.0,
+            allergens=["Dairy / Milk", "Tree Nuts"],
+            allergen_notes="=cmd|' /C calc'!A0 Shared kitchen <script>alert(9)</script>",
+            auto_split=True,
+            now=now,
+            db_path=db_path,
+        )
+        assert split_res["accepted"] is True
+        assert split_res["was_split"] is True
+        assert "Dairy / Milk, Tree Nuts" == split_res["allergens"]
+
+        # All child split batches inherit normalized allergens and allergen_notes
+        audit = get_donations_audit_log(db_path=db_path)
+        split_lids = [int(d["listing_id"]) for d in split_res["dispatches"]]
+        split_rows = [r for r in audit if int(r["id"]) in split_lids]
+        assert len(split_rows) == len(split_lids)
+        for row in split_rows:
+            assert row["allergens"] == "Dairy / Milk, Tree Nuts"
+            assert "Shared kitchen" in row["allergen_notes"]
+
+        # Verify NGO portal incoming offers carry allergen metadata
+        first_dispatch = split_res["dispatches"][0]
+        ngo_portal = get_ngo_portal_data(int(first_dispatch["ngo_id"]), db_path=db_path)
+        matching_offers = [o for o in ngo_portal["priority_offers"] if int(o["listing_id"]) == int(first_dispatch["listing_id"])]
+        assert len(matching_offers) == 1
+        assert matching_offers[0]["allergens"] == "Dairy / Milk, Tree Nuts"
+
+        # 4. CSV sanitization, FSSAI certificate XSS escaping & warning, WhatsApp URL, and OSM map popup
+        csv_out = build_audit_csv(split_rows[:1])
+        assert "Allergens" in csv_out.splitlines()[0]
+        assert "Allergen Notes" in csv_out.splitlines()[0]
+        assert "'=cmd|" in csv_out
+
+        cert_html = build_fssai_handover_certificate_html(split_lids[0], db_path=db_path)
+        assert "ALLERGEN WARNING" in cert_html
+        assert "Dairy / Milk, Tree Nuts" in cert_html
+        assert "<script>alert(9)</script>" not in cert_html
+        assert "&lt;script&gt;alert(9)&lt;/script&gt;" in cert_html
+
+        wa_url = build_whatsapp_dispatch_url(
+            listing_id=split_lids[0],
+            food_item="Vegetable Pulao & Cashew Kurma",
+            quantity=120,
+            donor_name="Gokulam Grand Banquet",
+            donor_location="Gokulam 3rd Stage, Mysuru",
+            allergens="Dairy / Milk, Tree Nuts",
+            allergen_notes="Prepared with ghee",
+            recipient_phone="9845012345",
+        )
+        assert "Allergens%3A" in wa_url
+        assert "Dairy" in wa_url and "Tree" in wa_url
+
+        overlay = get_map_overlay_data(db_path=db_path)
+        assert any(r.get("allergens") == "Dairy / Milk, Tree Nuts" for r in overlay["active_routes"])
+        map_html = build_mysuru_osm_html(
+            center_lat=12.3072,
+            center_lng=76.6420,
+            radius_km=8.0,
+            ngos=overlay["ngos"],
+            kitchens=overlay["kitchens"],
+            routes=overlay["active_routes"],
+        )
+        assert "Dairy / Milk, Tree Nuts" in map_html
+        assert "innerHTML" not in map_html
+
+
+def test_allergen_schema_migration_and_web_bridge() -> None:
+    """Verify additive migration adds allergen columns on legacy DBs and web_bridge supports allergens end-to-end."""
+    with tempfile.TemporaryDirectory() as tmp:
+        legacy_db = Path(tmp) / "legacy.db"
+        seed_database(legacy_db, reset=True)
+        # Drop allergen columns by recreating listings without them to simulate legacy DB
+        with get_connection(legacy_db) as conn:
+            cols = [r["name"] for r in conn.execute("PRAGMA table_info(listings)").fetchall()]
+            assert "allergens" in cols and "allergen_notes" in cols
+            conn.execute("ALTER TABLE listings DROP COLUMN allergens")
+            conn.execute("ALTER TABLE listings DROP COLUMN allergen_notes")
+            conn.commit()
+            cols_after_drop = [r["name"] for r in conn.execute("PRAGMA table_info(listings)").fetchall()]
+            assert "allergens" not in cols_after_drop
+
+        assert ensure_schema_current(legacy_db) is True
+        with get_connection(legacy_db) as conn:
+            cols_migrated = [r["name"] for r in conn.execute("PRAGMA table_info(listings)").fetchall()]
+        assert "allergens" in cols_migrated
+        assert "allergen_notes" in cols_migrated
+
+        # Verify web_bridge bootstrap, parse_intake, and post_surplus work cleanly with allergens
+        old_default = web_bridge.DEFAULT_DB_PATH
+        try:
+            web_bridge.DEFAULT_DB_PATH = legacy_db
+            boot = web_bridge._handle("bootstrap", {})
+            assert boot["ok"] is True
+            assert list(FSSAI_ALLERGENS) == boot["fssai_allergens"]
+
+            parsed_res = web_bridge._handle(
+                "parse_intake",
+                {"sentence": "45 plates paneer butter masala and naan safe 4 hours"},
+            )
+            assert parsed_res["ok"] is True
+            assert "Dairy / Milk" in parsed_res["parsed"]["allergens"]
+            assert "Gluten / Wheat" in parsed_res["parsed"]["allergens"]
+
+            post_res = web_bridge._handle(
+                "post_surplus",
+                {
+                    "donor_name": "Gokulam Grand Banquet",
+                    "location": "Gokulam 3rd Stage, Mysuru",
+                    "food_item": "Peanut Chutney & Idli",
+                    "quantity": 40,
+                    "is_veg": True,
+                    "safe_hours": 4.0,
+                    "fssai_confirmed": True,
+                    "storage_mode": "Hot Held (>60°C)",
+                    "temperature_c": 66.0,
+                    "allergens": ["Peanuts"],
+                    "allergen_notes": "Contains roasted peanuts",
+                    "expiry_approved": True,
+                },
+            )
+            assert post_res["ok"] is True
+            assert post_res["result"]["accepted"] is True
+            assert post_res["result"]["allergens"] == "Peanuts"
+            assert post_res["result"]["allergen_notes"] == "Contains roasted peanuts"
+        finally:
+            web_bridge.DEFAULT_DB_PATH = old_default
+
+
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
@@ -2164,6 +2344,8 @@ if __name__ == "__main__":
         test_volunteer_driver_opt_in_offers_ranking_and_escalation,
         test_bugfix_regressions_split_whatsapp_and_session_persistence,
         test_openrouter_model_switching_on_timeout_and_errors,
+        test_allergen_detection_propagation_and_exports,
+        test_allergen_schema_migration_and_web_bridge,
     ]
     for fn in tests:
         fn()

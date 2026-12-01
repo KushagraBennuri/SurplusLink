@@ -118,6 +118,8 @@ def build_mysuru_osm_html(
             "food_item": str(r.get("food_item", "")),
             "quantity": int(r.get("quantity", 0)),
             "is_veg": bool(r.get("is_veg", True)),
+            "allergens": str(r.get("allergens") or ""),
+            "allergen_notes": str(r.get("allergen_notes") or ""),
             "perishability_type": str(r.get("perishability_type") or "perishable"),
             "status": str(r.get("listing_status", "open")),
             "distance_km": float(r.get("distance_km", 0.0)),
@@ -498,10 +500,14 @@ def build_mysuru_osm_html(
   let osrmTotalCount = Math.min(cfg.routes.length, 6);
 
   function buildRouteLines(rt, roadKmText, etaText, sourceLabel) {{
+    const allergenText = rt.allergens
+      ? rt.allergens + (rt.allergen_notes ? " (Note: " + rt.allergen_notes + ")" : "")
+      : (rt.allergen_notes ? "Note: " + rt.allergen_notes : "None declared");
     return [
       "From: " + rt.donor_name + " (" + rt.donor_location + ")",
       "To: " + rt.ngo_name + " (" + rt.ngo_location + ")",
       "Quantity: " + rt.quantity + " meals (" + (rt.is_veg ? "Veg" : "Non-Veg") + ")",
+      "Allergens: " + allergenText,
       "Category: " + (rt.perishability_type === "non_perishable" ? "Non-Perishable (Dry Goods)" : "Perishable (Cooked/Fresh)"),
       "Road Distance: " + roadKmText + (etaText ? " | Drive ETA: " + etaText : "") + " (" + sourceLabel + ")",
       "Stage: " + rt.status.toUpperCase() + " | Transport: " + rt.assigned_driver

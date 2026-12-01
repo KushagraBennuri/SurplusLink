@@ -22,9 +22,11 @@ from db import (
     create_or_update_user,
     get_connection,
     init_db,
+    normalize_allergens,
     register_pending_account,
     resolve_mysuru_coords,
 )
+from intake_ai import infer_allergens_from_food
 
 # Demo passcodes used only for local hackathon seeding and 1-click Login Autofill
 DEMO_PASSCODES: dict[str, str] = {
@@ -393,16 +395,21 @@ def seed_database(
                 safe_dt = cooked_dt + timedelta(hours=safe_hours)
 
                 base_qty = rng.randint(45, 95) if is_weekend else rng.randint(25, 65)
+                inferred_tags, inferred_note = infer_allergens_from_food(food_item)
+                if not inferred_note and not is_dry_batch and rng.random() < 0.15:
+                    inferred_note = "Prepared in shared kitchen handling dairy, cashews & mustard"
+                allergen_csv, clean_allergen_note = normalize_allergens(inferred_tags, inferred_note)
 
                 cursor = conn.execute(
                     """
                     INSERT INTO listings (
                         donor_name, location, latitude, longitude, food_item, quantity, is_veg,
+                        allergens, allergen_notes,
                         weekday, cooked_at, safe_until, status, fssai_confirmed,
                         storage_mode, temperature_c, perishability_type, urgency_tier,
                         ai_suggested_expiry_hours, expiry_approved, broadcast_mode
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?, 1, 0)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?, 1, 0)
                     """,
                     (
                         donor_name,
@@ -412,6 +419,8 @@ def seed_database(
                         food_item,
                         base_qty,
                         1 if is_veg else 0,
+                        allergen_csv,
+                        clean_allergen_note,
                         weekday,
                         cooked_dt.isoformat(timespec="seconds"),
                         safe_dt.isoformat(timespec="seconds"),

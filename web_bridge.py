@@ -10,6 +10,7 @@ from typing import Any
 
 from db import (
     DEFAULT_DB_PATH,
+    FSSAI_ALLERGENS,
     FSSAI_STORAGE_MODES,
     MYSURU_NEIGHBORHOOD_OPTIONS,
     MYSURU_ZONES,
@@ -187,6 +188,7 @@ def _build_bootstrap(sid: str | None = None, selected_listing_id: int | None = N
         "zones": MYSURU_ZONES,
         "perishable_storage_modes": list(FSSAI_STORAGE_MODES),
         "non_perishable_storage_modes": list(NON_PERISHABLE_STORAGE_MODES),
+        "fssai_allergens": list(FSSAI_ALLERGENS),
         "sample_donors": [{"name": n, "location": loc} for n, loc in SAMPLE_DONORS],
         "sample_notes": {"kannada": KANNADA_SAMPLE_NOTE, "hindi": HINDI_SAMPLE_NOTE},
         "role_data": _get_role_data(user),
@@ -232,24 +234,28 @@ def _handle(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         return _build_bootstrap(sid=None)
 
     if action == "parse_intake":
-        sentence = str(payload.get("sentence") or "").strip()
+        sentence = str(payload.get("sentence") or payload.get("text") or "").strip()
         image_b64 = str(payload.get("image_b64") or "").strip()
         image_mime = str(payload.get("image_mime") or "image/jpeg").strip() or "image/jpeg"
         image_bytes = base64.b64decode(image_b64) if image_b64 else None
+        offline_mode = bool(payload.get("offline_mode", False))
         parsed = parse_surplus_intake(
-            sentence=sentence,
+            text=sentence,
             image_bytes=image_bytes,
             image_mime=image_mime,
+            offline_mode=offline_mode,
         )
         valid_res = validate_food_name_and_suggest(
             food_name=str(parsed.get("food_name") or ""),
             perishability_type=str(parsed.get("perishability_type") or "perishable"),
-            context_note=sentence,
+            offline_mode=offline_mode,
         )
         expiry_res = suggest_expiry_window(
             food_name=str(parsed.get("food_name") or ""),
             perishability_type=str(parsed.get("perishability_type") or "perishable"),
             storage_mode=str(payload.get("storage_mode") or "Hot Held (>60°C)"),
+            is_veg=bool(parsed.get("is_veg", True)),
+            offline_mode=offline_mode,
         )
         return {"ok": True, "parsed": parsed, "validation": valid_res, "expiry": expiry_res}
 
@@ -270,6 +276,8 @@ def _handle(action: str, payload: dict[str, Any]) -> dict[str, Any]:
             storage_mode=str(payload.get("storage_mode") or "Hot Held (>60°C)"),
             temperature_c=temp_val,
             perishability_type=str(payload.get("perishability_type") or "perishable"),
+            allergens=payload.get("allergens"),
+            allergen_notes=payload.get("allergen_notes"),
             expiry_approved=bool(payload.get("expiry_approved", True)),
             max_distance_km=max_dist,
             auto_split=bool(payload.get("auto_split", True)),

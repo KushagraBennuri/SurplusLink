@@ -9,6 +9,7 @@ import streamlit as st
 
 from db import (
     DEFAULT_DB_PATH,
+    FSSAI_ALLERGENS,
     FSSAI_STORAGE_MODES,
     LARGE_ORDER_SPLIT_THRESHOLD,
     MYSURU_NEIGHBORHOOD_OPTIONS,
@@ -22,6 +23,7 @@ from db import (
     create_ngo_with_account,
     create_priority_driver_offer,
     escalate_offer,
+    format_allergen_display,
     get_donor_summary,
     get_driver_portal_data,
     get_impact_leaderboards,
@@ -32,6 +34,7 @@ from db import (
     get_volunteer_driver_statuses,
     handle_claimed_pickup_failure,
     mark_delivered,
+    normalize_allergens,
     opt_in_open_pickup_driver,
     plan_multi_ngo_split,
     release_pickup_driver,
@@ -48,6 +51,7 @@ from intake_ai import (
     KANNADA_SAMPLE_NOTE,
     estimate_portions_from_input,
     get_openrouter_status,
+    infer_allergens_from_food,
     parse_surplus_intake,
     suggest_expiry_window,
     transcribe_voice_intake,
@@ -178,6 +182,27 @@ def _parse_optional_temp(raw_temp: str) -> tuple[bool, float | None, str]:
         return False, None, "Enter a numeric temperature in °C (for example 68 or 4), or leave blank."
 
 
+def _allergen_table_cell(allergens: Any, allergen_notes: str | None = None) -> str:
+    return format_allergen_display(allergens, allergen_notes, empty_label="None")
+
+
+def _render_allergen_banner(allergens: Any, allergen_notes: str | None = None, prefix_label: str = "") -> None:
+    allergen_csv, clean_note = normalize_allergens(allergens, allergen_notes)
+    if not allergen_csv and not clean_note:
+        return
+    parts: list[str] = []
+    if allergen_csv:
+        parts.append(f"**Contains:** {allergen_csv}")
+    if clean_note:
+        parts.append(f"**Kitchen / Cross-Contact Note:** {clean_note}")
+    lead = f"{prefix_label} " if prefix_label else ""
+    render_callout(
+        f"{lead}" + " · ".join(parts),
+        kind="warn",
+        title="Allergen Warning (Informational)",
+    )
+
+
 CONTAINER_PRESET_OPTIONS = (
     "Auto-detect from photo / description",
     "Full Catering Steel Tray (GN 1/1 · ~28 portions each)",
@@ -223,6 +248,8 @@ def render_surplus_composer(
     k_donor_loc = f"{prefix}_pickup_loc"
     k_enable_split = f"{prefix}_enable_split"
     k_split_auto_prev = f"{prefix}_split_auto_prev"
+    k_allergens = f"{prefix}_allergens"
+    k_allergen_notes = f"{prefix}_allergen_notes"
 
     # Initialize scoped composer session keys once
     if k_note not in st.session_state:
@@ -251,6 +278,10 @@ def render_surplus_composer(
         st.session_state[k_expiry_ok] = False
     if k_donor_loc not in st.session_state:
         st.session_state[k_donor_loc] = default_location
+    if k_allergens not in st.session_state:
+        st.session_state[k_allergens] = infer_allergens_from_food(st.session_state[k_food])[0]
+    if k_allergen_notes not in st.session_state:
+        st.session_state[k_allergen_notes] = ""
 
     # Apply any queued composer updates BEFORE Streamlit widgets instantiate (prevents StreamlitAPIException)
     pending_apply_key = f"{prefix}_pending_composer_apply"
@@ -279,13 +310,30 @@ def render_surplus_composer(
             st.session_state[k_expiry_ok] = bool(queued_updates["expiry_ok"])
         if "enable_split" in queued_updates:
             st.session_state[k_enable_split] = bool(queued_updates["enable_split"])
+        if "allergens" in queued_updates:
+            st.session_state[k_allergens] = [
+                a for a in (queued_updates.get("allergens") or []) if a in FSSAI_ALLERGENS
+            ]
+        if "allergen_notes" in queued_updates:
+            st.session_state[k_allergen_notes] = str(queued_updates.get("allergen_notes") or "")
         st.session_state[pending_apply_key] = None
 
     pending_food_key = f"{prefix}_pending_food_fix"
     if st.session_state.get(pending_food_key):
-        st.session_state[k_food] = str(st.session_state[pending_food_key])
+        new_food_fix = str(st.session_state[pending_food_key])
+        st.session_state[k_food] = new_food_fix
+        st.session_state[k_allergens] = infer_allergens_from_food(new_food_fix)[0]
         st.session_state[pending_food_key] = None
         st.session_state[k_expiry_ok] = False
+
+    pending_allergens_key = f"{prefix}_pending_allergens_apply"
+    if isinstance(st.session_state.get(pending_allergens_key), list):
+        merged = list(st.session_state[k_allergens])
+        for a in st.session_state[pending_allergens_key]:
+            if a in FSSAI_ALLERGENS and a not in merged:
+                merged.append(a)
+        st.session_state[k_allergens] = merged
+        st.session_state[pending_allergens_key] = None
 
     pending_safe_key = f"{prefix}_pending_safe_apply"
     if st.session_state.get(pending_safe_key) is not None:
@@ -401,6 +449,8 @@ def render_surplus_composer(
                             )
                         if v_res.get("ok"):
                             v_data = v_res.get("parsed") if isinstance(v_res.get("parsed"), dict) else v_res
+                            v_allergens = list(v_data.get("allergens") or [])
+                            v_all_notes = str(v_data.get("allergen_notes") or "")
                             st.session_state[pending_apply_key] = {
                                 "note": v_res.get("transcript") or donor_note,
                                 "food": str(v_data.get("food_name") or v_res.get("food_name") or st.session_state[k_food]),
@@ -408,11 +458,14 @@ def render_surplus_composer(
                                 "qty": max(5, min(600, int(v_data.get("quantity", 40)))),
                                 "perish": str(v_data.get("perishability_type", "perishable")),
                                 "safe_hours": float(v_data.get("safe_hours", 4.0)),
+                                "allergens": v_allergens,
+                                "allergen_notes": v_all_notes,
                                 "expiry_ok": False,
                             }
+                            all_msg = f" Allergens detected: {', '.join(v_allergens)}." if v_allergens else ""
                             st.session_state[k_status] = (
                                 "success" if v_res.get("provider") == "openrouter" else "info",
-                                v_res["message"],
+                                f"{v_res['message']}{all_msg}",
                             )
                         else:
                             st.session_state[k_status] = ("warn", v_res.get("message", "Use Live Browser Dictation above for Kannada/English speech."))
@@ -462,17 +515,22 @@ def render_surplus_composer(
                 offline_mode=offline_mode,
             )
         if parsed["ok"]:
+            p_allergens = list(parsed.get("allergens") or [])
+            p_all_notes = str(parsed.get("allergen_notes") or "")
             st.session_state[pending_apply_key] = {
                 "food": parsed["food_name"],
                 "is_veg": bool(parsed["is_veg"]),
                 "qty": max(5, min(600, int(parsed["quantity"]))),
                 "perish": parsed.get("perishability_type", "perishable"),
                 "safe_hours": float(parsed["safe_hours"]),
+                "allergens": p_allergens,
+                "allergen_notes": p_all_notes,
                 "expiry_ok": False,
             }
+            all_msg = f" Allergens detected: {', '.join(p_allergens)}." if p_allergens else ""
             st.session_state[k_status] = (
                 "success" if parsed.get("provider") == "openrouter" else "info",
-                parsed["message"],
+                f"{parsed['message']}{all_msg}",
             )
         else:
             st.session_state[k_status] = ("warn", parsed["message"])
@@ -653,6 +711,43 @@ def render_surplus_composer(
             )
         )
         temp_valid, parsed_temp_val, temp_err = _parse_optional_temp(temp_raw)
+
+    # FSSAI / Indian Food Allergen Disclosure (Multiselect + Custom Notes + Dish Hint)
+    al_col1, al_col2 = st.columns([1.45, 1])
+    selected_allergens = al_col1.multiselect(
+        "Allergens Present (FSSAI / Indian Staples — Informational Warnings)",
+        options=list(FSSAI_ALLERGENS),
+        key=k_allergens,
+        help="Select all allergens contained in this batch. Leave empty if verified free of these major allergens.",
+    )
+    allergen_notes_val = al_col2.text_input(
+        "Custom Allergen / Cross-Contamination Notes (Optional)",
+        key=k_allergen_notes,
+        placeholder="e.g., Shared cashew kitchen, contains coconut/hing",
+    )
+
+    inferred_for_dish, _ = infer_allergens_from_food(food_item_val, donor_note)
+    missing_suggested_allergens = [a for a in inferred_for_dish if a not in selected_allergens]
+    if missing_suggested_allergens:
+        hint_c1, hint_c2 = st.columns([2.5, 1.2])
+        with hint_c1:
+            render_callout(
+                f"Based on **{food_item_val.strip() or 'your dish'}**, consider disclosing: **{', '.join(missing_suggested_allergens)}**.",
+                kind="warn",
+                title="Suggested Allergen Check",
+            )
+        with hint_c2:
+            if st.button(
+                f"Add {', '.join(missing_suggested_allergens)}",
+                use_container_width=True,
+                key=f"{prefix}_add_suggested_allergens",
+            ):
+                st.session_state[pending_allergens_key] = missing_suggested_allergens
+                st.rerun()
+    elif not selected_allergens and not allergen_notes_val.strip():
+        st.caption(
+            "No major allergens selected — NGOs and volunteer drivers will see 'None declared' on dispatch alerts and FSSAI logs."
+        )
 
     # AI-suggested expiry window + explicit user approval
     exp_cache_key = f"{prefix}_expiry_cache"
@@ -884,6 +979,8 @@ def render_surplus_composer(
                 portion_estimate_min=st.session_state.get(k_pmin),
                 portion_estimate_max=st.session_state.get(k_pmax),
                 portion_estimate_note=st.session_state.get(k_pnote) or None,
+                allergens=selected_allergens,
+                allergen_notes=allergen_notes_val.strip() or None,
                 auto_split=bool(use_multi_split),
                 custom_splits=custom_splits_payload,
             )
@@ -1013,6 +1110,7 @@ def render_donor_portal(
                         "Food Item": item["food_item"],
                         "Portions": item["quantity"],
                         "Diet": "Veg" if item["is_veg"] else "Non-Veg",
+                        "Allergens": _allergen_table_cell(item.get("allergens"), item.get("allergen_notes")),
                         "Storage & Temp": _format_storage_temp(item.get("storage_mode"), item.get("temperature_c")),
                         "Status": ("URGENT · " if item.get("urgency_broadcast") else "") + stage,
                         "Pickup Limit": pickup_str,
@@ -1041,10 +1139,26 @@ def render_donor_portal(
         q1, q2, q3 = st.columns(3)
         quick_res: tuple[bool, str] | None = None
         if q1.button("50 Veg Pulao & Kurma (4h)", use_container_width=True):
-            ok, msg, _ = post_and_match_fn(donor_name, donor_location, "Vegetable Pulao & Kurma", 50, True, 4.0)
+            ok, msg, _ = post_and_match_fn(
+                donor_name,
+                donor_location,
+                "Vegetable Pulao & Kurma",
+                50,
+                True,
+                4.0,
+                allergens=["Dairy / Milk", "Tree Nuts"],
+            )
             quick_res = (ok, msg)
         if q2.button("45 Bisi Bele Bath (4h)", use_container_width=True):
-            ok, msg, _ = post_and_match_fn(donor_name, donor_location, "Bisi Bele Bath", 45, True, 4.0)
+            ok, msg, _ = post_and_match_fn(
+                donor_name,
+                donor_location,
+                "Bisi Bele Bath",
+                45,
+                True,
+                4.0,
+                allergens=["Mustard"],
+            )
             quick_res = (ok, msg)
         if q3.button("80 Sealed Dry Ration Packs (48h)", use_container_width=True):
             ok, msg, _ = post_and_match_fn(
@@ -1056,6 +1170,7 @@ def render_donor_portal(
                 48.0,
                 storage_mode="Sealed Dry Goods (Ambient)",
                 perishability_type="non_perishable",
+                allergens=[],
             )
             quick_res = (ok, msg)
 
@@ -1117,6 +1232,7 @@ def render_donor_portal(
                 f'<div class="sl-section-title">Batch #{lid}{split_suffix} · {item["food_item"]} ({item["quantity"]} meals · {"Veg" if item["is_veg"] else "Non-Veg"}){urgent_suffix}</div>',
                 unsafe_allow_html=True,
             )
+            _render_allergen_banner(item.get("allergens"), item.get("allergen_notes"))
 
             if item["status"] == "claimed" and accepted:
                 p_dl = datetime.fromisoformat(item["pickup_deadline"]) if item.get("pickup_deadline") else now + timedelta(minutes=PICKUP_WINDOW_MINUTES)
@@ -1233,6 +1349,8 @@ def render_donor_portal(
                     quantity=int(item["quantity"]),
                     is_veg=bool(item["is_veg"]),
                     perishability_type=str(item.get("perishability_type") or "perishable"),
+                    allergens=item.get("allergens"),
+                    allergen_notes=item.get("allergen_notes"),
                     ngo_name=accepted["ngo_name"],
                     handover_pin=item.get("handover_pin"),
                     pickup_deadline=item.get("pickup_deadline") or p_label,
@@ -1274,6 +1392,8 @@ def render_donor_portal(
                     quantity=int(item["quantity"]),
                     is_veg=bool(item["is_veg"]),
                     perishability_type=str(item.get("perishability_type") or "perishable"),
+                    allergens=item.get("allergens"),
+                    allergen_notes=item.get("allergen_notes"),
                     ngo_name=target_ngo,
                     donor_lat=item.get("latitude"),
                     donor_lng=item.get("longitude"),
@@ -1326,7 +1446,7 @@ def render_donor_portal(
         )
         records = summary["audit_records"]
         f1, f2 = st.columns([2, 1])
-        q = f1.text_input("Search food item, NGO, or notes", placeholder="Filter kitchen history...", key="donor_log_q").strip().lower()
+        q = f1.text_input("Search food item, allergens, NGO, or notes", placeholder="Filter kitchen history...", key="donor_log_q").strip().lower()
         st_filter = f2.selectbox(
             "Outcome",
             ["All", "Delivered", "Claimed", "Open", "Broadcast", "Cancelled", "Refused", "Expired"],
@@ -1339,7 +1459,7 @@ def render_donor_portal(
             disp_status = "Broadcast" if (row["status"] == "open" and row.get("broadcast_mode")) else row["status"].title()
             if st_filter != "All" and disp_status != st_filter:
                 continue
-            hay = " ".join(str(row.get(k) or "") for k in ("food_item", "claimed_by_ngo", "assigned_driver", "cancel_reason")).lower()
+            hay = " ".join(str(row.get(k) or "") for k in ("food_item", "allergens", "allergen_notes", "claimed_by_ngo", "assigned_driver", "cancel_reason")).lower()
             if q and q not in hay:
                 continue
             filtered_raw_rows.append(row)
@@ -1350,6 +1470,7 @@ def render_donor_portal(
                     "Food Item": row["food_item"],
                     "Meals": row["quantity"],
                     "Diet": "Veg" if row["is_veg"] else "Non-Veg",
+                    "Allergens": _allergen_table_cell(row.get("allergens"), row.get("allergen_notes")),
                     "Storage & Temp": _format_storage_temp(row.get("storage_mode"), row.get("temperature_c")),
                     "FSSAI": "Confirmed" if row.get("fssai_confirmed") else "Refused",
                     "Claiming NGO": row.get("claimed_by_ngo") or "Unclaimed",
@@ -1461,13 +1582,15 @@ def render_ngo_portal(
                 win_dl = datetime.fromisoformat(offer["offer_created_at"]) + timedelta(minutes=15)
                 _, win_label = _format_window_countdown(win_dl, now, "00:00 (Expiring)")
                 diet_str = "Vegetarian" if offer["is_veg"] else "Non-Vegetarian"
+                all_str = format_allergen_display(offer.get("allergens"), offer.get("allergen_notes"))
 
                 render_callout(
                     f"**Batch #{lid}: {offer['food_item']}** ({offer['quantity']} meals · {diet_str}) from **{offer['donor_name']}** "
-                    f"({offer['donor_location']} · ~**{offer['distance_km']:.1f} km** road distance). Safe window: **{safe_label}** · Reply window: **{win_label}** · FSSAI attested.",
+                    f"({offer['donor_location']} · ~**{offer['distance_km']:.1f} km** road distance). Allergens: **{all_str}** · Safe window: **{safe_label}** · Reply window: **{win_label}** · FSSAI attested.",
                     kind="info",
                     title=f"Priority Offer #{offer['escalated_rank']}",
                 )
+                _render_allergen_banner(offer.get("allergens"), offer.get("allergen_notes"))
                 a_col, d_col = st.columns(2)
                 if a_col.button("Accept Offer & Generate Handover PIN", key=f"ngo_acc_{oid}", type="primary", use_container_width=True):
                     elapsed = max(1.0, min(15.0, (now - datetime.fromisoformat(offer["offer_created_at"])).total_seconds() / 60.0))
@@ -1526,13 +1649,15 @@ def render_ngo_portal(
                 safe_dt = datetime.fromisoformat(b_offer["safe_until"])
                 _, safe_label = _format_remaining(safe_dt, now)
                 diet_str = "Vegetarian" if b_offer["is_veg"] else "Non-Vegetarian"
+                all_str = format_allergen_display(b_offer.get("allergens"), b_offer.get("allergen_notes"))
 
                 render_callout(
                     f"**Batch #{lid}: {b_offer['food_item']}** ({b_offer['quantity']} meals · {diet_str}) at **{b_offer['donor_name']}** "
-                    f"({b_offer['donor_location']} · ~**{b_offer['distance_km']:.1f} km**). Safe window: **{safe_label}**. First verified NGO to claim locks pickup.",
+                    f"({b_offer['donor_location']} · ~**{b_offer['distance_km']:.1f} km**). Allergens: **{all_str}** · Safe window: **{safe_label}**. First verified NGO to claim locks pickup.",
                     kind="warn",
                     title="Broadcast Alert",
                 )
+                _render_allergen_banner(b_offer.get("allergens"), b_offer.get("allergen_notes"))
                 if st.button(f"Claim Batch #{lid} Now (30-Min Limit + PIN)", key=f"ngo_bcast_{oid}", type="primary"):
                     acc_res = respond_to_offer(
                         offer_id=oid,
@@ -1598,6 +1723,7 @@ def render_ngo_portal(
                     {"label": "Safe-Until Expiry", "value": safe_label, "sub": temp_txt, "tone": "warn" if mins_left <= 60 else "positive"},
                 ]
             )
+            _render_allergen_banner(pk.get("allergens"), pk.get("allergen_notes"))
 
             # Interactive OpenStreetMap Donor -> NGO pickup route
             route_entry = [
@@ -1614,6 +1740,8 @@ def render_ngo_portal(
                     "food_item": pk["food_item"],
                     "quantity": pk["quantity"],
                     "is_veg": pk["is_veg"],
+                    "allergens": pk.get("allergens") or "",
+                    "allergen_notes": pk.get("allergen_notes") or "",
                     "listing_status": "claimed",
                     "distance_km": pk["distance_km"],
                     "assigned_driver": pk.get("assigned_driver") or "Pending assignment",
@@ -1802,6 +1930,8 @@ def render_ngo_portal(
                 quantity=int(pk["quantity"]),
                 is_veg=bool(pk["is_veg"]),
                 perishability_type=str(pk.get("perishability_type") or "perishable"),
+                allergens=pk.get("allergens"),
+                allergen_notes=pk.get("allergen_notes"),
                 ngo_name=ngo["name"],
                 handover_pin=pk.get("handover_pin"),
                 pickup_deadline=pk.get("pickup_deadline") or p_label,
@@ -1895,6 +2025,7 @@ def render_ngo_portal(
                     "Donor Kitchen": h["donor_name"],
                     "Food Item": h["food_item"],
                     "Meals": h["quantity"],
+                    "Allergens": _allergen_table_cell(h.get("allergens"), h.get("allergen_notes")),
                     "Round": "Broadcast" if h["is_broadcast"] else f"Priority #{h['escalated_rank']}",
                     "Your Outcome": h["offer_status"].replace("_", " ").title(),
                     "Reply (min)": f"{h['reply_minutes']:.1f}" if h["reply_minutes"] is not None else "Pending",
@@ -1994,13 +2125,16 @@ def render_driver_portal(
                 p_dl = datetime.fromisoformat(d_off["pickup_deadline"]) if d_off.get("pickup_deadline") else now + timedelta(minutes=PICKUP_WINDOW_MINUTES)
                 _, p_label = _format_window_countdown(p_dl, now, "Overdue")
                 badge_title = "Broadcast Pickup Offer" if d_off.get("is_broadcast") else f"Priority Pickup Offer #{d_off['escalated_rank']}"
+                all_str = format_allergen_display(d_off.get("allergens"), d_off.get("allergen_notes"))
                 render_callout(
                     f"**Batch #{lid}: {d_off['food_item']}** ({d_off['quantity']} meals · {'Veg' if d_off['is_veg'] else 'Non-Veg'}) · "
+                    f"Allergens: **{all_str}** · "
                     f"**Pickup:** {d_off['donor_name']} ({d_off['donor_location']}) → **Drop-off:** {d_off.get('ngo_name') or 'NGO'} ({d_off.get('ngo_location') or ''}) · "
                     f"~**{float(d_off.get('pickup_distance_km') or d_off['distance_km']):.1f} km** to kitchen · Reply window: **{win_label}** · Pickup deadline: **{p_label}**.",
                     kind="warn" if d_off.get("is_broadcast") else "info",
                     title=badge_title,
                 )
+                _render_allergen_banner(d_off.get("allergens"), d_off.get("allergen_notes"))
                 d_c1, d_c2 = st.columns(2)
                 elapsed_min = max(1.0, min(15.0, (now - datetime.fromisoformat(d_off["offer_created_at"])).total_seconds() / 60.0))
                 if d_c1.button(f"Accept Pickup (Batch #{lid})", key=f"drv_offer_acc_{doff_id}", type="primary", use_container_width=True):
@@ -2056,13 +2190,16 @@ def render_driver_portal(
                 p_dl = datetime.fromisoformat(item["pickup_deadline"]) if item.get("pickup_deadline") else now + timedelta(minutes=PICKUP_WINDOW_MINUTES)
                 _, p_label = _format_window_countdown(p_dl, now, "Overdue")
                 need_badge = "NGO Needs Volunteer Transport" if not item["ngo_has_vehicle"] else "Transport Open"
+                all_str = format_allergen_display(item.get("allergens"), item.get("allergen_notes"))
                 render_callout(
                     f"**Batch #{lid}: {item['food_item']}** ({item['quantity']} meals · {'Veg' if item['is_veg'] else 'Non-Veg'}) · "
+                    f"Allergens: **{all_str}** · "
                     f"**Pickup:** {item['donor_name']} ({item['donor_location']}) → **Drop-off:** {item['ngo_name']} ({item['ngo_location']}) · "
                     f"~**{item['distance_km']:.1f} km** road route · Deadline: **{p_label}**.",
                     kind="info",
                     title=need_badge,
                 )
+                _render_allergen_banner(item.get("allergens"), item.get("allergen_notes"))
                 if st.button(f"Accept Pickup Dispatch for Batch #{lid}", key=f"drv_accept_{lid}", type="primary"):
                     try:
                         opt_in_open_pickup_driver(lid, driver["name"], db_path=DEFAULT_DB_PATH)
@@ -2113,13 +2250,15 @@ def render_driver_portal(
             ]
         )
 
+        all_manifest = format_allergen_display(active.get("allergens"), active.get("allergen_notes"))
         render_callout(
             f"**Pickup From:** {active['donor_name']} ({active['donor_location']}) → "
             f"**Deliver To:** {active['ngo_name']} ({active['ngo_location']}) · "
-            f"**Cargo:** {active['food_item']} ({active['quantity']} meals).",
+            f"**Cargo:** {active['food_item']} ({active['quantity']} meals) · **Allergens:** {all_manifest}.",
             kind="info",
             title=f"Batch #{lid} Route Manifest",
         )
+        _render_allergen_banner(active.get("allergens"), active.get("allergen_notes"))
 
         # OpenStreetMap Donor -> NGO route map
         render_mysuru_osm_map(
@@ -2213,6 +2352,8 @@ def render_driver_portal(
             quantity=int(active["quantity"]),
             is_veg=bool(active["is_veg"]),
             perishability_type=str(active.get("perishability_type") or "perishable"),
+            allergens=active.get("allergens"),
+            allergen_notes=active.get("allergen_notes"),
             ngo_name=active["ngo_name"],
             handover_pin=active.get("handover_pin"),
             pickup_deadline=active.get("pickup_deadline") or p_label,
@@ -2259,6 +2400,7 @@ def render_driver_portal(
                     "Donor Kitchen": r["donor_name"],
                     "Destination NGO": r.get("ngo_name") or "Verified Mysuru NGO",
                     "Food Item": r["food_item"],
+                    "Allergens": _allergen_table_cell(r.get("allergens"), r.get("allergen_notes")),
                     "Meals": r["quantity"],
                     "Delivery Proof": "Photo + PIN" if r.get("delivery_photo_name") else "PIN Verified",
                 }

@@ -66,6 +66,134 @@ NON_PERISHABLE_STORAGE_MODES: tuple[str, ...] = (
     "Canned / Tetra-Pack (Unopened)",
 )
 
+# Standardized FSSAI / Indian culinary allergen categories
+FSSAI_ALLERGENS: tuple[str, ...] = (
+    "Dairy / Milk",
+    "Peanuts",
+    "Tree Nuts",
+    "Gluten / Wheat",
+    "Soy",
+    "Sesame",
+    "Mustard",
+    "Egg",
+    "Fish & Shellfish",
+)
+
+ALLERGEN_ALIASES: dict[str, str] = {
+    "dairy": "Dairy / Milk",
+    "milk": "Dairy / Milk",
+    "dairy / milk": "Dairy / Milk",
+    "dairy/milk": "Dairy / Milk",
+    "ghee": "Dairy / Milk",
+    "paneer": "Dairy / Milk",
+    "curd": "Dairy / Milk",
+    "butter": "Dairy / Milk",
+    "cheese": "Dairy / Milk",
+    "cream": "Dairy / Milk",
+    "lactose": "Dairy / Milk",
+    "peanut": "Peanuts",
+    "peanuts": "Peanuts",
+    "groundnut": "Peanuts",
+    "groundnuts": "Peanuts",
+    "tree nut": "Tree Nuts",
+    "tree nuts": "Tree Nuts",
+    "nuts": "Tree Nuts",
+    "nut": "Tree Nuts",
+    "cashew": "Tree Nuts",
+    "cashews": "Tree Nuts",
+    "almond": "Tree Nuts",
+    "almonds": "Tree Nuts",
+    "pistachio": "Tree Nuts",
+    "walnut": "Tree Nuts",
+    "gluten": "Gluten / Wheat",
+    "wheat": "Gluten / Wheat",
+    "gluten / wheat": "Gluten / Wheat",
+    "gluten/wheat": "Gluten / Wheat",
+    "maida": "Gluten / Wheat",
+    "atta": "Gluten / Wheat",
+    "rava": "Gluten / Wheat",
+    "sooji": "Gluten / Wheat",
+    "soy": "Soy",
+    "soya": "Soy",
+    "soybean": "Soy",
+    "soybeans": "Soy",
+    "sesame": "Sesame",
+    "til": "Sesame",
+    "mustard": "Mustard",
+    "rai": "Mustard",
+    "egg": "Egg",
+    "eggs": "Egg",
+    "fish": "Fish & Shellfish",
+    "shellfish": "Fish & Shellfish",
+    "fish & shellfish": "Fish & Shellfish",
+    "fish/shellfish": "Fish & Shellfish",
+    "prawn": "Fish & Shellfish",
+    "prawns": "Fish & Shellfish",
+    "shrimp": "Fish & Shellfish",
+    "crab": "Fish & Shellfish",
+    "seafood": "Fish & Shellfish",
+}
+
+
+def normalize_allergens(
+    allergens: list[str] | tuple[str, ...] | set[str] | str | None = None,
+    allergen_notes: str | None = None,
+) -> tuple[str, str]:
+    """Canonicalize FSSAI/Indian allergen tags and clean optional custom allergen notes."""
+    raw_items: list[str] = []
+    if isinstance(allergens, str):
+        raw_items = [part.strip() for part in re.split(r"[,;\n]+", allergens) if part.strip()]
+    elif isinstance(allergens, (list, tuple, set)):
+        for item in allergens:
+            text = str(item or "").strip()
+            if text:
+                raw_items.extend(part.strip() for part in re.split(r"[,;\n]+", text) if part.strip())
+
+    canonical_selected: list[str] = []
+    extra_notes: list[str] = []
+    for token in raw_items:
+        low = token.lower()
+        if low in ("none", "none declared", "no allergens", "allergen-free", "allergen free", "nil", "n/a"):
+            continue
+        mapped = ALLERGEN_ALIASES.get(low)
+        if mapped is None:
+            for canon in FSSAI_ALLERGENS:
+                if low == canon.lower():
+                    mapped = canon
+                    break
+        if mapped is not None:
+            if mapped not in canonical_selected:
+                canonical_selected.append(mapped)
+        elif token not in extra_notes:
+            extra_notes.append(token)
+
+    order_index = {name: idx for idx, name in enumerate(FSSAI_ALLERGENS)}
+    canonical_selected.sort(key=lambda name: order_index.get(name, 999))
+
+    cleaned_note = " ".join((allergen_notes or "").split()).strip()
+    if extra_notes:
+        extra_str = ", ".join(extra_notes)
+        cleaned_note = f"{cleaned_note}; {extra_str}".strip("; ").strip() if cleaned_note else extra_str
+
+    return ", ".join(canonical_selected), cleaned_note[:240]
+
+
+def format_allergen_display(
+    allergens: str | list[str] | tuple[str, ...] | None = None,
+    allergen_notes: str | None = None,
+    empty_label: str = "None declared",
+) -> str:
+    """Format canonical allergens and custom notes into a concise display string."""
+    allergen_csv, clean_note = normalize_allergens(allergens, allergen_notes)
+    if allergen_csv and clean_note:
+        return f"{allergen_csv} (Note: {clean_note})"
+    if allergen_csv:
+        return allergen_csv
+    if clean_note:
+        return f"Note: {clean_note}"
+    return empty_label
+
+
 # Delivery photo upload limits (defense-in-depth validation)
 MAX_DELIVERY_PHOTO_BYTES = 2 * 1024 * 1024
 ALLOWED_PHOTO_MIMES: tuple[str, ...] = ("image/jpeg", "image/png", "image/webp")
@@ -565,6 +693,8 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 fssai_confirmed INTEGER NOT NULL DEFAULT 1 CHECK (fssai_confirmed IN (0, 1)),
                 storage_mode TEXT NOT NULL DEFAULT 'Hot Held (>60°C)',
                 temperature_c REAL,
+                allergens TEXT NOT NULL DEFAULT '',
+                allergen_notes TEXT NOT NULL DEFAULT '',
                 parent_listing_id INTEGER,
                 split_label TEXT,
                 urgency_broadcast INTEGER NOT NULL DEFAULT 0 CHECK (urgency_broadcast IN (0, 1)),
@@ -747,6 +877,13 @@ def ensure_schema_current(db_path: str | Path | None = None) -> bool:
             )
             if not schema_ok:
                 return False
+
+            # Non-destructive additive upgrade for existing databases missing allergen columns
+            missing_allergen_cols = [c for c in ("allergens", "allergen_notes") if c not in listing_cols]
+            if missing_allergen_cols:
+                for col_name in missing_allergen_cols:
+                    conn.execute(f"ALTER TABLE listings ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
+                conn.commit()
 
             # Non-destructive additive upgrade for existing databases missing driver_offers or sessions
             if not {"driver_offers", "sessions"}.issubset(tables):
@@ -984,6 +1121,8 @@ def build_whatsapp_dispatch_url(
     donor_location: str,
     is_veg: bool = True,
     perishability_type: str = "perishable",
+    allergens: list[str] | tuple[str, ...] | str | None = None,
+    allergen_notes: str | None = None,
     ngo_name: str = "",
     handover_pin: str | None = None,
     pickup_deadline: str | None = None,
@@ -993,7 +1132,7 @@ def build_whatsapp_dispatch_url(
     stage: str = "Priority Offer",
     phone: str | None = None,
 ) -> str:
-    """Build a 100% free 1-tap WhatsApp click-to-chat (wa.me) dispatch URL with bilingual details & OSM coordinates."""
+    """Build a 100% free 1-tap WhatsApp click-to-chat (wa.me) dispatch URL with bilingual details, allergens & OSM coordinates."""
     effective_phone = recipient_phone or phone or ""
     digits = re.sub(r"\D", "", effective_phone)
     if len(digits) == 10:
@@ -1005,11 +1144,13 @@ def build_whatsapp_dispatch_url(
 
     diet_txt = "Veg" if is_veg else "Non-Veg"
     cat_txt = "Non-Perishable (Flexible Window)" if perishability_type == "non_perishable" else "Perishable Cooked Food"
+    allergen_txt = format_allergen_display(allergens, allergen_notes)
     lines = [
         f"SurplusLink Mysuru | {stage} (Batch #{listing_id})",
         f"Namaskara{' ' + ngo_name if ngo_name else ''} / ನಮಸ್ಕಾರ",
         f"Food: {food_item} ({quantity} portions, {diet_txt})",
         f"Type: {cat_txt}",
+        f"Allergens: {allergen_txt}",
         f"Pickup: {donor_name}, {donor_location}",
     ]
     if handover_pin:
@@ -1831,6 +1972,8 @@ def create_listing(
     portion_estimate_min: int | None = None,
     portion_estimate_max: int | None = None,
     portion_estimate_note: str | None = None,
+    allergens: list[str] | tuple[str, ...] | set[str] | str | None = None,
+    allergen_notes: str | None = None,
     parent_listing_id: int | None = None,
     split_label: str | None = None,
     urgency_broadcast: bool = False,
@@ -1843,6 +1986,7 @@ def create_listing(
     if quantity <= 0:
         raise ValueError("Surplus listing quantity must be greater than zero.")
 
+    allergen_csv, clean_allergen_notes = normalize_allergens(allergens, allergen_notes)
     perish = "non_perishable" if perishability_type == "non_perishable" else "perishable"
     effective_storage = (
         storage_mode
@@ -1904,10 +2048,10 @@ def create_listing(
                 weekday, cooked_at, safe_until, status, perishability_type, urgency_tier,
                 ai_suggested_expiry_hours, expiry_approved, portion_estimate_min,
                 portion_estimate_max, portion_estimate_note, fssai_confirmed,
-                storage_mode, temperature_c, parent_listing_id, split_label,
-                urgency_broadcast, broadcast_mode, cancel_reason
+                storage_mode, temperature_c, allergens, allergen_notes,
+                parent_listing_id, split_label, urgency_broadcast, broadcast_mode, cancel_reason
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
                 donor_name,
@@ -1931,6 +2075,8 @@ def create_listing(
                 1 if fssai_confirmed else 0,
                 effective_storage,
                 None if perish == "non_perishable" else (float(temperature_c) if temperature_c is not None else None),
+                allergen_csv,
+                clean_allergen_notes,
                 int(parent_listing_id) if parent_listing_id is not None else None,
                 split_label,
                 1 if auto_urgency else 0,
@@ -1956,6 +2102,8 @@ def create_listing(
         "urgency_broadcast": auto_urgency,
         "storage_mode": effective_storage,
         "temperature_c": None if perish == "non_perishable" else (float(temperature_c) if temperature_c is not None else None),
+        "allergens": allergen_csv,
+        "allergen_notes": clean_allergen_notes,
         "split_label": split_label,
     }
 
@@ -2097,6 +2245,8 @@ def create_and_dispatch_surplus(
     portion_estimate_min: int | None = None,
     portion_estimate_max: int | None = None,
     portion_estimate_note: str | None = None,
+    allergens: list[str] | tuple[str, ...] | set[str] | str | None = None,
+    allergen_notes: str | None = None,
     custom_splits: list[dict[str, Any]] | None = None,
     max_distance_km: float | None = None,
     auto_split: bool = True,
@@ -2105,6 +2255,7 @@ def create_and_dispatch_surplus(
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Create surplus batch(es) with perishability/FSSAI safety gate, Urgency Auto-Broadcast (<60m), and Interactive/Auto Multi-NGO Splitting."""
+    allergen_csv, clean_allergen_notes = normalize_allergens(allergens, allergen_notes)
     perish = "non_perishable" if perishability_type == "non_perishable" else "perishable"
     effective_storage = (
         storage_mode
@@ -2159,6 +2310,8 @@ def create_and_dispatch_surplus(
             portion_estimate_min=portion_estimate_min,
             portion_estimate_max=portion_estimate_max,
             portion_estimate_note=portion_estimate_note,
+            allergens=allergen_csv,
+            allergen_notes=clean_allergen_notes,
             latitude=lat,
             longitude=lng,
             now=current,
@@ -2170,6 +2323,8 @@ def create_and_dispatch_surplus(
             "was_split": False,
             "urgency_broadcast": False,
             "perishability_type": perish,
+            "allergens": allergen_csv,
+            "allergen_notes": clean_allergen_notes,
             "listing_ids": [refused["listing_id"]],
             "primary_listing_id": refused["listing_id"],
             "dispatches": [],
@@ -2257,6 +2412,8 @@ def create_and_dispatch_surplus(
             portion_estimate_min=portion_estimate_min,
             portion_estimate_max=portion_estimate_max,
             portion_estimate_note=portion_estimate_note,
+            allergens=allergen_csv,
+            allergen_notes=clean_allergen_notes,
             urgency_broadcast=urgency_mode,
             latitude=lat,
             longitude=lng,
@@ -2277,6 +2434,8 @@ def create_and_dispatch_surplus(
                 "was_split": False,
                 "urgency_broadcast": True,
                 "perishability_type": perish,
+                "allergens": allergen_csv,
+                "allergen_notes": clean_allergen_notes,
                 "urgency_tier": created["urgency_tier"],
                 "remaining_minutes": created["remaining_minutes"],
                 "listing_ids": [lid],
@@ -2305,6 +2464,8 @@ def create_and_dispatch_surplus(
             "was_split": False,
             "urgency_broadcast": False,
             "perishability_type": perish,
+            "allergens": allergen_csv,
+            "allergen_notes": clean_allergen_notes,
             "urgency_tier": created["urgency_tier"],
             "remaining_minutes": created["remaining_minutes"],
             "listing_ids": [lid],
@@ -2348,6 +2509,8 @@ def create_and_dispatch_surplus(
             portion_estimate_min=portion_estimate_min,
             portion_estimate_max=portion_estimate_max,
             portion_estimate_note=portion_estimate_note,
+            allergens=allergen_csv,
+            allergen_notes=clean_allergen_notes,
             parent_listing_id=parent_id,
             split_label=split_tag,
             urgency_broadcast=urgency_mode,
@@ -2409,6 +2572,8 @@ def create_and_dispatch_surplus(
         "split_count": total_parts,
         "unallocated_meals": max(0, remaining_unalloc),
         "perishability_type": perish,
+        "allergens": allergen_csv,
+        "allergen_notes": clean_allergen_notes,
         "urgency_tier": "flexible" if perish == "non_perishable" else ("urgent" if urgency_mode else "standard"),
         "urgency_broadcast": urgency_mode,
         "remaining_minutes": round(remaining_minutes, 1),
@@ -2463,6 +2628,8 @@ def get_donations_audit_log(
                 l.fssai_confirmed,
                 l.storage_mode,
                 l.temperature_c,
+                l.allergens,
+                l.allergen_notes,
                 l.perishability_type,
                 l.urgency_tier,
                 l.ai_suggested_expiry_hours,
@@ -4509,6 +4676,8 @@ def get_driver_portal_data(
                     l.handover_pin,
                     l.storage_mode,
                     l.temperature_c,
+                    l.allergens,
+                    l.allergen_notes,
                     l.perishability_type,
                     l.urgency_tier,
                     l.split_label,
@@ -4552,6 +4721,8 @@ def get_driver_portal_data(
                     l.assigned_driver,
                     l.storage_mode,
                     l.temperature_c,
+                    l.allergens,
+                    l.allergen_notes,
                     l.perishability_type,
                     l.urgency_tier,
                     l.split_label,
@@ -4587,6 +4758,8 @@ def get_driver_portal_data(
                     l.delivered_at,
                     l.storage_mode,
                     l.temperature_c,
+                    l.allergens,
+                    l.allergen_notes,
                     l.delivery_photo_name,
                     l.assigned_driver,
                     n.name AS ngo_name,
@@ -5045,6 +5218,8 @@ def get_ngo_portal_data(
                     l.fssai_confirmed,
                     l.storage_mode,
                     l.temperature_c,
+                    l.allergens,
+                    l.allergen_notes,
                     l.perishability_type,
                     l.urgency_tier,
                     l.split_label,
@@ -5083,6 +5258,8 @@ def get_ngo_portal_data(
                     l.handover_pin,
                     l.storage_mode,
                     l.temperature_c,
+                    l.allergens,
+                    l.allergen_notes,
                     l.perishability_type,
                     l.urgency_tier,
                     l.split_label,
@@ -5144,6 +5321,8 @@ def get_ngo_portal_data(
                     l.donor_name,
                     l.food_item,
                     l.quantity,
+                    l.allergens,
+                    l.allergen_notes,
                     l.status AS listing_status,
                     l.assigned_driver
                 FROM offers o
@@ -5222,6 +5401,8 @@ def get_map_overlay_data(db_path: str | Path | None = None) -> dict[str, Any]:
                     l.is_veg,
                     l.status AS listing_status,
                     l.perishability_type,
+                    l.allergens,
+                    l.allergen_notes,
                     l.urgency_tier,
                     l.assigned_driver,
                     o.status AS offer_status,
@@ -5376,6 +5557,8 @@ def build_audit_csv(records: list[dict[str, Any]]) -> str:
         "Food Saved (kg)",
         "CO2e Avoided (kg)",
         "Diet",
+        "Allergens",
+        "Allergen Notes",
         "Category",
         "Urgency Tier",
         "FSSAI Attestation",
@@ -5399,6 +5582,7 @@ def build_audit_csv(records: list[dict[str, Any]]) -> str:
         temp_val = f"{float(row['temperature_c']):.1f}" if row.get("temperature_c") is not None else "N/A"
         perish_label = "Non-Perishable" if str(row.get("perishability_type") or "") == "non_perishable" else "Perishable"
         urgency_label = str(row.get("urgency_tier") or ("flexible" if perish_label == "Non-Perishable" else "standard")).title()
+        allergen_csv, allergen_notes_clean = normalize_allergens(row.get("allergens"), row.get("allergen_notes"))
         writer.writerow(
             [
                 _sanitize_csv_cell(f"#{row.get('id', '')}"),
@@ -5412,6 +5596,8 @@ def build_audit_csv(records: list[dict[str, Any]]) -> str:
                 kg,
                 co2,
                 "Veg" if row.get("is_veg") else "Non-Veg",
+                _sanitize_csv_cell(allergen_csv or "None declared"),
+                _sanitize_csv_cell(allergen_notes_clean or "—"),
                 perish_label,
                 urgency_label,
                 "Confirmed" if row.get("fssai_confirmed") else "Refused",
@@ -5454,9 +5640,18 @@ def build_fssai_handover_certificate_html(
         else "4-Digit Handover PIN Verified"
     )
     delivered_ts = record.get("delivered_at") or record.get("safe_until") or "Recorded"
+    allergen_csv, allergen_notes_clean = normalize_allergens(record.get("allergens"), record.get("allergen_notes"))
+    has_allergens = bool(allergen_csv or allergen_notes_clean)
+    allergen_display = format_allergen_display(allergen_csv, allergen_notes_clean, empty_label="None declared by donor")
 
     def esc(val: Any) -> str:
         return html.escape("" if val is None else str(val))
+
+    allergen_cell = (
+        f'<span class="allergen-warn">ALLERGEN WARNING: {esc(allergen_display)}</span>'
+        if has_allergens
+        else esc(allergen_display)
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -5470,6 +5665,7 @@ def build_fssai_handover_certificate_html(
   .title {{ font-size: 20px; font-weight: 700; margin: 0; color: #111827; }}
   .sub {{ font-size: 13px; color: #475569; margin-top: 4px; }}
   .badge {{ font-family: monospace; font-size: 12px; font-weight: 600; background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0; padding: 6px 10px; border-radius: 6px; }}
+  .allergen-warn {{ display: inline-block; background: #FFFBEB; color: #92400E; border: 1px solid #FDE68A; padding: 4px 8px; border-radius: 6px; font-weight: 600; }}
   table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }}
   th, td {{ text-align: left; padding: 10px 12px; border-bottom: 1px solid #E2E8F0; }}
   th {{ width: 34%; color: #475569; font-weight: 600; background: #F8FAFC; }}
@@ -5492,6 +5688,7 @@ def build_fssai_handover_certificate_html(
   <table>
     <tr><th>Donor Kitchen &amp; Location</th><td>{esc(record['donor_name'])} · {esc(record['location'])}</td></tr>
     <tr><th>Food Item &amp; Diet</th><td>{esc(record['food_item'])} ({'Vegetarian' if record.get('is_veg') else 'Non-Vegetarian'})</td></tr>
+    <tr><th>Declared Allergens &amp; Notes</th><td>{allergen_cell}</td></tr>
     <tr><th>Perishability &amp; Urgency</th><td>{'Non-Perishable (Packaged / Dry Goods)' if str(record.get('perishability_type') or '') == 'non_perishable' else 'Perishable (Cooked / Fresh)'} · {esc(str(record.get('urgency_tier') or 'standard').title())}</td></tr>
     <tr><th>Portions Rescued</th><td>{esc(qty)} meals</td></tr>
     <tr><th>FSSAI Hygiene Attestation</th><td>{'Confirmed by Donor Kitchen' if record.get('fssai_confirmed') else 'Not Confirmed'}</td></tr>

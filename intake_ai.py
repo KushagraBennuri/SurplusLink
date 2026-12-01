@@ -27,12 +27,18 @@ HINDI_SAMPLE_NOTE = (
     "हमारे किचन में 50 प्लेट गरम वेज पुलाव और दाल तड़का तैयार है, 4 घंटे तक सुरक्षित है"
 )
 
+from db import FSSAI_ALLERGENS, normalize_allergens
+
 SYSTEM_PROMPT = (
     "You extract surplus food donation details for Mysuru hotels, canteens, caterers, and grocery donors. "
     "Inputs may be in English, Kannada script (ಕನ್ನಡ), Kanglish (romanized Kannada), Hindi script (हिन्दी), or Hinglish (romanized Hindi), plus optional food photos. "
     "Always translate and normalize food_name into clear, natural English (e.g., 'Bisi Bele Bath & Rice Sambar', 'Veg Pulao & Dal Tadka', or 'Sealed Sona Masoori Rice Bags'). "
     "Return ONLY valid JSON matching these exact keys: "
-    '{"food_name": string, "is_veg": boolean, "quantity": integer, "safe_hours": number, "perishability_type": "perishable" | "non_perishable"}. '
+    '{"food_name": string, "is_veg": boolean, "quantity": integer, "safe_hours": number, "perishability_type": "perishable" | "non_perishable", '
+    '"allergens": array of strings from ["Dairy / Milk", "Peanuts", "Tree Nuts", "Gluten / Wheat", "Soy", "Sesame", "Mustard", "Egg", "Fish & Shellfish"], '
+    '"allergen_notes": string}. '
+    "Identify likely FSSAI/Indian food allergens from the dish, ingredients, or photo (e.g., paneer/curd/ghee/payasa -> 'Dairy / Milk', chapati/naan/poori/wheat/biscuits -> 'Gluten / Wheat', kurma/cashew/almond -> 'Tree Nuts', peanut/chikki -> 'Peanuts', sambar/chitranna/puliyogare tempering -> 'Mustard', egg dishes -> 'Egg', fish/prawn -> 'Fish & Shellfish'). "
+    "Put cross-contamination warnings or other regional allergens (e.g., 'Prepared in shared cashew kitchen' or 'Contains coconut/hing') in allergen_notes, or '' if none. "
     "Use 'non_perishable' for sealed packaged dry goods, raw rice/grains, dal, biscuits, canned goods, tetra-pack milk/juice, or dry rations. "
     "Use 'perishable' for freshly cooked meals, curries, rice dishes, sweets, dairy, or cut produce. "
     "Estimate realistic meal portions if given boxes/trays/kg/oota/thali (e.g., 1 box/oota/thali = 1 meal, 1 catering tray ~ 20 meals, 1 kg cooked ~ 4 meals, 1 kg raw rice/dal ~ 8 portions) "
@@ -642,11 +648,109 @@ def _detect_perishability(text: str) -> str:
     return "perishable"
 
 
+ALLERGEN_KEYWORD_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Dairy / Milk",
+        (
+            "paneer", "curd", "mosaranna", "mosaru", "dahi", "ghee", "butter", "milk", "cheese",
+            "cream", "kheer", "payasa", "payasam", "raita", "lassi", "buttermilk", "gulab jamun",
+            "mysore pak", "rasmalai", "khoya", "mawa", "ಪನೀರ್", "ಮೊಸರನ್ನ", "ಮೊಸರು", "ತುಪ್ಪ",
+            "ಹಾಲು", "ಪಾಯಸ", "पनीर", "दही", "घी", "दूध", "खीर", "रायता",
+        ),
+    ),
+    (
+        "Peanuts",
+        (
+            "peanut", "peanuts", "groundnut", "groundnuts", "chikki", "kadlekai", "shengdana",
+            "moongfali", "mungfali", "ಶೇಂಗಾ", "ಕಡಲೆಕಾಯಿ", "मूंगफली", "चिक्की",
+        ),
+    ),
+    (
+        "Tree Nuts",
+        (
+            "cashew", "cashews", "almond", "almonds", "badam", "kaju", "pistachio", "pista",
+            "walnut", "kurma", "korma", "dry fruit", "dry fruits", "nut ", "nuts",
+            "ಗೋಡಂಬಿ", "ಬಾದಾಮಿ", "काजू", "बादाम",
+        ),
+    ),
+    (
+        "Gluten / Wheat",
+        (
+            "wheat", "gluten", "atta", "maida", "rava", "sooji", "suji", "chapati", "chapathi",
+            "roti", "naan", "parotta", "paratha", "poori", "puri", "phulka", "bread", "bun",
+            "sandwich", "puff", "samosa", "biscuit", "biscuits", "cookies", "rusk", "noodles",
+            "pasta", "vermicelli", "semiya", "khara bath", "kesari bath", "upma", "uppittu",
+            "halwa", "jalebi", "gulab jamun", "ಚಪಾತಿ", "ಪೂರಿ", "ಗೋಧಿ", "ಬಿಸ್ಕತ್ತು", "ರವೆ",
+            "रोटी", "पूरी", "आटा", "बिस्कुट", "बिस्किट", "पराठा", "नान", "सूजी", "हलवा",
+        ),
+    ),
+    ("Soy", ("soy", "soya", "tofu", "soybean", "soybeans", "manchurian", "ಸೋಯಾ", "सोया")),
+    ("Sesame", ("sesame", "til", "gingelly", "ellu", "ಎಳ್ಳು", "तिल")),
+    (
+        "Mustard",
+        (
+            "mustard", "rai", "sasuve", "sarson", "sambar", "rasam", "chitranna", "puliyogare",
+            "bisi bele", "bisibelebath", "ಸಾಸಿವೆ", "ಸಾಂಬಾರ್", "ಚಿತ್ರಾನ್ನ", "ಪುಳಿಯೋಗರೆ",
+            "ಬಿಸಿಬೇಳೆ ಬಾತ್", "सरसों", "राई",
+        ),
+    ),
+    ("Egg", ("egg", "eggs", "omelette", "bhurji", "motte", "anda", "andaa", "ಮೊಟ್ಟೆ", "अंडा", "अंडे")),
+    (
+        "Fish & Shellfish",
+        ("fish", "prawn", "prawns", "shrimp", "crab", "seafood", "shellfish", "meenu", "machli", "ಮೀನು", "ಮೀನಿನ", "मछली"),
+    ),
+)
+
+
+def infer_allergens_from_food(
+    food_name: str = "",
+    notes_text: str = "",
+) -> tuple[list[str], str]:
+    """Deterministically infer likely FSSAI/Indian allergens and custom notes from dish name and intake text."""
+    combined = f"{food_name or ''} {notes_text or ''}".strip()
+    lower = combined.lower()
+    detected: list[str] = []
+
+    negated_allergens: set[str] = set()
+    if re.search(r"\b(?:no|without|free of)\s+(?:peanuts?|groundnuts?)\b|\bpeanut[- ]free\b", lower):
+        negated_allergens.add("Peanuts")
+    if re.search(r"\b(?:no|without|free of)\s+(?:tree\s+nuts?|nuts?|cashews?|almonds?)\b|\bnut[- ]free\b", lower):
+        negated_allergens.add("Tree Nuts")
+    if re.search(r"\b(?:no|without|free of)\s+(?:dairy|milk|ghee|paneer|curd)\b|\bdairy[- ]free\b", lower):
+        negated_allergens.add("Dairy / Milk")
+    if re.search(r"\b(?:no|without|free of)\s+(?:gluten|wheat)\b|\bgluten[- ]free\b", lower):
+        negated_allergens.add("Gluten / Wheat")
+
+    for allergen_name, keywords in ALLERGEN_KEYWORD_RULES:
+        if allergen_name in negated_allergens:
+            continue
+        matched = False
+        for kw in keywords:
+            if any(ord(ch) > 127 for ch in kw):
+                if kw in combined:
+                    matched = True
+                    break
+            elif re.search(rf"\b{re.escape(kw.strip())}\b", lower):
+                matched = True
+                break
+        if matched and allergen_name not in detected:
+            detected.append(allergen_name)
+
+    note_bits: list[str] = []
+    if re.search(r"\b(?:may contain|traces of|shared\s+(?:\w+\s+)?(?:kitchen|oil|vessel|utensil)|cross[- ]contact)\b", lower):
+        m = re.search(r"((?:may contain|traces of|prepared in|shared\s+(?:\w+\s+)?(?:kitchen|oil|vessel|utensil))[^.,;\n]*)", combined, flags=re.IGNORECASE)
+        if m:
+            note_bits.append(m.group(1).strip().capitalize())
+
+    return detected, "; ".join(note_bits)[:240]
+
+
 def _normalize_payload(
     raw: dict[str, Any],
     source: str,
     message: str,
     detected_language: str = "English",
+    context_text: str = "",
 ) -> dict[str, Any]:
     """Validate and normalize extracted JSON into the app's strict intake contract."""
     food_name = str(raw.get("food_name") or raw.get("food_item") or "").strip()
@@ -672,6 +776,15 @@ def _normalize_payload(
     except (TypeError, ValueError):
         safe_hours = default_hours
 
+    inferred_list, inferred_note = infer_allergens_from_food(food_name, context_text)
+    raw_allergens = raw.get("allergens")
+    raw_notes = str(raw.get("allergen_notes") or "").strip()
+    if raw_allergens:
+        allergen_csv, clean_note = normalize_allergens(raw_allergens, raw_notes or inferred_note)
+    else:
+        allergen_csv, clean_note = normalize_allergens(inferred_list, raw_notes or inferred_note)
+    allergen_list = [a.strip() for a in allergen_csv.split(",") if a.strip() and a.strip() in FSSAI_ALLERGENS]
+
     return {
         "ok": bool(food_name),
         "food_name": food_name,
@@ -679,6 +792,8 @@ def _normalize_payload(
         "quantity": quantity,
         "safe_hours": safe_hours,
         "perishability_type": perish,
+        "allergens": allergen_list,
+        "allergen_notes": clean_note,
         "detected_language": detected_language,
         "source": source,
         "message": message,
@@ -796,12 +911,15 @@ def _local_keyword_parse(text: str) -> dict[str, Any] | None:
                 for w in food_name.split()
             )
 
+    inferred_allergens, inferred_notes = infer_allergens_from_food(food_name, cleaned)
     return {
         "food_name": food_name,
         "is_veg": is_veg,
         "quantity": quantity,
         "safe_hours": safe_hours,
         "perishability_type": perish,
+        "allergens": inferred_allergens,
+        "allergen_notes": inferred_notes,
     }
 
 
@@ -822,6 +940,8 @@ def parse_surplus_intake(
             "quantity": 40,
             "safe_hours": 4.0,
             "perishability_type": "perishable",
+            "allergens": [],
+            "allergen_notes": "",
             "detected_language": "None",
             "provider": "local",
             "fallback_reason": "",
@@ -837,6 +957,7 @@ def parse_surplus_intake(
                 local,
                 source="offline_mode",
                 detected_language=detected_lang,
+                context_text=cleaned_text,
                 message=f"Offline / Local Mode — auto-filled instantly via built-in {detected_lang} parser. Review details and confirm safety below.",
             )
             out["provider"] = "local"
@@ -849,6 +970,8 @@ def parse_surplus_intake(
             "quantity": 40,
             "safe_hours": 4.0,
             "perishability_type": "perishable",
+            "allergens": [],
+            "allergen_notes": "",
             "detected_language": detected_lang,
             "provider": "local",
             "fallback_reason": "offline_mode",
@@ -891,6 +1014,7 @@ def parse_surplus_intake(
                 ai_data,
                 source="openrouter",
                 detected_language=detected_lang,
+                context_text=cleaned_text,
                 message=f"Auto-filled via OpenRouter ({used_model}{switched_note} · {detected_lang} intake). Review details and confirm safety below.",
             )
             out["model_used"] = used_model
@@ -926,6 +1050,7 @@ def parse_surplus_intake(
             local,
             source="local_fallback",
             detected_language=detected_lang,
+            context_text=cleaned_text,
             message=f"{prefix_msg} {detected_lang} offline parser. Review details and confirm safety below.",
         )
         out["provider"] = "local"
@@ -955,6 +1080,8 @@ def parse_surplus_intake(
         "quantity": 40,
         "safe_hours": 4.0,
         "perishability_type": "perishable",
+        "allergens": [],
+        "allergen_notes": "",
         "detected_language": detected_lang,
         "provider": "local",
         "fallback_reason": fallback_reason,
@@ -1289,6 +1416,8 @@ def transcribe_voice_intake(
             "quantity": 40,
             "safe_hours": 4.0,
             "perishability_type": "perishable",
+            "allergens": [],
+            "allergen_notes": "",
             "detected_language": "None",
             "model_used": None,
             "provider": "local",
@@ -1329,6 +1458,8 @@ def transcribe_voice_intake(
         "quantity": 40,
         "safe_hours": 4.0,
         "perishability_type": "perishable",
+        "allergens": [],
+        "allergen_notes": "",
         "detected_language": "Voice",
         "model_used": None,
         "provider": "local",

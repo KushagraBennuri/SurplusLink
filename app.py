@@ -35,6 +35,8 @@ if (
     or not hasattr(_db_mod, "create_auth_session")
     or not hasattr(_db_mod, "respond_to_driver_offer")
     or not hasattr(_db_mod, "opt_in_open_pickup_driver")
+    or not hasattr(_db_mod, "FSSAI_ALLERGENS")
+    or not hasattr(_db_mod, "format_allergen_display")
     or "phone" not in inspect.signature(_db_mod.build_whatsapp_dispatch_url).parameters
 ):
     _db_mod = importlib.reload(_db_mod)
@@ -46,6 +48,7 @@ if (
     or not hasattr(_intake_mod, "get_openrouter_status")
     or not hasattr(_intake_mod, "build_browser_voice_dictation_html")
     or not hasattr(_intake_mod, "_extract_openrouter_json")
+    or not hasattr(_intake_mod, "infer_allergens_from_food")
 ):
     _intake_mod = importlib.reload(_intake_mod)
 if (
@@ -94,6 +97,7 @@ from db import (
     escalate_driver_offer,
     escalate_offer,
     expire_stale_listings,
+    format_allergen_display,
     get_auth_session,
     get_cold_start_alpha,
     get_connection,
@@ -112,6 +116,7 @@ from db import (
     get_volunteer_driver_statuses,
     handle_claimed_pickup_failure,
     mark_delivered,
+    normalize_allergens,
     register_pending_account,
     rescind_listing_by_donor,
     resolve_mysuru_coords,
@@ -447,6 +452,8 @@ def _post_and_match_now(
     portion_estimate_min: int | None = None,
     portion_estimate_max: int | None = None,
     portion_estimate_note: str | None = None,
+    allergens: list[str] | tuple[str, ...] | str | None = None,
+    allergen_notes: str | None = None,
     auto_split: bool = True,
     custom_splits: list[dict[str, int]] | None = None,
 ) -> tuple[bool, str, int | None]:
@@ -471,6 +478,8 @@ def _post_and_match_now(
         portion_estimate_min=portion_estimate_min,
         portion_estimate_max=portion_estimate_max,
         portion_estimate_note=portion_estimate_note,
+        allergens=allergens,
+        allergen_notes=allergen_notes,
         max_distance_km=radius_km,
         auto_split=bool(auto_split),
         custom_splits=custom_splits,
@@ -1117,6 +1126,7 @@ if current_section == "Overview & Map":
                     "Food Item": item["food_item"],
                     "Portions": item["quantity"],
                     "Diet": "Veg" if item["is_veg"] else "Non-Veg",
+                    "Allergens": format_allergen_display(item.get("allergens"), item.get("allergen_notes"), empty_label="None"),
                     "Stage": stage,
                     "Pickup Limit": pickup_col,
                     "Safe Window": rem_label,
@@ -1156,17 +1166,35 @@ elif current_section == "Post Surplus":
     quick_result: tuple[bool, str] | None = None
     if r1.button("Gokulam Grand · 60 Veg Pulao", use_container_width=True):
         ok, msg, _ = _post_and_match_now(
-            "Gokulam Grand Banquet", "Gokulam 3rd Stage, Mysuru", "Vegetable Pulao & Kurma", 60, True, 4.0
+            "Gokulam Grand Banquet",
+            "Gokulam 3rd Stage, Mysuru",
+            "Vegetable Pulao & Kurma",
+            60,
+            True,
+            4.0,
+            allergens=["Dairy / Milk", "Tree Nuts"],
         )
         quick_result = (ok, msg)
     if r2.button("Vijayanagar Courtyard · 55 Bisi Bele", use_container_width=True):
         ok, msg, _ = _post_and_match_now(
-            "Vijayanagar Courtyard Kitchen", "Vijayanagar 2nd Stage, Mysuru", "Bisi Bele Bath", 55, True, 4.0
+            "Vijayanagar Courtyard Kitchen",
+            "Vijayanagar 2nd Stage, Mysuru",
+            "Bisi Bele Bath",
+            55,
+            True,
+            4.0,
+            allergens=["Mustard"],
         )
         quick_result = (ok, msg)
     if r3.button("Royal Pavilion · 70 Chicken Biryani (Non-Veg)", use_container_width=True):
         ok, msg, _ = _post_and_match_now(
-            "Royal Pavilion Event Caterers", "Sayyaji Rao Road, Mysuru", "Chicken Biryani", 70, False, 3.5
+            "Royal Pavilion Event Caterers",
+            "Sayyaji Rao Road, Mysuru",
+            "Chicken Biryani",
+            70,
+            False,
+            3.5,
+            allergens=["Dairy / Milk"],
         )
         quick_result = (ok, msg)
 
@@ -1379,6 +1407,21 @@ elif current_section == "Match & Escalate":
                 kind="warn",
             )
 
+        sel_all_csv, sel_all_note = normalize_allergens(
+            selected_listing.get("allergens"), selected_listing.get("allergen_notes")
+        )
+        if sel_all_csv or sel_all_note:
+            warn_bits = []
+            if sel_all_csv:
+                warn_bits.append(f"**Contains:** {sel_all_csv}")
+            if sel_all_note:
+                warn_bits.append(f"**Notes:** {sel_all_note}")
+            render_callout(
+                " · ".join(warn_bits),
+                kind="warn",
+                title="Allergen Warning (Informational)",
+            )
+
     cooked_dt = (
         datetime.fromisoformat(selected_listing["cooked_at"])
         if selected_listing
@@ -1558,6 +1601,8 @@ elif current_section == "Match & Escalate":
                 quantity=int(selected_listing["quantity"]),
                 is_veg=bool(selected_listing["is_veg"]),
                 perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
+                allergens=selected_listing.get("allergens"),
+                allergen_notes=selected_listing.get("allergen_notes"),
                 ngo_name=pending_priority["ngo_name"],
                 donor_lat=selected_listing.get("latitude"),
                 donor_lng=selected_listing.get("longitude"),
@@ -1899,6 +1944,8 @@ elif current_section == "Match & Escalate":
                     quantity=int(selected_listing["quantity"]),
                     is_veg=bool(selected_listing["is_veg"]),
                     perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
+                    allergens=selected_listing.get("allergens"),
+                    allergen_notes=selected_listing.get("allergen_notes"),
                     ngo_name=accepted_offer["ngo_name"],
                     handover_pin=selected_listing.get("handover_pin"),
                     pickup_deadline=selected_listing.get("pickup_deadline") or _format_pickup_deadline(selected_listing.get("pickup_deadline"), now)[1],
@@ -2106,7 +2153,7 @@ elif current_section == "Donations Log":
         audit_rows = get_donations_audit_log(db_path=DEFAULT_DB_PATH)
         f_col1, f_col2 = st.columns([2, 1])
         search_q = f_col1.text_input(
-            "Search by donor, dish, NGO, or driver",
+            "Search by donor, dish, allergens, NGO, or driver",
             placeholder="Filter delivery records...",
             key="admin_log_search",
         ).strip().lower()
@@ -2129,7 +2176,17 @@ elif current_section == "Donations Log":
 
             haystack = " ".join(
                 str(row.get(k) or "")
-                for k in ("donor_name", "food_item", "claimed_by_ngo", "assigned_driver", "location", "cancel_reason", "split_label")
+                for k in (
+                    "donor_name",
+                    "food_item",
+                    "allergens",
+                    "allergen_notes",
+                    "claimed_by_ngo",
+                    "assigned_driver",
+                    "location",
+                    "cancel_reason",
+                    "split_label",
+                )
             ).lower()
             if search_q and search_q not in haystack:
                 continue
@@ -2152,6 +2209,7 @@ elif current_section == "Donations Log":
                     "Category": "Non-Perishable" if str(row.get("perishability_type") or "") == "non_perishable" else "Perishable",
                     "Meals": row["quantity"],
                     "Diet": "Veg" if row["is_veg"] else "Non-Veg",
+                    "Allergens": format_allergen_display(row.get("allergens"), row.get("allergen_notes"), empty_label="None"),
                     "Storage & Temp": _format_storage_temp_label(row.get("storage_mode"), row.get("temperature_c")),
                     "FSSAI": "Confirmed" if row.get("fssai_confirmed") else "Refused",
                     "Claiming NGO": row.get("claimed_by_ngo") or "Unclaimed",
