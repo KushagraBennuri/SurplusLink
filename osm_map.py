@@ -48,15 +48,22 @@ def build_mysuru_osm_html(
     """Return a self-contained Leaflet + OpenStreetMap + OSRM + Live GPS HTML document for Mysuru."""
     is_dark = theme_mode == "dark"
 
-    tile_url = (
-        "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+    tile_url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+    tile_attr = "&copy; OpenStreetMap contributors"
+    dark_tile_css = (
+        """
+  #mysuru-map .leaflet-tile-pane {
+    filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(92%);
+  }
+  .leaflet-control-attribution {
+    background: rgba(17, 24, 39, 0.82) !important;
+    color: #94A3B8 !important;
+  }
+  .leaflet-control-attribution a {
+    color: #38BDF8 !important;
+  }"""
         if is_dark
-        else "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-    )
-    tile_attr = (
-        "&copy; OpenStreetMap contributors &copy; CARTO"
-        if is_dark
-        else "&copy; OpenStreetMap contributors"
+        else ""
     )
 
     palette = {
@@ -223,7 +230,7 @@ def build_mysuru_osm_html(
     width: 100%;
     height: {map_height}px;
     background: {palette["surface"]};
-  }}
+  }}{dark_tile_css}
   .sl-map-legend {{
     display: flex;
     flex-wrap: wrap;

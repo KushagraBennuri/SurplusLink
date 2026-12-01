@@ -425,7 +425,9 @@ def test_osm_map_safe_html_and_dom_rendering() -> None:
             theme_mode="dark",
         )
         assert "tile.openstreetmap.org" in light_html
-        assert "basemaps.cartocdn.com/dark_all" in dark_html
+        assert "tile.openstreetmap.org" in dark_html
+        assert "cartocdn" not in dark_html
+        assert "invert(100%)" in dark_html
         assert "innerHTML" not in light_html
         assert "textContent" in light_html
         assert "</script><img" not in light_html
