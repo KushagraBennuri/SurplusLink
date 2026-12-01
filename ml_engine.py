@@ -29,7 +29,7 @@ def train_acceptance_model(
     decided = [
         row
         for row in history
-        if row["offer_status"] in ("accepted", "declined", "ignored", "expired")
+        if row["offer_status"] in ("accepted", "declined", "ignored", "expired", "ngo_cancelled", "no_show")
     ]
 
     if len(decided) < 12:

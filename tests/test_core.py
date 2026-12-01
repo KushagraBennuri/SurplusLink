@@ -1,4 +1,6 @@
-"""Automated checks for SurplusLink SQLite core, safety gate, radius filter, broadcast escalation, and forecast bias fix."""
+"""Automated checks for SurplusLink Mysuru SQLite core, safety gate, radius filter, broadcast escalation,
+30-min pickup deadline no-show auto-reassignment, NGO cancel penalties, penalty-free donor rescind, and forecast bias fix.
+"""
 
 from __future__ import annotations
 
@@ -10,9 +12,11 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from db import (
+    PICKUP_WINDOW_MINUTES,
     add_ngo,
     create_listing,
     create_priority_offer,
+    enforce_pickup_deadlines,
     escalate_offer,
     expire_stale_listings,
     get_connection,
@@ -21,9 +25,11 @@ from db import (
     get_ngo_stats,
     get_ngos,
     get_weekday_surplus_average,
+    handle_claimed_pickup_failure,
     init_db,
     mark_delivered,
     rank_ngos_for_listing,
+    rescind_listing_by_donor,
     respond_to_offer,
     set_ngo_verification_status,
 )
@@ -37,8 +43,8 @@ def _make_seeded_db(tmp_dir: Path) -> Path:
     return db_path
 
 
-def test_schema_and_seed_integrity() -> None:
-    """Verify the 3 SQLite tables, 5 verified + 2 pending NGOs, and Hope Kitchen low historical acceptance."""
+def test_schema_and_mysuru_seed_integrity() -> None:
+    """Verify the 3 SQLite tables, 5 verified + 2 pending Mysuru NGOs, and Hope Kitchen low historical acceptance."""
     with tempfile.TemporaryDirectory() as tmp:
         db_path = _make_seeded_db(Path(tmp))
         with get_connection(db_path) as conn:
@@ -55,14 +61,13 @@ def test_schema_and_seed_integrity() -> None:
         assert len(verified_ngos) == 5
         assert len(all_ngos) == 7
 
-        # Verify zero legacy city coupling
+        # Verify Mysuru local grounding across NGOs
         for ngo in all_ngos:
-            assert "mysuru" not in ngo["name"].lower()
-            assert "mysuru" not in ngo["location"].lower()
+            assert "mysuru" in ngo["location"].lower()
 
         stats = {item["name"]: item for item in get_ngo_stats(db_path=db_path)}
         hope = stats["Hope Kitchen"]
-        annadata = stats["Annadata Foundation"]
+        annadata = stats["Annadata Foundation Mysuru"]
 
         assert hope["distance_km"] == 1.0
         assert hope["raw_acceptance_rate"] < 0.25
@@ -77,8 +82,8 @@ def test_safety_check_refuses_unsafe_or_unattested_food() -> None:
         expired_cooked_time = now - timedelta(hours=5)
 
         result = create_listing(
-            donor_name="Grand Spice Banquet",
-            location="Indiranagar Sector",
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
             food_item="Vegetable Pulao",
             quantity=40,
             is_veg=True,
@@ -91,8 +96,8 @@ def test_safety_check_refuses_unsafe_or_unattested_food() -> None:
         assert result["status"] == "refused"
 
         no_fssai = create_listing(
-            donor_name="Grand Spice Banquet",
-            location="Indiranagar Sector",
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
             food_item="Vegetable Pulao",
             quantity=40,
             is_veg=True,
@@ -120,9 +125,9 @@ def test_ranking_demotes_unreliable_nearby_ngo_and_respects_radius() -> None:
         names_in_order = [item["name"] for item in ranked]
 
         assert "Hope Kitchen" in names_in_order
-        assert "Annadata Foundation" in names_in_order
-        assert names_in_order.index("Annadata Foundation") < names_in_order.index("Hope Kitchen")
-        assert names_in_order.index("Seva Rasoi Collective") < names_in_order.index("Hope Kitchen")
+        assert "Annadata Foundation Mysuru" in names_in_order
+        assert names_in_order.index("Annadata Foundation Mysuru") < names_in_order.index("Hope Kitchen")
+        assert names_in_order.index("Mysuru Seva Rasoi") < names_in_order.index("Hope Kitchen")
 
         tight_radius = rank_ngos_for_listing(quantity=40, max_distance_km=3.0, db_path=db_path)
         assert all(item["distance_km"] <= 3.0 for item in tight_radius)
@@ -136,8 +141,8 @@ def test_two_stage_escalation_broadcast_claim_and_audit_log() -> None:
         now = datetime(2026, 11, 30, 19, 0, 0)
 
         listing = create_listing(
-            donor_name="Saffron Courtyard Kitchen",
-            location="Central Ring Road",
+            donor_name="Vijayanagar Courtyard Kitchen",
+            location="Vijayanagar 2nd Stage, Mysuru",
             food_item="Bisi Bele Bath",
             quantity=50,
             is_veg=True,
@@ -148,12 +153,10 @@ def test_two_stage_escalation_broadcast_claim_and_audit_log() -> None:
         )
         assert listing["accepted"] is True
 
-        # Round 1: Priority Offer #1
         offer1 = create_priority_offer(listing_id=listing["listing_id"], created_at=now, db_path=db_path)
         assert offer1["created"] is True
         assert offer1["escalated_rank"] == 1
 
-        # Timeout #1 -> Priority Offer #2
         esc1 = escalate_offer(
             listing_id=listing["listing_id"],
             timeout_minutes=15.0,
@@ -165,7 +168,6 @@ def test_two_stage_escalation_broadcast_claim_and_audit_log() -> None:
         assert esc1["escalated_rank"] == 2
         assert esc1["ngo_id"] != offer1["ngo_id"]
 
-        # Timeout #2 -> Broadcast to all remaining eligible NGOs
         esc2 = escalate_offer(
             listing_id=listing["listing_id"],
             timeout_minutes=15.0,
@@ -176,27 +178,28 @@ def test_two_stage_escalation_broadcast_claim_and_audit_log() -> None:
         assert esc2["broadcasted"] is True
         assert len(esc2["offers"]) >= 2
 
-        # One NGO in broadcast pool claims; sibling broadcast offers expire
         claimed_offer_id = esc2["offers"][0]["offer_id"]
         claimed = respond_to_offer(
             offer_id=claimed_offer_id,
             accepted=True,
             reply_minutes=3.0,
+            now=now + timedelta(minutes=33),
             db_path=db_path,
         )
         assert claimed["offer_status"] == "accepted"
         assert claimed["listing_status"] == "claimed"
+        assert claimed["pickup_deadline"] == (now + timedelta(minutes=33 + PICKUP_WINDOW_MINUTES)).isoformat(timespec="seconds")
 
         mark_delivered(
             listing["listing_id"],
-            assigned_driver="Meera Nair — Hatchback Carrier",
+            assigned_driver="Meera Nayak — Hatchback Carrier",
             db_path=db_path,
         )
 
         audit = get_donations_audit_log(db_path=db_path)
         entry = next(r for r in audit if r["id"] == listing["listing_id"])
         assert entry["status"] == "delivered"
-        assert entry["assigned_driver"] == "Meera Nair — Hatchback Carrier"
+        assert entry["assigned_driver"] == "Meera Nayak — Hatchback Carrier"
         assert entry["fssai_confirmed"] == 1
 
         impact = get_impact_summary(db_path=db_path)
@@ -204,8 +207,212 @@ def test_two_stage_escalation_broadcast_claim_and_audit_log() -> None:
         assert 0.0 <= impact["rescued_before_expiry_pct"] <= 100.0
 
 
+def test_pickup_deadline_capped_at_safe_until_and_auto_no_show_reassignment() -> None:
+    """Verify 30-min pickup deadline caps at safe_until, and automatic no-show sweep penalizes NGO and alerts next NGO."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 20, 0, 0)
+
+        # Case 1: safe_until is 20 minutes away -> pickup_deadline must be capped at safe_until
+        tight_listing = create_listing(
+            donor_name="Devaraja Tiffin House",
+            location="Devaraja Mohalla, Mysuru",
+            food_item="Curd Rice",
+            quantity=30,
+            is_veg=True,
+            cooked_at=now - timedelta(hours=3, minutes=40),
+            safe_hours=4.0,
+            now=now,
+            db_path=db_path,
+        )
+        assert tight_listing["accepted"] is True
+        tight_offer = create_priority_offer(listing_id=tight_listing["listing_id"], created_at=now, db_path=db_path)
+        tight_claim = respond_to_offer(
+            offer_id=tight_offer["offer_id"],
+            accepted=True,
+            reply_minutes=2.0,
+            now=now,
+            db_path=db_path,
+        )
+        assert tight_claim["pickup_deadline"] == tight_listing["safe_until"]
+        # Sweep tight_listing at +21 min -> safe_until passed, so it expires safely instead of reassigning
+        tight_events = enforce_pickup_deadlines(
+            now=now + timedelta(minutes=21),
+            max_distance_km=10.0,
+            db_path=db_path,
+        )
+        assert len(tight_events) == 1
+        assert tight_events[0]["listing_id"] == tight_listing["listing_id"]
+        assert tight_events[0]["reassigned"] is False
+        assert tight_events[0]["listing_status"] == "expired"
+
+        # Case 2: Normal 4h safe window -> NGO accepts, then misses 30-min pickup deadline -> auto-reassigned & penalized
+        listing = create_listing(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Vegetable Pulao",
+            quantity=45,
+            is_veg=True,
+            cooked_at=now,
+            safe_hours=4.0,
+            now=now,
+            db_path=db_path,
+        )
+        offer1 = create_priority_offer(listing_id=listing["listing_id"], created_at=now, db_path=db_path)
+        first_ngo_id = offer1["ngo_id"]
+
+        stats_before = {s["ngo_id"]: s for s in get_ngo_stats(db_path=db_path)}[first_ngo_id]
+        respond_to_offer(
+            offer_id=offer1["offer_id"],
+            accepted=True,
+            reply_minutes=4.0,
+            now=now + timedelta(minutes=4),
+            db_path=db_path,
+        )
+
+        # Sweep at +35 min (past 30-min pickup deadline, well within 4h safe window)
+        events = enforce_pickup_deadlines(
+            now=now + timedelta(minutes=35),
+            max_distance_km=10.0,
+            db_path=db_path,
+        )
+        evt = next(e for e in events if e["listing_id"] == listing["listing_id"])
+        assert evt["reassigned"] is True
+        assert evt["broadcasted"] is False
+        assert evt["previous_ngo_id"] == first_ngo_id
+        assert evt["ngo_id"] != first_ngo_id
+
+        # Verify ML/reliability stats penalized the no-show NGO by exactly +1
+        stats_after = {s["ngo_id"]: s for s in get_ngo_stats(db_path=db_path)}[first_ngo_id]
+        assert stats_after["no_show_cancel_count"] == stats_before["no_show_cancel_count"] + 1
+        assert stats_after["accepted_count"] == stats_before["accepted_count"]
+        assert stats_after["total_decided"] == stats_before["total_decided"] + 1
+        assert stats_after["smoothed_acceptance_rate"] < stats_before["smoothed_acceptance_rate"]
+
+
+def test_ngo_cancel_after_accept_and_broadcast_sibling_reassignment() -> None:
+    """Verify NGO post-accept cancellation penalizes reliability and escalates through Priority #2 to Broadcast."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 19, 0, 0)
+
+        listing = create_listing(
+            donor_name="Royal Pavilion Event Caterers",
+            location="Sayyaji Rao Road, Mysuru",
+            food_item="Masala Dosa",
+            quantity=50,
+            is_veg=True,
+            cooked_at=now,
+            safe_hours=4.0,
+            now=now,
+            db_path=db_path,
+        )
+        offer1 = create_priority_offer(listing_id=listing["listing_id"], created_at=now, db_path=db_path)
+        respond_to_offer(offer1["offer_id"], accepted=True, reply_minutes=4.0, now=now + timedelta(minutes=4), db_path=db_path)
+
+        # Priority #1 NGO cancels -> Priority #2 NGO alerted
+        re1 = handle_claimed_pickup_failure(
+            listing_id=listing["listing_id"],
+            outcome="ngo_cancelled",
+            reason="Pickup vehicle breakdown",
+            now=now + timedelta(minutes=12),
+            max_distance_km=10.0,
+            db_path=db_path,
+        )
+        assert re1["reassigned"] is True
+        assert re1["broadcasted"] is False
+        assert re1["ngo_id"] != offer1["ngo_id"]
+
+        # Priority #2 NGO accepts then also cancels -> opens Broadcast Pool to remaining NGOs
+        respond_to_offer(re1["offer_id"], accepted=True, reply_minutes=3.0, now=now + timedelta(minutes=15), db_path=db_path)
+        re2 = handle_claimed_pickup_failure(
+            listing_id=listing["listing_id"],
+            outcome="ngo_cancelled",
+            reason="Shelter capacity filled",
+            now=now + timedelta(minutes=22),
+            max_distance_km=10.0,
+            db_path=db_path,
+        )
+        assert re2["reassigned"] is True
+        assert re2["broadcasted"] is True
+        assert len(re2["ngo_names"]) >= 2
+
+        # Broadcast winner accepts then no-shows -> remaining broadcast siblings must still be re-notifiable!
+        with get_connection(db_path) as conn:
+            bcast_offers = conn.execute(
+                "SELECT id, ngo_id FROM offers WHERE listing_id = ? AND status = 'pending' AND is_broadcast = 1",
+                (listing["listing_id"],),
+            ).fetchall()
+        assert len(bcast_offers) >= 2
+        respond_to_offer(int(bcast_offers[0]["id"]), accepted=True, reply_minutes=2.0, now=now + timedelta(minutes=24), db_path=db_path)
+
+        re3 = handle_claimed_pickup_failure(
+            listing_id=listing["listing_id"],
+            outcome="no_show",
+            reason="Missed 30-minute pickup limit",
+            now=now + timedelta(minutes=55),
+            max_distance_km=10.0,
+            db_path=db_path,
+        )
+        assert re3["reassigned"] is True
+        assert re3["broadcasted"] is True
+        assert len(re3["ngo_names"]) >= 1
+
+
+def test_donor_rescind_before_pickup_has_zero_ngo_penalty() -> None:
+    """Verify donor can rescind claimed or open batch with a required reason and zero NGO ML penalty."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 19, 30, 0)
+
+        listing = create_listing(
+            donor_name="Green Leaf Veg Caterers",
+            location="Saraswathipuram, Mysuru",
+            food_item="Paneer Butter Masala & Naan",
+            quantity=40,
+            is_veg=True,
+            cooked_at=now,
+            safe_hours=4.0,
+            now=now,
+            db_path=db_path,
+        )
+        offer1 = create_priority_offer(listing_id=listing["listing_id"], created_at=now, db_path=db_path)
+        ngo_id = offer1["ngo_id"]
+
+        stats_before = {s["ngo_id"]: s for s in get_ngo_stats(db_path=db_path)}[ngo_id]
+        respond_to_offer(offer1["offer_id"], accepted=True, reply_minutes=4.0, now=now + timedelta(minutes=4), db_path=db_path)
+
+        # Empty reason must raise ValueError
+        try:
+            rescind_listing_by_donor(listing_id=listing["listing_id"], reason="   ", db_path=db_path)
+            assert False, "Expected ValueError when rescind reason is blank"
+        except ValueError:
+            pass
+
+        rescind_res = rescind_listing_by_donor(
+            listing_id=listing["listing_id"],
+            reason="Food redistributed on-site",
+            db_path=db_path,
+        )
+        assert rescind_res["cancelled"] is True
+        assert rescind_res["previous_status"] == "claimed"
+        assert len(rescind_res["notified_ngos"]) == 1
+
+        # NGO reliability stats must be completely unaffected by donor withdrawal
+        stats_after = {s["ngo_id"]: s for s in get_ngo_stats(db_path=db_path)}[ngo_id]
+        assert stats_after["total_decided"] == stats_before["total_decided"]
+        assert stats_after["accepted_count"] == stats_before["accepted_count"]
+        assert stats_after["smoothed_acceptance_rate"] == stats_before["smoothed_acceptance_rate"]
+
+        # Verify Donations Audit Log records cancellation and reason
+        audit = get_donations_audit_log(db_path=db_path)
+        entry = next(r for r in audit if r["id"] == listing["listing_id"])
+        assert entry["status"] == "cancelled"
+        assert entry["cancel_reason"] == "Food redistributed on-site"
+
+
 def test_admin_approval_and_expire_stale() -> None:
-    """Verify pending NGO cannot match until approved, and expired listings close offers."""
+    """Verify pending Mysuru NGO cannot match until approved, and expired listings close offers."""
     with tempfile.TemporaryDirectory() as tmp:
         db_path = _make_seeded_db(Path(tmp))
         all_ngos = get_ngos(verified_only=False, db_path=db_path)
@@ -219,8 +426,8 @@ def test_admin_approval_and_expire_stale() -> None:
 
         now = datetime(2026, 11, 30, 19, 0, 0)
         stale = create_listing(
-            donor_name="South Coast Tiffin House",
-            location="Old Town Market",
+            donor_name="Devaraja Tiffin House",
+            location="Devaraja Mohalla, Mysuru",
             food_item="Idli Vada",
             quantity=30,
             is_veg=True,
@@ -245,9 +452,9 @@ def test_same_weekday_average_and_offline_intake() -> None:
                 """
                 INSERT INTO listings (donor_name, location, food_item, quantity, is_veg, weekday, cooked_at, safe_until, status)
                 VALUES
-                    ('Donor A', 'Zone A', 'Pulao', 60, 1, 'Monday', '2026-11-09T20:00:00', '2026-11-10T00:00:00', 'delivered'),
-                    ('Summary', 'All Zones', 'No surplus', 0, 1, 'Monday', '2026-11-16T21:00:00', '2026-11-17T01:00:00', 'zero_surplus'),
-                    ('Donor B', 'Zone B', 'Dosa', 30, 1, 'Monday', '2026-11-23T20:00:00', '2026-11-24T00:00:00', 'delivered')
+                    ('Donor A', 'Gokulam, Mysuru', 'Pulao', 60, 1, 'Monday', '2026-11-09T20:00:00', '2026-11-10T00:00:00', 'delivered'),
+                    ('Summary', 'Mysuru — All Zones', 'No surplus', 0, 1, 'Monday', '2026-11-16T21:00:00', '2026-11-17T01:00:00', 'zero_surplus'),
+                    ('Donor B', 'Vijayanagar, Mysuru', 'Dosa', 30, 1, 'Monday', '2026-11-23T20:00:00', '2026-11-24T00:00:00', 'delivered')
                 """
             )
             conn.commit()
@@ -265,10 +472,13 @@ def test_same_weekday_average_and_offline_intake() -> None:
 
 if __name__ == "__main__":
     tests = [
-        test_schema_and_seed_integrity,
+        test_schema_and_mysuru_seed_integrity,
         test_safety_check_refuses_unsafe_or_unattested_food,
         test_ranking_demotes_unreliable_nearby_ngo_and_respects_radius,
         test_two_stage_escalation_broadcast_claim_and_audit_log,
+        test_pickup_deadline_capped_at_safe_until_and_auto_no_show_reassignment,
+        test_ngo_cancel_after_accept_and_broadcast_sibling_reassignment,
+        test_donor_rescind_before_pickup_has_zero_ngo_penalty,
         test_admin_approval_and_expire_stale,
         test_same_weekday_average_and_offline_intake,
     ]

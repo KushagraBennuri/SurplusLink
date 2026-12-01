@@ -1,9 +1,9 @@
-"""Deterministic, city-neutral Indian seed data for SurplusLink's surplus.db.
+"""Deterministic Mysuru seed data for SurplusLink's surplus.db.
 
-Populates 5 verified NGOs (with Hope Kitchen at 1.0 km rarely answering so the ML
-ranker demotes it below reliable farther NGOs), 2 pending-verification NGOs awaiting
-admin approval, 6 city-neutral Indian kitchens/caterers, 8 weeks of weekday history
-including zero-surplus days, and realistic historical offer trails.
+Populates 5 verified Mysuru NGOs (with Hope Kitchen at 1.0 km rarely answering so the ML
+ranker demotes it below reliable farther NGOs), 2 pending-verification Mysuru NGOs awaiting
+admin approval, 6 Mysuru kitchens/caterers, 8 weeks of weekday history including
+zero-surplus days, and realistic historical offer trails.
 """
 
 from __future__ import annotations
@@ -20,62 +20,62 @@ VERIFIED_NGOS = [
         "distance_km": 1.0,
         "capacity": 120,
         "has_vehicle": True,
-        "location": "Old Town Market",
+        "location": "Sayyaji Rao Road, Mysuru",
         "is_verified": True,
         "verification_status": "verified",
-        "registration_id": "NGO-IND-4012",
+        "registration_id": "NGO-MYS-4012",
         "documents_note": "Trust Deed verified · FSSAI Handler Permit #4012",
         "accept_prob": 0.12,
         "accept_reply_range": (9.0, 14.0),
     },
     {
-        "name": "Annadata Foundation",
+        "name": "Annadata Foundation Mysuru",
         "distance_km": 2.4,
         "capacity": 220,
         "has_vehicle": True,
-        "location": "North Ring Corridor",
+        "location": "Gokulam 3rd Stage, Mysuru",
         "is_verified": True,
         "verification_status": "verified",
-        "registration_id": "NGO-IND-1108",
+        "registration_id": "NGO-MYS-1108",
         "documents_note": "80G & Trust Deed verified · FSSAI Cold-Box Permit #1108",
         "accept_prob": 0.90,
         "accept_reply_range": (3.0, 7.0),
     },
     {
-        "name": "Seva Rasoi Collective",
+        "name": "Mysuru Seva Rasoi",
         "distance_km": 3.1,
         "capacity": 150,
         "has_vehicle": True,
-        "location": "Green Park Extension",
+        "location": "Saraswathipuram, Mysuru",
         "is_verified": True,
         "verification_status": "verified",
-        "registration_id": "NGO-IND-2345",
+        "registration_id": "NGO-MYS-2345",
         "documents_note": "Society Registration verified · FSSAI Permit #2345",
         "accept_prob": 0.84,
         "accept_reply_range": (4.0, 8.5),
     },
     {
-        "name": "Aahaar Relief Network",
+        "name": "Chamundi Aahaar Relief",
         "distance_km": 4.2,
         "capacity": 110,
         "has_vehicle": True,
-        "location": "Central Ring Road",
+        "location": "Vijayanagar 2nd Stage, Mysuru",
         "is_verified": True,
         "verification_status": "verified",
-        "registration_id": "NGO-IND-3190",
+        "registration_id": "NGO-MYS-3190",
         "documents_note": "Trust Registration verified · Volunteer Fleet Audited",
         "accept_prob": 0.78,
         "accept_reply_range": (5.0, 10.0),
     },
     {
-        "name": "Karuna Night Shelter",
+        "name": "Karuna Night Shelter Mysuru",
         "distance_km": 5.0,
         "capacity": 90,
         "has_vehicle": False,
-        "location": "Lakeview Avenue",
+        "location": "Nazarbad, Mysuru",
         "is_verified": True,
         "verification_status": "verified",
-        "registration_id": "NGO-IND-5521",
+        "registration_id": "NGO-MYS-5521",
         "documents_note": "Shelter License verified · Volunteer Pickup Required",
         "accept_prob": 0.72,
         "accept_reply_range": (6.5, 11.5),
@@ -84,36 +84,36 @@ VERIFIED_NGOS = [
 
 PENDING_NGOS = [
     {
-        "name": "Jan Seva Community Kitchen",
+        "name": "Jan Seva Kitchen Kuvempunagar",
         "distance_km": 2.9,
         "capacity": 140,
         "has_vehicle": True,
-        "location": "East Station Road",
+        "location": "Kuvempunagar, Mysuru",
         "is_verified": False,
         "verification_status": "pending",
-        "registration_id": "NGO-IND-7840",
+        "registration_id": "NGO-MYS-7840",
         "documents_note": "Submitted: Trust Deed, FSSAI Form B, Vehicle RC (Awaiting Admin Review)",
     },
     {
-        "name": "Udaan Youth Food Bank",
+        "name": "Udaan Youth Food Bank Hebbal",
         "distance_km": 6.4,
         "capacity": 100,
         "has_vehicle": False,
-        "location": "South Tech Park Belt",
+        "location": "Hebbal Industrial Area, Mysuru",
         "is_verified": False,
         "verification_status": "pending",
-        "registration_id": "NGO-IND-8192",
+        "registration_id": "NGO-MYS-8192",
         "documents_note": "Submitted: Society Certificate, ID Proof, Volunteer Roster (Awaiting Admin Review)",
     },
 ]
 
 SAMPLE_DONORS = [
-    ("Grand Spice Banquet", "Indiranagar Sector"),
-    ("Saffron Courtyard Kitchen", "Central Ring Road"),
-    ("Royal Pavilion Event Caterers", "Civic Center Road"),
-    ("Green Leaf Veg Caterers", "Green Park Extension"),
-    ("Orchid Residency Banquet", "Lakeview Avenue"),
-    ("South Coast Tiffin House", "Old Town Market"),
+    ("Gokulam Grand Banquet", "Gokulam 3rd Stage, Mysuru"),
+    ("Vijayanagar Courtyard Kitchen", "Vijayanagar 2nd Stage, Mysuru"),
+    ("Royal Pavilion Event Caterers", "Sayyaji Rao Road, Mysuru"),
+    ("Green Leaf Veg Caterers", "Saraswathipuram, Mysuru"),
+    ("Vinoba Road Residency Banquet", "Vinoba Road, Mysuru"),
+    ("Devaraja Tiffin House", "Devaraja Mohalla, Mysuru"),
 ]
 
 SAMPLE_FOODS = [
@@ -135,7 +135,7 @@ def seed_database(
     reset: bool = True,
     seed: int = 42,
 ) -> dict[str, int]:
-    """Initialize and seed surplus.db with city-neutral Indian demo history."""
+    """Initialize and seed surplus.db with Mysuru demo history."""
     rng = random.Random(seed)
     target = init_db(db_path=db_path, reset=reset)
 
@@ -198,7 +198,7 @@ def seed_database(
                     """,
                     (
                         "Daily Summary",
-                        "All Zones",
+                        "Mysuru — All Zones",
                         "No surplus",
                         0,
                         1,

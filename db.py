@@ -16,6 +16,9 @@ CO2E_KG_PER_KG_FOOD = 2.5
 # Priority escalation rounds before automatic Broadcast-to-All (Slides 3 & 5: "next NGO, then all")
 PRIORITY_ROUNDS_BEFORE_BROADCAST = 2
 
+# Default pickup collection time limit once an NGO claims a batch (capped at safe_until)
+PICKUP_WINDOW_MINUTES = 30
+
 WEEKDAYS = (
     "Monday",
     "Tuesday",
@@ -26,18 +29,21 @@ WEEKDAYS = (
     "Sunday",
 )
 
-CITY_PRESETS: dict[str, dict[str, Any]] = {
-    "Bengaluru Metro": {"default_radius_km": 10.0, "default_area": "Indiranagar Sector"},
-    "Hyderabad Central": {"default_radius_km": 10.0, "default_area": "Jubilee Enclave"},
-    "Pune West": {"default_radius_km": 8.0, "default_area": "Kothrud Commercial Zone"},
-    "Chennai South": {"default_radius_km": 10.0, "default_area": "Adyar Market District"},
+MYSURU_ZONES: dict[str, dict[str, Any]] = {
+    "Mysuru — All Zones": {"default_radius_km": 10.0, "default_area": "Gokulam, Mysuru"},
+    "Central Heritage & Devaraja": {"default_radius_km": 6.0, "default_area": "Devaraja Mohalla, Mysuru"},
+    "Vijayanagar & Gokulam": {"default_radius_km": 8.0, "default_area": "Vijayanagar 2nd Stage, Mysuru"},
+    "Kuvempunagar & Saraswathipuram": {"default_radius_km": 8.0, "default_area": "Kuvempunagar, Mysuru"},
 }
 
+# Backward-compatible alias
+CITY_PRESETS = MYSURU_ZONES
+
 VOLUNTEER_DRIVERS = [
-    {"name": "Kiran Kulkarni", "vehicle": "Insulated Two-Wheeler Crate", "capacity_meals": 45, "area": "North & Central Corridor"},
-    {"name": "Meera Nair", "vehicle": "Hatchback Carrier", "capacity_meals": 90, "area": "East Ring & Market Belt"},
-    {"name": "Arjun Deshmukh", "vehicle": "Temperature-Safe Mini Van", "capacity_meals": 200, "area": "South & Outer Ring Road"},
-    {"name": "Rohan Verma", "vehicle": "Compact Utility Van", "capacity_meals": 150, "area": "West Business District"},
+    {"name": "Kiran Gowda", "vehicle": "Insulated Two-Wheeler Crate", "capacity_meals": 45, "area": "Gokulam & Vijayanagar, Mysuru"},
+    {"name": "Meera Nayak", "vehicle": "Hatchback Carrier", "capacity_meals": 90, "area": "Sayyaji Rao Rd & Devaraja, Mysuru"},
+    {"name": "Arjun Urs", "vehicle": "Temperature-Safe Mini Van", "capacity_meals": 200, "area": "Kuvempunagar & Jayanagar, Mysuru"},
+    {"name": "Rohan Shetty", "vehicle": "Compact Utility Van", "capacity_meals": 150, "area": "Nazarbad & Bannimantap, Mysuru"},
 ]
 
 
@@ -76,9 +82,9 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 distance_km REAL NOT NULL CHECK (distance_km >= 0),
                 capacity INTEGER NOT NULL CHECK (capacity > 0),
                 has_vehicle INTEGER NOT NULL DEFAULT 1 CHECK (has_vehicle IN (0, 1)),
-                location TEXT NOT NULL DEFAULT 'Central District',
+                location TEXT NOT NULL DEFAULT 'Central Mysuru',
                 is_verified INTEGER NOT NULL DEFAULT 1 CHECK (is_verified IN (0, 1)),
-                registration_id TEXT NOT NULL DEFAULT 'REG-PENDING',
+                registration_id TEXT NOT NULL DEFAULT 'NGO-MYS-PENDING',
                 documents_note TEXT NOT NULL DEFAULT 'Trust Deed, FSSAI Permit, Pickup Contact',
                 verification_status TEXT NOT NULL DEFAULT 'verified'
                     CHECK (verification_status IN ('verified', 'pending', 'suspended'))
@@ -87,7 +93,7 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
             CREATE TABLE IF NOT EXISTS listings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 donor_name TEXT NOT NULL,
-                location TEXT NOT NULL DEFAULT 'Central District',
+                location TEXT NOT NULL DEFAULT 'Central Mysuru',
                 food_item TEXT NOT NULL,
                 quantity INTEGER NOT NULL CHECK (quantity >= 0),
                 is_veg INTEGER NOT NULL CHECK (is_veg IN (0, 1)),
@@ -95,20 +101,34 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 cooked_at TEXT NOT NULL,
                 safe_until TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'open'
-                    CHECK (status IN ('open', 'claimed', 'delivered', 'expired', 'refused', 'zero_surplus')),
+                    CHECK (status IN ('open', 'claimed', 'delivered', 'expired', 'refused', 'cancelled', 'zero_surplus')),
                 fssai_confirmed INTEGER NOT NULL DEFAULT 1 CHECK (fssai_confirmed IN (0, 1)),
                 assigned_driver TEXT,
-                broadcast_mode INTEGER NOT NULL DEFAULT 0 CHECK (broadcast_mode IN (0, 1))
+                broadcast_mode INTEGER NOT NULL DEFAULT 0 CHECK (broadcast_mode IN (0, 1)),
+                pickup_deadline TEXT,
+                cancel_reason TEXT
             );
 
             CREATE TABLE IF NOT EXISTS offers (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
                 ngo_id INTEGER NOT NULL REFERENCES ngos(id) ON DELETE CASCADE,
-                status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'declined', 'ignored', 'expired')),
+                status TEXT NOT NULL CHECK (
+                    status IN (
+                        'pending',
+                        'accepted',
+                        'declined',
+                        'ignored',
+                        'expired',
+                        'ngo_cancelled',
+                        'no_show',
+                        'donor_cancelled'
+                    )
+                ),
                 reply_minutes REAL,
                 escalated_rank INTEGER NOT NULL DEFAULT 1 CHECK (escalated_rank >= 1),
                 is_broadcast INTEGER NOT NULL DEFAULT 0 CHECK (is_broadcast IN (0, 1)),
+                cancel_reason TEXT,
                 created_at TEXT NOT NULL
             );
 
@@ -122,7 +142,7 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
 
 
 def ensure_schema_current(db_path: str | Path | None = None) -> bool:
-    """Return True if database exists and has the upgraded columns, else False."""
+    """Return True if database exists and has the upgraded Mysuru + pickup accountability schema."""
     target = _resolve_db_path(db_path)
     if not target.exists():
         return False
@@ -131,10 +151,16 @@ def ensure_schema_current(db_path: str | Path | None = None) -> bool:
             ngo_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ngos)").fetchall()}
             listing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(listings)").fetchall()}
             offer_cols = {r["name"] for r in conn.execute("PRAGMA table_info(offers)").fetchall()}
+            has_mysuru = (
+                conn.execute("SELECT COUNT(*) AS c FROM ngos WHERE location LIKE '%Mysuru%'").fetchone()["c"] > 0
+            )
         return (
             {"registration_id", "documents_note", "verification_status"}.issubset(ngo_cols)
-            and {"fssai_confirmed", "assigned_driver", "broadcast_mode"}.issubset(listing_cols)
-            and {"is_broadcast"}.issubset(offer_cols)
+            and {"fssai_confirmed", "assigned_driver", "broadcast_mode", "pickup_deadline", "cancel_reason"}.issubset(
+                listing_cols
+            )
+            and {"is_broadcast", "cancel_reason"}.issubset(offer_cols)
+            and has_mysuru
         )
     except sqlite3.Error:
         return False
@@ -145,9 +171,9 @@ def add_ngo(
     distance_km: float,
     capacity: int,
     has_vehicle: bool = True,
-    location: str = "Central District",
+    location: str = "Central Mysuru",
     is_verified: bool = True,
-    registration_id: str = "NGO-REG-000",
+    registration_id: str = "NGO-MYS-000",
     documents_note: str = "Trust Deed, FSSAI Handler Permit, Pickup Contact",
     verification_status: str | None = None,
     db_path: str | Path | None = None,
@@ -373,10 +399,16 @@ def get_donations_audit_log(
                 l.fssai_confirmed,
                 l.assigned_driver,
                 l.broadcast_mode,
+                l.pickup_deadline,
+                l.cancel_reason,
                 acc.ngo_name AS claimed_by_ngo,
                 acc.reply_minutes AS claim_reply_minutes,
                 acc.is_broadcast AS claimed_via_broadcast,
-                (SELECT COUNT(*) FROM offers o2 WHERE o2.listing_id = l.id) AS total_offers
+                (SELECT COUNT(*) FROM offers o2 WHERE o2.listing_id = l.id) AS total_offers,
+                (
+                    SELECT COUNT(*) FROM offers o3
+                    WHERE o3.listing_id = l.id AND o3.status IN ('ngo_cancelled', 'no_show')
+                ) AS reassignment_count
             FROM listings l
             LEFT JOIN (
                 SELECT
@@ -457,10 +489,26 @@ def get_ngo_stats(db_path: str | Path | None = None) -> list[dict[str, Any]]:
                 n.registration_id,
                 n.documents_note,
                 n.verification_status,
-                COUNT(CASE WHEN o.status IN ('accepted', 'declined', 'ignored', 'expired') THEN 1 END) AS total_decided,
+                COUNT(
+                    CASE
+                        WHEN o.status IN ('accepted', 'declined', 'ignored', 'expired', 'ngo_cancelled', 'no_show')
+                        THEN 1
+                    END
+                ) AS total_decided,
                 COUNT(CASE WHEN o.status = 'accepted' THEN 1 END) AS accepted_count,
-                COUNT(CASE WHEN o.status IN ('declined', 'ignored', 'expired') THEN 1 END) AS ignored_count,
-                AVG(CASE WHEN o.reply_minutes IS NOT NULL THEN o.reply_minutes END) AS avg_reply_minutes
+                COUNT(
+                    CASE
+                        WHEN o.status IN ('declined', 'ignored', 'expired', 'ngo_cancelled', 'no_show')
+                        THEN 1
+                    END
+                ) AS ignored_count,
+                COUNT(CASE WHEN o.status IN ('ngo_cancelled', 'no_show') THEN 1 END) AS no_show_cancel_count,
+                AVG(
+                    CASE
+                        WHEN o.reply_minutes IS NOT NULL AND o.status != 'donor_cancelled'
+                        THEN o.reply_minutes
+                    END
+                ) AS avg_reply_minutes
             FROM ngos n
             LEFT JOIN offers o ON o.ngo_id = n.id
             GROUP BY n.id
@@ -561,7 +609,11 @@ def create_priority_offer(
             (listing_id,),
         ).fetchone()
         asked_ids_rows = conn.execute(
-            "SELECT ngo_id FROM offers WHERE listing_id = ?",
+            """
+            SELECT ngo_id FROM offers
+            WHERE listing_id = ?
+              AND status IN ('pending', 'accepted', 'declined', 'ignored', 'ngo_cancelled', 'no_show')
+            """,
             (listing_id,),
         ).fetchall()
         asked_ids = {int(r["ngo_id"]) for r in asked_ids_rows}
@@ -636,7 +688,14 @@ def broadcast_to_remaining_ngos(
         ).fetchone()
         asked_ids = {
             int(r["ngo_id"])
-            for r in conn.execute("SELECT ngo_id FROM offers WHERE listing_id = ?", (listing_id,)).fetchall()
+            for r in conn.execute(
+                """
+                SELECT ngo_id FROM offers
+                WHERE listing_id = ?
+                  AND status IN ('pending', 'accepted', 'declined', 'ignored', 'ngo_cancelled', 'no_show')
+                """,
+                (listing_id,),
+            ).fetchall()
         }
         next_rank = int(asked_rows["max_rank"] or 0) + 1 if asked_rows else 1
 
@@ -687,13 +746,23 @@ def respond_to_offer(
     accepted: bool,
     reply_minutes: float = 5.0,
     outcome: str | None = None,
+    now: datetime | None = None,
+    pickup_window_minutes: int = PICKUP_WINDOW_MINUTES,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Record an NGO accepting, declining, or ignoring a pending offer."""
+    """Record an NGO accepting, declining, or ignoring a pending offer.
+
+    When accepted, assigns a pickup_deadline = min(now + pickup_window_minutes, safe_until)
+    so no-shows are automatically caught and reassigned before food spoils.
+    """
+    current = now or datetime.now()
     with get_connection(db_path) as conn:
         offer = conn.execute("SELECT * FROM offers WHERE id = ?", (offer_id,)).fetchone()
         if offer is None:
             raise ValueError(f"Offer {offer_id} not found.")
+        listing = conn.execute("SELECT * FROM listings WHERE id = ?", (offer["listing_id"],)).fetchone()
+        if listing is None:
+            raise ValueError(f"Listing {offer['listing_id']} not found.")
 
         if outcome in ("accepted", "declined", "ignored"):
             new_offer_status = outcome
@@ -707,10 +776,16 @@ def respond_to_offer(
         )
 
         listing_status = "open"
+        pickup_deadline_iso: str | None = None
         if is_accepted:
+            safe_dt = datetime.fromisoformat(listing["safe_until"])
+            target_deadline = current + timedelta(minutes=int(pickup_window_minutes))
+            effective_deadline = min(target_deadline, safe_dt)
+            pickup_deadline_iso = effective_deadline.isoformat(timespec="seconds")
+
             conn.execute(
-                "UPDATE listings SET status = 'claimed' WHERE id = ?",
-                (offer["listing_id"],),
+                "UPDATE listings SET status = 'claimed', pickup_deadline = ?, cancel_reason = NULL WHERE id = ?",
+                (pickup_deadline_iso, offer["listing_id"]),
             )
             conn.execute(
                 "UPDATE offers SET status = 'expired' WHERE listing_id = ? AND id != ? AND status = 'pending'",
@@ -727,6 +802,267 @@ def respond_to_offer(
         "offer_status": new_offer_status,
         "listing_status": listing_status,
         "reply_minutes": float(reply_minutes),
+        "pickup_deadline": pickup_deadline_iso,
+    }
+
+
+def handle_claimed_pickup_failure(
+    listing_id: int,
+    outcome: str = "ngo_cancelled",
+    reason: str = "",
+    now: datetime | None = None,
+    max_distance_km: float | None = None,
+    priority_rounds: int = PRIORITY_ROUNDS_BEFORE_BROADCAST,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Handle NGO cancellation after accepting or a missed 30-min pickup deadline (no-show).
+
+    Penalizes the failing NGO in offer history/ML stats, clears pickup assignment, re-runs
+    the food-safety window check, and immediately alerts the next ranked eligible NGO
+    (or opens Broadcast-to-All if priority rounds are exhausted).
+    """
+    if outcome not in ("ngo_cancelled", "no_show"):
+        raise ValueError(f"Unsupported claimed pickup failure outcome: {outcome}")
+
+    current = now or datetime.now()
+    resolved_reason = (reason or "").strip() or (
+        "NGO failed to arrive within the 30-minute pickup collection window."
+        if outcome == "no_show"
+        else "NGO cancelled pickup after accepting offer."
+    )
+
+    with get_connection(db_path) as conn:
+        listing = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
+        if listing is None:
+            raise ValueError(f"Listing {listing_id} not found.")
+        if listing["status"] != "claimed":
+            return {
+                "reassigned": False,
+                "broadcasted": False,
+                "listing_status": listing["status"],
+                "reason": f"Listing #{listing_id} is '{listing['status']}', not claimed.",
+            }
+
+        accepted_offer = conn.execute(
+            """
+            SELECT o.*, n.name AS ngo_name
+            FROM offers o
+            JOIN ngos n ON n.id = o.ngo_id
+            WHERE o.listing_id = ? AND o.status = 'accepted'
+            ORDER BY o.id DESC
+            LIMIT 1
+            """,
+            (listing_id,),
+        ).fetchone()
+        if accepted_offer is None:
+            return {
+                "reassigned": False,
+                "broadcasted": False,
+                "listing_status": listing["status"],
+                "reason": "No accepted offer found for this claimed listing.",
+            }
+
+        prev_ngo_name = str(accepted_offer["ngo_name"])
+        prev_ngo_id = int(accepted_offer["ngo_id"])
+        penalty_reply = (
+            max(float(accepted_offer["reply_minutes"] or 0.0), float(PICKUP_WINDOW_MINUTES))
+            if outcome == "no_show"
+            else max(float(accepted_offer["reply_minutes"] or 10.0), 15.0)
+        )
+
+        conn.execute(
+            "UPDATE offers SET status = ?, reply_minutes = ?, cancel_reason = ? WHERE id = ?",
+            (outcome, penalty_reply, resolved_reason, int(accepted_offer["id"])),
+        )
+
+        safe, safety_msg = is_listing_safe(listing["cooked_at"], listing["safe_until"], now=current)
+        if not safe:
+            conn.execute(
+                "UPDATE listings SET status = 'expired', pickup_deadline = NULL, assigned_driver = NULL, cancel_reason = ? WHERE id = ?",
+                (f"{prev_ngo_name} ({outcome.replace('_', ' ')}): {resolved_reason} | {safety_msg}", listing_id),
+            )
+            conn.commit()
+            return {
+                "reassigned": False,
+                "broadcasted": False,
+                "listing_id": int(listing_id),
+                "listing_status": "expired",
+                "previous_ngo": prev_ngo_name,
+                "previous_ngo_id": prev_ngo_id,
+                "outcome": outcome,
+                "reason": f"{prev_ngo_name} marked {outcome.replace('_', ' ')}. {safety_msg}",
+            }
+
+        # Reopen listing safely and check whether to send next priority offer or Broadcast-to-All
+        conn.execute(
+            "UPDATE listings SET status = 'open', pickup_deadline = NULL, assigned_driver = NULL WHERE id = ?",
+            (listing_id,),
+        )
+        decided_priority_count = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM offers WHERE listing_id = ? AND is_broadcast = 0",
+                (listing_id,),
+            ).fetchone()["cnt"]
+        )
+        was_broadcast = bool(listing["broadcast_mode"])
+        conn.commit()
+
+    if was_broadcast or decided_priority_count >= int(priority_rounds):
+        bcast = broadcast_to_remaining_ngos(
+            listing_id=listing_id,
+            created_at=current,
+            max_distance_km=max_distance_km,
+            db_path=db_path,
+        )
+        if bcast.get("broadcasted"):
+            return {
+                "reassigned": True,
+                "broadcasted": True,
+                "listing_id": int(listing_id),
+                "listing_status": "open",
+                "previous_ngo": prev_ngo_name,
+                "previous_ngo_id": prev_ngo_id,
+                "outcome": outcome,
+                "ngo_names": bcast["ngo_names"],
+                "escalated_rank": bcast["escalated_rank"],
+            }
+        return {
+            "reassigned": False,
+            "broadcasted": False,
+            "listing_id": int(listing_id),
+            "listing_status": "open",
+            "previous_ngo": prev_ngo_name,
+            "previous_ngo_id": prev_ngo_id,
+            "outcome": outcome,
+            "reason": bcast.get("reason", "No remaining eligible verified NGOs in radius."),
+        }
+
+    next_offer = create_priority_offer(
+        listing_id=listing_id,
+        created_at=current,
+        max_distance_km=max_distance_km,
+        db_path=db_path,
+    )
+    if not next_offer.get("created"):
+        return {
+            "reassigned": False,
+            "broadcasted": False,
+            "listing_id": int(listing_id),
+            "listing_status": "open",
+            "previous_ngo": prev_ngo_name,
+            "previous_ngo_id": prev_ngo_id,
+            "outcome": outcome,
+            "reason": next_offer.get("reason", "No remaining eligible verified NGOs in radius."),
+        }
+
+    return {
+        "reassigned": True,
+        "broadcasted": False,
+        "listing_id": int(listing_id),
+        "listing_status": "open",
+        "previous_ngo": prev_ngo_name,
+        "previous_ngo_id": prev_ngo_id,
+        "outcome": outcome,
+        "ngo_id": next_offer["ngo_id"],
+        "ngo_name": next_offer["ngo_name"],
+        "escalated_rank": next_offer["escalated_rank"],
+        "offer_id": next_offer["offer_id"],
+    }
+
+
+def enforce_pickup_deadlines(
+    now: datetime | None = None,
+    max_distance_km: float | None = None,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Automatically detect claimed batches past their 30-min pickup deadline and reassign to next NGO."""
+    current = now or datetime.now()
+    current_iso = current.isoformat(timespec="seconds")
+
+    with get_connection(db_path) as conn:
+        overdue = conn.execute(
+            """
+            SELECT id FROM listings
+            WHERE status = 'claimed'
+              AND pickup_deadline IS NOT NULL
+              AND pickup_deadline <= ?
+            ORDER BY id ASC
+            """,
+            (current_iso,),
+        ).fetchall()
+
+    events: list[dict[str, Any]] = []
+    for row in overdue:
+        res = handle_claimed_pickup_failure(
+            listing_id=int(row["id"]),
+            outcome="no_show",
+            reason="Automatic no-show: NGO did not collect within the 30-minute pickup window.",
+            now=current,
+            max_distance_km=max_distance_km,
+            db_path=db_path,
+        )
+        events.append(res)
+    return events
+
+
+def rescind_listing_by_donor(
+    listing_id: int,
+    reason: str,
+    now: datetime | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Allow a donor to withdraw an open or claimed listing before pickup without penalizing NGOs."""
+    cleaned_reason = (reason or "").strip()
+    if not cleaned_reason:
+        raise ValueError("A rescind reason is required when withdrawing a posted donation.")
+
+    with get_connection(db_path) as conn:
+        listing = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
+        if listing is None:
+            raise ValueError(f"Listing {listing_id} not found.")
+        if listing["status"] not in ("open", "claimed"):
+            raise ValueError(
+                f"Listing #{listing_id} is '{listing['status']}' and can only be rescinded before delivery."
+            )
+
+        previous_status = str(listing["status"])
+        active_offers = conn.execute(
+            """
+            SELECT o.id, n.name AS ngo_name
+            FROM offers o
+            JOIN ngos n ON n.id = o.ngo_id
+            WHERE o.listing_id = ? AND o.status IN ('pending', 'accepted')
+            """,
+            (listing_id,),
+        ).fetchall()
+        notified_ngos = [str(r["ngo_name"]) for r in active_offers]
+
+        if active_offers:
+            conn.execute(
+                """
+                UPDATE offers
+                SET status = 'donor_cancelled', cancel_reason = ?
+                WHERE listing_id = ? AND status IN ('pending', 'accepted')
+                """,
+                (cleaned_reason, listing_id),
+            )
+
+        conn.execute(
+            """
+            UPDATE listings
+            SET status = 'cancelled', pickup_deadline = NULL, assigned_driver = NULL, cancel_reason = ?
+            WHERE id = ?
+            """,
+            (cleaned_reason, listing_id),
+        )
+        conn.commit()
+
+    return {
+        "cancelled": True,
+        "listing_id": int(listing_id),
+        "previous_status": previous_status,
+        "notified_ngos": notified_ngos,
+        "reason": cleaned_reason,
     }
 
 
@@ -877,7 +1213,7 @@ def get_weekday_surplus_average(
             """
             SELECT DATE(cooked_at) AS day_date, SUM(quantity) AS day_total
             FROM listings
-            WHERE weekday = ? AND status != 'refused'
+            WHERE weekday = ? AND status NOT IN ('refused', 'cancelled')
             GROUP BY DATE(cooked_at)
             ORDER BY day_date ASC
             """,
@@ -1055,8 +1391,17 @@ def get_recent_notifications(
         elif ostatus == "accepted":
             reply = f"{r['reply_minutes']:.0f} min" if r["reply_minutes"] is not None else "under 5 min"
             via = " via Broadcast Pool" if is_bcast else ""
-            msg = f"{ngo} claimed '{food}' ({qty} meals) in {reply}{via}."
+            msg = f"{ngo} claimed '{food}' ({qty} meals) in {reply}{via} (30m pickup window)."
             kind, tag = "success", "CLAIMED"
+        elif ostatus == "ngo_cancelled":
+            msg = f"{ngo} cancelled accepted pickup for '{food}' — reliability updated and reassigned."
+            kind, tag = "warning", "NGO CANCEL"
+        elif ostatus == "no_show":
+            msg = f"{ngo} missed 30-min pickup deadline for '{food}' — penalized and reassigned."
+            kind, tag = "warning", "NO-SHOW"
+        elif ostatus == "donor_cancelled":
+            msg = f"Donor rescinded '{food}' ({qty} meals) — {ngo} notified with no reliability penalty."
+            kind, tag = "info", "DONOR RESCIND"
         elif ostatus == "pending" and is_bcast:
             msg = f"Broadcast sent to {ngo} for '{food}' ({qty} meals)."
             kind, tag = "warning", "BROADCAST"

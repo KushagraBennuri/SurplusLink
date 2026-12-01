@@ -1,8 +1,9 @@
-"""SurplusLink — Byte Crew (Team 26NGB20260) Intelligent Surplus Food Redistribution App.
+"""SurplusLink — Byte Crew (Team 26NGB20260) Intelligent Surplus Food Redistribution App (Mysuru).
 
 5-section Streamlit workspace (Overview, Post Surplus, Match & Escalate, Donations Log, Analytics & Proof)
-with dual Light/Dark themes, zero emojis, city-neutral presets & distance radius filtering,
-two-stage auto-escalation ('next NGO, then all' broadcast), FSSAI safety records, and live ML learning.
+with dual Light/Dark themes, zero emojis, Mysuru zone presets & distance radius filtering,
+two-stage auto-escalation ('next NGO, then all' broadcast), 30-min pickup deadline no-show
+auto-reassignment, bidirectional rescind controls, FSSAI safety records, and live ML learning.
 """
 
 from __future__ import annotations
@@ -13,12 +14,14 @@ import pandas as pd
 import streamlit as st
 
 from db import (
-    CITY_PRESETS,
     DEFAULT_DB_PATH,
+    MYSURU_ZONES,
+    PICKUP_WINDOW_MINUTES,
     VOLUNTEER_DRIVERS,
     WEEKDAYS,
     create_listing,
     create_priority_offer,
+    enforce_pickup_deadlines,
     ensure_schema_current,
     escalate_offer,
     expire_stale_listings,
@@ -29,7 +32,9 @@ from db import (
     get_listings,
     get_ngos,
     get_recent_notifications,
+    handle_claimed_pickup_failure,
     mark_delivered,
+    rescind_listing_by_donor,
     respond_to_offer,
     set_ngo_verification_status,
 )
@@ -48,7 +53,7 @@ from ui_theme import (
 )
 
 st.set_page_config(
-    page_title="SurplusLink — Intelligent Surplus Food Redistribution",
+    page_title="SurplusLink Mysuru — Intelligent Surplus Food Redistribution",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -67,12 +72,26 @@ NAV_SECTIONS = (
     "Analytics & Proof",
 )
 
+DONOR_RESCIND_REASONS = (
+    "Food redistributed / consumed on-site",
+    "Food storage or temperature safety concern",
+    "Kitchen schedule changed before pickup",
+    "Other reason (specify below)",
+)
+
+NGO_CANCEL_REASONS = (
+    "Pickup vehicle unavailable / breakdown",
+    "Shelter distribution capacity already full",
+    "Volunteer driver unable to reach kitchen in time",
+    "Other reason (specify below)",
+)
+
 
 def _init_session_state() -> None:
     defaults = {
         "nav_section": "Overview",
         "theme_mode": "light",
-        "city_preset": "Bengaluru Metro",
+        "mysuru_zone": "Mysuru — All Zones",
         "max_radius_km": 10.0,
         "ai_food_name": "Vegetable Pulao & Kurma",
         "ai_is_veg": True,
@@ -171,7 +190,51 @@ def _post_and_match_now(
     )
 
 
+def _format_pickup_deadline(deadline_iso: str | None, now: datetime) -> tuple[int, str]:
+    if not deadline_iso:
+        return PICKUP_WINDOW_MINUTES, f"{PICKUP_WINDOW_MINUTES}:00 limit"
+    deadline_dt = datetime.fromisoformat(deadline_iso)
+    rem_sec = max(0, int((deadline_dt - now).total_seconds()))
+    mins, secs = divmod(rem_sec, 60)
+    if rem_sec == 0:
+        return 0, "00:00 (Overdue — Reassigning)"
+    return mins, f"{mins:02d}:{secs:02d} left"
+
+
+def _format_reassignment_feedback(res: dict, action_label: str) -> tuple[str, str]:
+    prev_ngo = res.get("previous_ngo", "Previous NGO")
+    if res.get("listing_status") == "expired":
+        return ("danger", res.get("reason", f"**{prev_ngo}** {action_label}. Batch expired safely."))
+    if res.get("broadcasted"):
+        joined = ", ".join(res.get("ngo_names", []))
+        return (
+            "warn",
+            f"**{prev_ngo}** {action_label} (ML reliability penalized). Automatically opened **Broadcast Pool** to remaining Mysuru NGOs: {joined}.",
+        )
+    if res.get("reassigned"):
+        return (
+            "warn",
+            f"**{prev_ngo}** {action_label} (ML reliability penalized). Immediately sent Priority Offer #{res['escalated_rank']} to **{res['ngo_name']}**.",
+        )
+    return (
+        "danger",
+        f"**{prev_ngo}** {action_label} (ML reliability penalized). {res.get('reason', 'No remaining NGOs available in radius.')}",
+    )
+
+
 _init_session_state()
+
+# Automatic background enforcement: catch any claimed batch past its 30-min pickup limit
+auto_reassigned = enforce_pickup_deadlines(
+    max_distance_km=float(st.session_state["max_radius_km"]),
+    db_path=DEFAULT_DB_PATH,
+)
+if auto_reassigned and not st.session_state.get("last_feedback"):
+    first_evt = auto_reassigned[0]
+    st.session_state["last_feedback"] = _format_reassignment_feedback(
+        first_evt, "missed the 30-min pickup deadline"
+    )
+
 inject_theme_css(st.session_state["theme_mode"])
 
 # =============================================================================
@@ -214,16 +277,18 @@ with st.sidebar:
         st.session_state["theme_mode"] = new_mode
         st.rerun()
 
-    preset_names = list(CITY_PRESETS.keys())
-    selected_preset = st.selectbox(
-        "Operating Preset",
-        options=preset_names,
-        index=preset_names.index(st.session_state["city_preset"])
-        if st.session_state["city_preset"] in preset_names
+    zone_names = list(MYSURU_ZONES.keys())
+    selected_zone = st.selectbox(
+        "Mysuru Zone Preset",
+        options=zone_names,
+        index=zone_names.index(st.session_state["mysuru_zone"])
+        if st.session_state["mysuru_zone"] in zone_names
         else 0,
     )
-    if selected_preset != st.session_state["city_preset"]:
-        st.session_state["city_preset"] = selected_preset
+    if selected_zone != st.session_state["mysuru_zone"]:
+        st.session_state["mysuru_zone"] = selected_zone
+        st.session_state["max_radius_km"] = float(MYSURU_ZONES[selected_zone]["default_radius_km"])
+        st.rerun()
 
     radius_val = st.slider(
         "Max Dispatch Radius (km)",
@@ -241,9 +306,9 @@ with st.sidebar:
 
     with st.expander("Demo Walkthrough", expanded=False):
         st.markdown(
-            "1. **Post Surplus**: Load a sample sentence or photo, run AI auto-fill, confirm the FSSAI safety checklist, and dispatch Offer #1.\n"
-            "2. **Match & Escalate**: Show why **Hope Kitchen (1.0 km)** ranks below dependable NGOs, then trigger two 15-min timeouts to enter **Broadcast to All** mode.\n"
-            "3. **Donations Log**: Review the FSSAI delivery audit record and approve a pending NGO registration.\n"
+            "1. **Post Surplus**: Load a Mysuru kitchen sample or photo, run AI auto-fill, confirm the FSSAI checklist, and dispatch Offer #1.\n"
+            "2. **Match & Escalate**: Show why **Hope Kitchen (1.0 km)** ranks below dependable Mysuru NGOs, test 15-min escalation into **Broadcast Pool**, or test **30-min pickup no-show / NGO cancel / donor rescind**.\n"
+            "3. **Donations Log**: Inspect the audited delivery, cancellation, and FSSAI log and approve a pending Mysuru NGO.\n"
             "4. **Analytics & Proof**: Inspect the 30-day chart, weekday forecast back-test, and 400-donation simulation."
         )
 
@@ -254,14 +319,14 @@ with st.sidebar:
         st.session_state["assigned_volunteers"] = {}
         st.session_state["ai_status_msg"] = ""
         st.session_state["selected_listing_id"] = None
-        st.session_state["last_feedback"] = ("success", "Demo dataset restored with fresh historical records and pending NGO queue.")
+        st.session_state["last_feedback"] = ("success", "Mysuru demo dataset restored with fresh historical records and pending NGO queue.")
         st.rerun()
 
 
 current_section = st.session_state["nav_section"]
 current_mode = st.session_state["theme_mode"]
 current_radius = float(st.session_state["max_radius_km"])
-header_ctx = f"{st.session_state['city_preset']} · Radius <= {current_radius:.1f} km"
+header_ctx = f"{st.session_state['mysuru_zone']} · Radius <= {current_radius:.1f} km"
 
 
 # =============================================================================
@@ -328,8 +393,8 @@ if current_section == "Overview":
         )
         if st.button("Launch 50-Meal Sample Batch", type="primary"):
             ok, msg, lid = _post_and_match_now(
-                donor_name="Grand Spice Banquet",
-                location=CITY_PRESETS[st.session_state["city_preset"]]["default_area"],
+                donor_name="Gokulam Grand Banquet",
+                location=MYSURU_ZONES[st.session_state["mysuru_zone"]]["default_area"],
                 food_item="Vegetable Pulao & Kurma",
                 quantity=50,
                 is_veg=True,
@@ -346,6 +411,11 @@ if current_section == "Overview":
             safe_dt = datetime.fromisoformat(item["safe_until"])
             _, rem_label = _format_remaining(safe_dt, now)
             stage = "Broadcast Pool" if (item["status"] == "open" and item.get("broadcast_mode")) else item["status"].title()
+            pickup_col = (
+                _format_pickup_deadline(item.get("pickup_deadline"), now)[1]
+                if item["status"] == "claimed"
+                else "Awaiting claim"
+            )
             queue_rows.append(
                 {
                     "ID": f"#{item['id']}",
@@ -353,6 +423,7 @@ if current_section == "Overview":
                     "Food Item": item["food_item"],
                     "Portions": item["quantity"],
                     "Stage": stage,
+                    "Pickup Limit": pickup_col,
                     "Safe Window": rem_label,
                     "FSSAI Check": "Confirmed" if item.get("fssai_confirmed") else "Missing",
                 }
@@ -367,26 +438,26 @@ elif current_section == "Post Surplus":
     render_page_header(
         section="Post Surplus",
         title="Perceive & Post Surplus Food",
-        subtitle="Use one-tap kitchen templates or multimodal Google Gemini intake with an automatic offline fallback. Human donors always verify FSSAI safety before dispatch.",
+        subtitle="Use one-tap Mysuru kitchen templates or multimodal Google Gemini intake with an automatic offline fallback. Human donors always verify FSSAI safety before dispatch.",
         context_text=header_ctx,
     )
 
-    st.markdown('<div class="sl-section-title">One-Tap Repeat Donations</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sl-section-title">One-Tap Repeat Donations (Mysuru)</div>', unsafe_allow_html=True)
     r1, r2, r3 = st.columns(3)
     quick_result: tuple[bool, str] | None = None
-    if r1.button("Grand Spice Banquet · 60 Veg Pulao", use_container_width=True):
+    if r1.button("Gokulam Grand · 60 Veg Pulao", use_container_width=True):
         ok, msg, _ = _post_and_match_now(
-            "Grand Spice Banquet", "Indiranagar Sector", "Vegetable Pulao & Kurma", 60, True, 4.0
+            "Gokulam Grand Banquet", "Gokulam 3rd Stage, Mysuru", "Vegetable Pulao & Kurma", 60, True, 4.0
         )
         quick_result = (ok, msg)
-    if r2.button("Saffron Courtyard · 55 Bisi Bele Bath", use_container_width=True):
+    if r2.button("Vijayanagar Courtyard · 55 Bisi Bele", use_container_width=True):
         ok, msg, _ = _post_and_match_now(
-            "Saffron Courtyard Kitchen", "Central Ring Road", "Bisi Bele Bath", 55, True, 4.0
+            "Vijayanagar Courtyard Kitchen", "Vijayanagar 2nd Stage, Mysuru", "Bisi Bele Bath", 55, True, 4.0
         )
         quick_result = (ok, msg)
-    if r3.button("South Coast Tiffin · 45 Masala Dosa", use_container_width=True):
+    if r3.button("Devaraja Tiffin · 45 Masala Dosa", use_container_width=True):
         ok, msg, _ = _post_and_match_now(
-            "South Coast Tiffin House", "Old Town Market", "Masala Dosa & Sambar", 45, True, 3.5
+            "Devaraja Tiffin House", "Devaraja Mohalla, Mysuru", "Masala Dosa & Sambar", 45, True, 3.5
         )
         quick_result = (ok, msg)
 
@@ -401,13 +472,13 @@ elif current_section == "Post Surplus":
         st.session_state["intake_sentence"] = "30 boxes of veg biryani ready now"
     if s2.button("Load Sample: 80 Chicken Biryani", use_container_width=True):
         st.session_state["intake_sentence"] = (
-            "80 portions of chicken biryani from Royal Pavilion Event Caterers, safe for 3.5 hours."
+            "80 portions of chicken biryani from Royal Pavilion Event Caterers, Sayyaji Rao Road, safe for 3.5 hours."
         )
     if s3.button("Test Safety Gate: Expired Batch", use_container_width=True):
         now = datetime.now()
         expired_res = create_listing(
-            donor_name="Orchid Residency Banquet",
-            location="Lakeview Avenue",
+            donor_name="Vinoba Road Residency Banquet",
+            location="Vinoba Road, Mysuru",
             food_item="Curd Rice (Cooked 6h ago)",
             quantity=35,
             is_veg=True,
@@ -457,13 +528,13 @@ elif current_section == "Post Surplus":
         render_callout(st.session_state["ai_status_msg"], kind=st.session_state["ai_status_kind"])
 
     st.markdown('<div class="sl-section-title">Human Confirmation & FSSAI Safety Attestation</div>', unsafe_allow_html=True)
-    default_area = CITY_PRESETS[st.session_state["city_preset"]]["default_area"]
+    default_area = MYSURU_ZONES[st.session_state["mysuru_zone"]]["default_area"]
 
     with st.form("confirm_surplus_form"):
         c1, c2 = st.columns(2)
-        donor_options = [d[0] for d in SAMPLE_DONORS] + ["Other Commercial Kitchen"]
+        donor_options = [d[0] for d in SAMPLE_DONORS] + ["Other Mysuru Commercial Kitchen"]
         donor_choice = c1.selectbox("Donor Kitchen", donor_options)
-        donor_location = c2.text_input("Pickup Neighborhood / Zone", value=default_area)
+        donor_location = c2.text_input("Pickup Area (Mysuru)", value=default_area)
 
         c3, c4, c5 = st.columns([2, 1, 1])
         food_item = c3.text_input("Food Item", value=st.session_state["ai_food_name"])
@@ -605,13 +676,29 @@ elif current_section == "Match & Escalate":
         accepted_offer = next((o for o in offers_for_listing if o["status"] == "accepted"), None)
 
         if pending_priority:
+            window_label = "15-Min Offer Window"
             window_status = _format_priority_window(pending_priority["created_at"], now)
+            window_sub = "Auto-escalates on timeout"
+            window_tone = ""
             stage_display = f"Priority #{pending_priority['escalated_rank']}"
         elif pending_broadcasts:
+            window_label = "Broadcast Dispatch"
             window_status = f"{len(pending_broadcasts)} NGOs notified"
+            window_sub = "First claim locks pickup"
+            window_tone = "warn"
             stage_display = "Broadcast All"
+        elif selected_listing["status"] == "claimed":
+            p_mins, p_label = _format_pickup_deadline(selected_listing.get("pickup_deadline"), now)
+            window_label = f"{PICKUP_WINDOW_MINUTES}-Min Pickup Deadline"
+            window_status = p_label
+            window_sub = "Auto-reassigns if NGO no-shows"
+            window_tone = "warn" if p_mins <= 10 else "positive"
+            stage_display = f"Claimed · {accepted_offer['ngo_name']}" if accepted_offer else "Claimed"
         else:
-            window_status = "Offer claimed" if accepted_offer else "Idle"
+            window_label = "Dispatch Window"
+            window_status = "Idle"
+            window_sub = "Awaiting action"
+            window_tone = ""
             stage_display = selected_listing["status"].title()
 
         render_kpi_grid(
@@ -625,10 +712,10 @@ elif current_section == "Match & Escalate":
                     "tone": "warn" if mins_left <= 60 else "positive",
                 },
                 {
-                    "label": "15-Min Offer Window",
+                    "label": window_label,
                     "value": window_status,
-                    "sub": "Auto-escalates on timeout",
-                    "tone": "warn" if pending_broadcasts else "",
+                    "sub": window_sub,
+                    "tone": window_tone,
                 },
             ]
         )
@@ -683,16 +770,22 @@ elif current_section == "Match & Escalate":
             )
             b1, b2, b3 = st.columns(3)
             if b1.button("Simulate NGO Accept", type="primary", use_container_width=True):
-                respond_to_offer(
+                acc_res = respond_to_offer(
                     offer_id=int(pending_priority["id"]),
                     accepted=True,
                     reply_minutes=4.5,
                     outcome="accepted",
                     db_path=DEFAULT_DB_PATH,
                 )
+                deadline_hm = (
+                    datetime.fromisoformat(acc_res["pickup_deadline"]).strftime("%H:%M")
+                    if acc_res.get("pickup_deadline")
+                    else ""
+                )
                 st.session_state["last_feedback"] = (
                     "success",
-                    f"**{pending_priority['ngo_name']}** accepted Offer #{pending_priority['escalated_rank']}. ML statistics updated.",
+                    f"**{pending_priority['ngo_name']}** accepted Offer #{pending_priority['escalated_rank']}. "
+                    f"Pickup collection deadline set to **{deadline_hm}** ({PICKUP_WINDOW_MINUTES}-min limit, capped at safe-until).",
                 )
                 st.rerun()
 
@@ -708,7 +801,7 @@ elif current_section == "Match & Escalate":
                     joined = ", ".join(esc["ngo_names"])
                     st.session_state["last_feedback"] = (
                         "warn",
-                        f"**{pending_priority['ngo_name']}** declined. Escalated to **Broadcast Pool** for all remaining NGOs in radius: {joined}.",
+                        f"**{pending_priority['ngo_name']}** declined. Escalated to **Broadcast Pool** for all remaining Mysuru NGOs in radius: {joined}.",
                     )
                 elif esc.get("escalated"):
                     st.session_state["last_feedback"] = (
@@ -744,11 +837,11 @@ elif current_section == "Match & Escalate":
 
         elif selected_listing["status"] == "open" and pending_broadcasts:
             st.markdown(
-                '<div class="sl-section-title">Stage 2 Broadcast Active · All Remaining Eligible NGOs</div>',
+                '<div class="sl-section-title">Stage 2 Broadcast Active · All Remaining Eligible Mysuru NGOs</div>',
                 unsafe_allow_html=True,
             )
             render_callout(
-                "Priority rounds timed out or were declined. This batch is now broadcast simultaneously to all remaining verified NGOs within the active radius. First claim locks the pickup and closes sibling offers.",
+                "Priority rounds timed out or were declined. This batch is now broadcast simultaneously to all remaining verified Mysuru NGOs within the active radius. First claim locks the pickup with a 30-min collection deadline.",
                 kind="warn",
             )
             cols = st.columns(min(3, len(pending_broadcasts)))
@@ -756,16 +849,21 @@ elif current_section == "Match & Escalate":
                 col = cols[idx % len(cols)]
                 btn_label = f"Claim as {b_offer['ngo_name']} ({b_offer['distance_km']:.1f} km)"
                 if col.button(btn_label, key=f"bcast_claim_{b_offer['id']}", type="primary" if idx == 0 else "secondary", use_container_width=True):
-                    respond_to_offer(
+                    acc_res = respond_to_offer(
                         offer_id=int(b_offer["id"]),
                         accepted=True,
                         reply_minutes=3.0,
                         outcome="accepted",
                         db_path=DEFAULT_DB_PATH,
                     )
+                    deadline_hm = (
+                        datetime.fromisoformat(acc_res["pickup_deadline"]).strftime("%H:%M")
+                        if acc_res.get("pickup_deadline")
+                        else ""
+                    )
                     st.session_state["last_feedback"] = (
                         "success",
-                        f"**{b_offer['ngo_name']}** claimed the batch from the Broadcast Pool. All sibling offers closed automatically.",
+                        f"**{b_offer['ngo_name']}** claimed the batch from the Broadcast Pool. Pickup deadline set to **{deadline_hm}** and sibling offers closed.",
                     )
                     st.rerun()
 
@@ -776,7 +874,7 @@ elif current_section == "Match & Escalate":
 
             if needs_volunteer:
                 render_callout(
-                    f"**{accepted_offer['ngo_name']}** does not operate its own pickup vehicle. Assign a volunteer driver from the transport pool below.",
+                    f"**{accepted_offer['ngo_name']}** does not operate its own pickup vehicle. Assign a Mysuru volunteer driver from the transport pool below.",
                     kind="warn",
                 )
             volunteer_options = ["NGO Own Vehicle"] + [
@@ -803,6 +901,158 @@ elif current_section == "Match & Escalate":
                 )
                 st.rerun()
 
+            st.markdown("---")
+            st.markdown(
+                '<div class="sl-section-title">Pickup Accountability, No-Show & Rescind Controls</div>',
+                unsafe_allow_html=True,
+            )
+            render_callout(
+                f"Claimed batches have a **{PICKUP_WINDOW_MINUTES}-minute pickup limit** (capped at safe-until). "
+                "If the NGO cancels after accepting or fails to arrive in time, their ML reliability score is penalized and the batch automatically alerts the next ranked NGO. "
+                "Donors can also rescind before physical pickup with a reason without penalizing the NGO.",
+                kind="info",
+            )
+
+            acc_c1, acc_c2 = st.columns(2)
+            with acc_c1:
+                st.caption("NGO Side — Cancel After Accepting or Missed Pickup")
+                ngo_cancel_choice = st.selectbox(
+                    "NGO cancellation reason",
+                    options=list(NGO_CANCEL_REASONS),
+                    key=f"ngo_cancel_reason_{listing_key}",
+                )
+                ngo_custom_reason = ""
+                if ngo_cancel_choice.startswith("Other"):
+                    ngo_custom_reason = st.text_input(
+                        "Specify NGO cancellation reason",
+                        key=f"ngo_cancel_custom_{listing_key}",
+                        placeholder="Brief reason for backing out...",
+                    )
+                resolved_ngo_reason = (
+                    ngo_custom_reason.strip()
+                    if ngo_cancel_choice.startswith("Other")
+                    else ngo_cancel_choice
+                )
+
+                n_btn1, n_btn2 = st.columns(2)
+                if n_btn1.button(
+                    "NGO Cancel Pickup & Reassign",
+                    key=f"btn_ngo_cancel_{listing_key}",
+                    use_container_width=True,
+                ):
+                    if not resolved_ngo_reason:
+                        render_callout("Enter a cancellation reason before cancelling.", kind="warn")
+                    else:
+                        res = handle_claimed_pickup_failure(
+                            listing_id=int(selected_listing["id"]),
+                            outcome="ngo_cancelled",
+                            reason=resolved_ngo_reason,
+                            max_distance_km=current_radius,
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        st.session_state["last_feedback"] = _format_reassignment_feedback(
+                            res, f"cancelled accepted pickup ({resolved_ngo_reason})"
+                        )
+                        st.rerun()
+
+                if n_btn2.button(
+                    "Report 30-Min No-Show (Reassign)",
+                    key=f"btn_no_show_{listing_key}",
+                    use_container_width=True,
+                ):
+                    res = handle_claimed_pickup_failure(
+                        listing_id=int(selected_listing["id"]),
+                        outcome="no_show",
+                        reason="NGO did not arrive within the 30-minute pickup collection limit.",
+                        max_distance_km=current_radius,
+                        db_path=DEFAULT_DB_PATH,
+                    )
+                    st.session_state["last_feedback"] = _format_reassignment_feedback(
+                        res, "missed the 30-min pickup deadline (No-Show)"
+                    )
+                    st.rerun()
+
+            with acc_c2:
+                st.caption("Donor Side — Rescind Donation Before Pickup (No NGO Penalty)")
+                donor_rescind_choice = st.selectbox(
+                    "Donor rescind reason",
+                    options=list(DONOR_RESCIND_REASONS),
+                    key=f"donor_rescind_claimed_{listing_key}",
+                )
+                donor_custom_reason = ""
+                if donor_rescind_choice.startswith("Other"):
+                    donor_custom_reason = st.text_input(
+                        "Specify donor rescind reason",
+                        key=f"donor_rescind_custom_{listing_key}",
+                        placeholder="Why is this batch being withdrawn?",
+                    )
+                resolved_donor_reason = (
+                    donor_custom_reason.strip()
+                    if donor_rescind_choice.startswith("Other")
+                    else donor_rescind_choice
+                )
+                if st.button(
+                    "Donor Rescind Offer (No NGO Penalty)",
+                    key=f"btn_donor_rescind_claimed_{listing_key}",
+                    use_container_width=True,
+                ):
+                    if not resolved_donor_reason:
+                        render_callout("Please provide a reason before rescinding this donation.", kind="warn")
+                    else:
+                        rescind_res = rescind_listing_by_donor(
+                            listing_id=int(selected_listing["id"]),
+                            reason=resolved_donor_reason,
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        notified = ", ".join(rescind_res["notified_ngos"]) or "active queue"
+                        st.session_state["last_feedback"] = (
+                            "info",
+                            f"Donor rescinded Listing #{selected_listing['id']} ({resolved_donor_reason}). "
+                            f"Notified **{notified}** with zero reliability penalty.",
+                        )
+                        st.rerun()
+
+        # Donor rescind option also available while listing is still OPEN (priority or broadcast)
+        if selected_listing["status"] == "open":
+            open_key = str(selected_listing["id"])
+            with st.expander("Donor Rescind Donation (Before NGO Claims)", expanded=False):
+                open_rescind_choice = st.selectbox(
+                    "Reason for withdrawing donation",
+                    options=list(DONOR_RESCIND_REASONS),
+                    key=f"donor_rescind_open_{open_key}",
+                )
+                open_custom = ""
+                if open_rescind_choice.startswith("Other"):
+                    open_custom = st.text_input(
+                        "Specify reason",
+                        key=f"donor_rescind_open_custom_{open_key}",
+                        placeholder="Why is this donation being withdrawn?",
+                    )
+                resolved_open_reason = (
+                    open_custom.strip()
+                    if open_rescind_choice.startswith("Other")
+                    else open_rescind_choice
+                )
+                if st.button(
+                    "Rescind Open Donation (No NGO Penalty)",
+                    key=f"btn_donor_rescind_open_{open_key}",
+                ):
+                    if not resolved_open_reason:
+                        render_callout("Please provide a reason before rescinding.", kind="warn")
+                    else:
+                        rescind_res = rescind_listing_by_donor(
+                            listing_id=int(selected_listing["id"]),
+                            reason=resolved_open_reason,
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        notified = ", ".join(rescind_res["notified_ngos"]) or "pending queue"
+                        st.session_state["last_feedback"] = (
+                            "info",
+                            f"Donor rescinded Listing #{selected_listing['id']} ({resolved_open_reason}). "
+                            f"Closed pending alerts for **{notified}** with zero NGO penalty.",
+                        )
+                        st.rerun()
+
         if offers_for_listing:
             with st.expander("Offer Learning & Escalation Trail", expanded=False):
                 trail_df = pd.DataFrame(
@@ -810,8 +1060,9 @@ elif current_section == "Match & Escalate":
                         {
                             "Round": "Broadcast" if o["is_broadcast"] else f"Priority #{o['escalated_rank']}",
                             "NGO": o["ngo_name"],
-                            "Status": o["status"].title(),
+                            "Status": o["status"].replace("_", " ").title(),
                             "Reply (min)": f"{o['reply_minutes']:.1f}" if o["reply_minutes"] is not None else "Pending",
+                            "Notes / Reason": o.get("cancel_reason") or "—",
                             "Dispatched At": o["created_at"],
                         }
                         for o in offers_for_listing
@@ -847,7 +1098,7 @@ elif current_section == "Donations Log":
         ).strip().lower()
         status_filter = f_col2.selectbox(
             "Status Filter",
-            options=["All", "Delivered", "Claimed", "Open", "Broadcast", "Refused", "Expired"],
+            options=["All", "Delivered", "Claimed", "Open", "Broadcast", "Cancelled", "Refused", "Expired"],
         )
 
         filtered_records = []
@@ -862,10 +1113,16 @@ elif current_section == "Donations Log":
 
             haystack = " ".join(
                 str(row.get(k) or "")
-                for k in ("donor_name", "food_item", "claimed_by_ngo", "assigned_driver", "location")
+                for k in ("donor_name", "food_item", "claimed_by_ngo", "assigned_driver", "location", "cancel_reason")
             ).lower()
             if search_q and search_q not in haystack:
                 continue
+
+            notes_parts = []
+            if row.get("reassignment_count"):
+                notes_parts.append(f"{row['reassignment_count']} NGO cancel/no-show reassignment(s)")
+            if row.get("cancel_reason"):
+                notes_parts.append(str(row["cancel_reason"]))
 
             filtered_records.append(
                 {
@@ -879,6 +1136,7 @@ elif current_section == "Donations Log":
                     "Transport": row.get("assigned_driver") or "Pending",
                     "Reply (min)": f"{row['claim_reply_minutes']:.1f}" if row.get("claim_reply_minutes") is not None else "—",
                     "Outcome": display_status,
+                    "Notes": "; ".join(notes_parts) if notes_parts else "—",
                 }
             )
 

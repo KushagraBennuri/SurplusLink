@@ -12,7 +12,7 @@ TIMEOUT_SECONDS = 8
 GEMINI_MODEL = "gemini-4-hydrogen"
 
 SYSTEM_PROMPT = (
-    "You extract surplus cooked food donation details for hotels, canteens, and caterers. "
+    "You extract surplus cooked food donation details for Mysuru hotels, canteens, and caterers. "
     "Return ONLY valid JSON matching these exact keys: "
     '{"food_name": string, "is_veg": boolean, "quantity": integer, "safe_hours": number}. '
     "Estimate realistic meal portions if given boxes/trays/kg (e.g., 1 box = 1 meal, 1 tray ~ 20 meals, 1 kg ~ 4 meals) "
