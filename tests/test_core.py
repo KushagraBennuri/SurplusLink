@@ -1698,6 +1698,156 @@ def test_browser_voice_dictation_widget_html() -> None:
     assert "#38BDF8" in dark_html
 
 
+def test_gemini_429_model_failover_and_zero_quota_background() -> None:
+    """Verify zero-quota background fast-paths, automatic 429 per-model failover, and clean all-quota-exhausted messaging."""
+    import json as _json
+    import types as _pytypes
+
+    class _FakeType:
+        OBJECT = "OBJECT"
+        STRING = "STRING"
+        BOOLEAN = "BOOLEAN"
+        INTEGER = "INTEGER"
+        NUMBER = "NUMBER"
+        ARRAY = "ARRAY"
+
+    class _FakeSchema:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakeConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakePart:
+        @staticmethod
+        def from_text(text: str):
+            return {"text": text}
+
+        @staticmethod
+        def from_bytes(data: bytes, mime_type: str):
+            return {"bytes": len(data), "mime_type": mime_type}
+
+    class _FakeModelInfo:
+        def __init__(self, name: str, actions: list[str]):
+            self.name = name
+            self.supported_actions = actions
+
+    call_log: list[str] = []
+    fail_all = {"enabled": False}
+
+    class _FakeModelsAPI:
+        def list(self):
+            return [
+                _FakeModelInfo("models/gemini-4-hydrogen", ["generateContent"]),
+                _FakeModelInfo("models/gemini-3.1-flash-lite", ["generateContent"]),
+                _FakeModelInfo("models/gemini-2.5-flash", ["generateContent"]),
+            ]
+
+        def generate_content(self, model: str, contents, config=None):
+            call_log.append(model)
+            if fail_all["enabled"] or model == "gemini-4-hydrogen":
+                raise RuntimeError(
+                    "429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Quota exceeded for metric: "
+                    f"generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: {model}'}}"
+                )
+
+            class _Resp:
+                text = _json.dumps(
+                    {
+                        "transcript": "60 plates bisi bele bath safe for 3 hours",
+                        "food_name": "Bisi Bele Bath",
+                        "is_veg": True,
+                        "quantity": 60,
+                        "safe_hours": 3.0,
+                        "perishability_type": "perishable",
+                    }
+                )
+
+            return _Resp()
+
+    class _FakeClient:
+        def __init__(self):
+            self.models = _FakeModelsAPI()
+
+    fake_google = _pytypes.ModuleType("google")
+    fake_genai = _pytypes.ModuleType("google.genai")
+    fake_types = _pytypes.ModuleType("google.genai.types")
+    fake_types.Type = _FakeType
+    fake_types.Schema = _FakeSchema
+    fake_types.GenerateContentConfig = _FakeConfig
+    fake_types.Part = _FakePart
+    fake_genai.types = fake_types
+    fake_google.genai = fake_genai
+
+    orig_google = sys.modules.get("google")
+    orig_genai = sys.modules.get("google.genai")
+    orig_types = sys.modules.get("google.genai.types")
+    orig_make = intake_ai._make_gemini_client
+    orig_key = intake_ai._has_valid_gemini_key
+
+    try:
+        reset_model_cache()
+        sys.modules["google"] = fake_google
+        sys.modules["google.genai"] = fake_genai
+        sys.modules["google.genai.types"] = fake_types
+        intake_ai._make_gemini_client = lambda api_key: _FakeClient()
+        intake_ai._has_valid_gemini_key = lambda: "fake-test-key"
+
+        # 1. Background form helpers must consume ZERO Gemini quota
+        v_valid = validate_food_name_and_suggest("Bisi Bele Bath", perishability_type="perishable")
+        assert v_valid["is_valid"] is True
+        v_gib = validate_food_name_and_suggest("asdfghjkl", perishability_type="perishable")
+        assert v_gib["is_valid"] is False
+        assert len(v_gib["suggestions"]) >= 3
+        exp_default = suggest_expiry_window("Vegetable Pulao & Kurma", perishability_type="perishable")
+        assert "suggested_hours" in exp_default and "recommended_hours" in exp_default
+        assert exp_default["suggested_hours"] == exp_default["recommended_hours"]
+        assert call_log == [], f"Expected zero background Gemini calls, got {call_log}"
+
+        # 2. 429 on gemini-4-hydrogen automatically fails over to highest-ranked active model (gemini-2.5-flash) and caches it
+        v_res = transcribe_voice_intake(audio_bytes=b"RIFF0000WAVEfmt ", audio_mime="audio/wav")
+        assert v_res["ok"] is True
+        assert v_res["model_used"] == "gemini-2.5-flash"
+        assert v_res["food_name"] == "Bisi Bele Bath"
+        assert v_res["quantity"] == 60
+        assert get_active_gemini_model() == "gemini-2.5-flash"
+        assert "gemini-4-hydrogen" in call_log and "gemini-2.5-flash" in call_log
+
+        # 3. Subsequent call skips quota-exhausted gemini-4-hydrogen directly
+        before_len = len(call_log)
+        p_res = parse_surplus_intake("60 plates bisi bele bath")
+        assert p_res["ok"] is True
+        assert p_res["model_used"] == "gemini-2.5-flash"
+        assert call_log[before_len:] == ["gemini-2.5-flash"]
+
+        # 4. When all models hit 429, voice extraction returns clean quota_exhausted message without raw JSON
+        reset_model_cache()
+        fail_all["enabled"] = True
+        v_all_429 = transcribe_voice_intake(audio_bytes=b"RIFF0000WAVEfmt ", audio_mime="audio/wav")
+        assert v_all_429["ok"] is False
+        assert v_all_429["source"] == "quota_exhausted"
+        assert "{'error':" not in v_all_429["message"]
+        assert "Live Browser Dictation" in v_all_429["message"]
+        assert "Settings > Secrets" in v_all_429["message"]
+    finally:
+        reset_model_cache()
+        intake_ai._make_gemini_client = orig_make
+        intake_ai._has_valid_gemini_key = orig_key
+        if orig_google is None:
+            sys.modules.pop("google", None)
+        else:
+            sys.modules["google"] = orig_google
+        if orig_genai is None:
+            sys.modules.pop("google.genai", None)
+        else:
+            sys.modules["google.genai"] = orig_genai
+        if orig_types is None:
+            sys.modules.pop("google.genai.types", None)
+        else:
+            sys.modules["google.genai.types"] = orig_types
+
+
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
@@ -1733,6 +1883,7 @@ if __name__ == "__main__":
         test_gemini_404_auto_discovery_and_single_call_voice,
         test_hindi_and_hinglish_intake_and_food_validator,
         test_browser_voice_dictation_widget_html,
+        test_gemini_429_model_failover_and_zero_quota_background,
     ]
     for fn in tests:
         fn()

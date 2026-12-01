@@ -43,6 +43,7 @@ _DISALLOWED_MODEL_SUBSTRINGS: tuple[str, ...] = (
 
 _WORKING_MODEL_CACHE: dict[str, str] = {}
 _DISCOVERED_MODELS_CACHE: list[str] | None = None
+_QUOTA_EXHAUSTED_MODELS: set[str] = set()
 
 KANNADA_SAMPLE_NOTE = (
     "ನಮ್ಮ ಹೋಟೆಲ್‌ನಲ್ಲಿ 60 ಊಟ ಬಿಸಿ ಬಿಸಿ ಬಿಸಿಬೇಳೆ ಬಾತ್ ಮತ್ತು ಅನ್ನ ಸಾಂಬಾರ್ ಇದೆ, 3 ಗಂಟೆ ಸುರಕ್ಷಿತ"
@@ -326,10 +327,11 @@ def _has_valid_gemini_key() -> str:
 
 
 def reset_model_cache() -> None:
-    """Clear cached active and discovered Gemini models (useful for tests or secret changes)."""
+    """Clear cached active, discovered, and quota-exhausted Gemini models."""
     global _DISCOVERED_MODELS_CACHE
     _WORKING_MODEL_CACHE.clear()
     _DISCOVERED_MODELS_CACHE = None
+    _QUOTA_EXHAUSTED_MODELS.clear()
 
 
 def get_active_gemini_model() -> str:
@@ -341,24 +343,28 @@ def get_active_gemini_model() -> str:
 
 
 def _candidate_models() -> list[str]:
-    """Build ordered, deduplicated list of active non-deprecated Gemini multimodal models."""
+    """Build ordered, deduplicated list of active non-deprecated Gemini multimodal models, skipping exhausted ones."""
     candidates: list[str] = []
     cached = _WORKING_MODEL_CACHE.get("multimodal")
-    if cached:
+    if cached and cached not in _QUOTA_EXHAUSTED_MODELS:
         candidates.append(cached)
 
     override = _get_secret("GEMINI_MODEL")
-    if override and override not in candidates:
+    if override and override not in candidates and override not in _QUOTA_EXHAUSTED_MODELS:
         candidates.append(override)
 
     if _DISCOVERED_MODELS_CACHE:
         for discovered in _DISCOVERED_MODELS_CACHE:
-            if discovered not in candidates:
+            if discovered not in candidates and discovered not in _QUOTA_EXHAUSTED_MODELS:
                 candidates.append(discovered)
 
     for model_name in GEMINI_MODEL_CHAIN:
-        if model_name not in candidates:
+        if model_name not in candidates and model_name not in _QUOTA_EXHAUSTED_MODELS:
             candidates.append(model_name)
+
+    # If every known model was previously marked exhausted, retry the chain once in case quota rolled over
+    if not candidates:
+        candidates = list(GEMINI_MODEL_CHAIN)
     return candidates
 
 
@@ -375,6 +381,22 @@ def _is_model_unavailable_error(exc: Exception) -> bool:
             "is not supported for",
             "model is not available",
             "unknown model",
+        )
+    )
+
+
+def _is_quota_exhausted_error(exc: Exception) -> bool:
+    """Return True when Gemini responds with 429 RESOURCE_EXHAUSTED / rate-limit quota errors."""
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "429",
+            "resource_exhausted",
+            "quota exceeded",
+            "rate limit",
+            "rate-limit",
+            "too many requests",
         )
     )
 
@@ -459,7 +481,7 @@ def _run_with_model_fallback(
     api_key: str,
     call_fn: Any,
 ) -> tuple[Any, str]:
-    """Run a Gemini call using the shared multimodal model, auto-discovering via models.list() on 404."""
+    """Run a Gemini call across active models, auto-failing over on 404 NOT_FOUND or 429 RESOURCE_EXHAUSTED."""
     client = _make_gemini_client(api_key)
     tried: set[str] = set()
     queue = list(_candidate_models())
@@ -474,17 +496,25 @@ def _run_with_model_fallback(
         try:
             result = call_fn(client, model_name)
             _WORKING_MODEL_CACHE["multimodal"] = model_name
+            _QUOTA_EXHAUSTED_MODELS.discard(model_name)
             return result, model_name
         except Exception as exc:
             last_exc = exc
-            if _is_model_unavailable_error(exc):
+            is_404 = _is_model_unavailable_error(exc)
+            is_429 = _is_quota_exhausted_error(exc)
+            if is_404 or is_429:
                 if _WORKING_MODEL_CACHE.get("multimodal") == model_name:
                     _WORKING_MODEL_CACHE.pop("multimodal", None)
+                if is_429:
+                    _QUOTA_EXHAUSTED_MODELS.add(model_name)
                 if not discovered_checked:
                     discovered_checked = True
                     live_models = _discover_models_from_api(client)
-                    # Put newly discovered live models at the front of the remaining queue
-                    queue = [m for m in live_models if m not in tried] + [m for m in queue if m not in live_models]
+                    fresh_live = [
+                        m for m in live_models
+                        if m not in tried and m not in _QUOTA_EXHAUSTED_MODELS
+                    ]
+                    queue = fresh_live + [m for m in queue if m not in fresh_live]
                 continue
             raise
 
@@ -982,8 +1012,28 @@ def validate_food_name_and_suggest(
     local_ok, local_reason = _heuristic_check_food_name(cleaned, perishability_type=perishability_type)
     local_suggestions = _pick_local_suggestions(cleaned, perishability_type=perishability_type)
 
-    # Fast-path: obvious empty/tiny/keyboard mash is always rejected immediately
-    if len(cleaned) < 3 or re.search(r"(.)\1{3,}", cleaned.lower()):
+    # Zero-quota fast-path 1: already confirmed valid by our Mysuru/Indian food lexicon or Indic script guard
+    if local_ok:
+        return {
+            "is_valid": True,
+            "reason": local_reason,
+            "suggestions": local_suggestions[:3],
+            "source": "local_validator",
+        }
+
+    # Zero-quota fast-path 2: obvious tiny/numeric/repeated/keyboard-mash/placeholder gibberish
+    lower = cleaned.lower()
+    tokens = re.findall(r"[a-z]+", lower)
+    obvious_mash = (
+        len(cleaned) < 3
+        or len(re.sub(r"[^a-zA-Z]", "", cleaned)) < 3
+        or bool(re.search(r"(.)\1{3,}", lower))
+        or any(
+            tok in OBVIOUS_GIBBERISH_TOKENS or any(mash in tok for mash in KEYBOARD_MASH_SUBSTRINGS)
+            for tok in tokens
+        )
+    )
+    if obvious_mash:
         return {
             "is_valid": False,
             "reason": local_reason,
@@ -991,6 +1041,7 @@ def validate_food_name_and_suggest(
             "source": "strict_local_guard",
         }
 
+    # Only spend a Gemini API call for ambiguous unrecognized dish names or nuanced typos
     gemini_key = _has_valid_gemini_key()
     if gemini_key:
         try:
@@ -1123,11 +1174,17 @@ def suggest_expiry_window(
     perishability_type: str = "perishable",
     storage_mode: str = "Hot Held (>60°C)",
     is_veg: bool = True,
+    use_ai: bool = False,
 ) -> dict[str, Any]:
-    """Recommend a safe expiry window (hours) with rationale for explicit human approval."""
+    """Recommend a safe expiry window (hours) with rationale for explicit human approval.
+
+    Uses the zero-quota FSSAI rule advisor by default so rendering the form never burns Free Tier quota;
+    pass use_ai=True when the donor explicitly clicks 'Refine with Gemini AI'.
+    """
     fallback = _local_expiry_advice(food_name, perishability_type, storage_mode, is_veg)
-    gemini_key = _has_valid_gemini_key()
-    if gemini_key and (food_name or "").strip():
+    fallback["recommended_hours"] = fallback["suggested_hours"]
+    gemini_key = _has_valid_gemini_key() if use_ai else ""
+    if use_ai and gemini_key and (food_name or "").strip():
         try:
             with ThreadPoolExecutor(max_workers=1) as executor:
                 future = executor.submit(
@@ -1144,6 +1201,7 @@ def suggest_expiry_window(
             return {
                 **fallback,
                 "suggested_hours": clamped,
+                "recommended_hours": clamped,
                 "rationale": str(res.get("rationale") or fallback["rationale"]),
                 "source": "gemini_direct",
             }
@@ -1268,6 +1326,17 @@ def transcribe_voice_intake(
                 }
             except Exception as exc:
                 if not transcript:
+                    if _is_quota_exhausted_error(exc):
+                        err_msg = (
+                            "Gemini Free Tier daily request quota was reached across active models (429). "
+                            "Use the free Live Browser Dictation button above (English / Kannada / Hindi — zero API quota), "
+                            "or upgrade to a billing-enabled Gemini API key in Settings > Secrets."
+                        )
+                    else:
+                        err_msg = (
+                            f"Gemini voice extraction could not complete ({exc}). "
+                            "Use the free Live Browser Dictation button (English / Kannada / Hindi) or type your note below."
+                        )
                     return {
                         "ok": False,
                         "transcript": "",
@@ -1279,11 +1348,8 @@ def transcribe_voice_intake(
                         "detected_language": "Voice",
                         "model_used": None,
                         "parsed": None,
-                        "source": "transcribe_error",
-                        "message": (
-                            f"Gemini voice extraction failed ({exc}). "
-                            "Use the free Live Browser Dictation button (English / Kannada / Hindi) or type your note below."
-                        ),
+                        "source": "quota_exhausted" if _is_quota_exhausted_error(exc) else "transcribe_error",
+                        "message": err_msg,
                     }
         elif not transcript:
             return {

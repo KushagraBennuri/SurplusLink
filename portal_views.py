@@ -541,21 +541,21 @@ def render_surplus_composer(
     else:
         expiry_advice = cached_exp
 
-    rec_hours = float(expiry_advice["recommended_hours"])
+    rec_hours = float(expiry_advice.get("recommended_hours", expiry_advice.get("suggested_hours", 4.0)))
     min_h = 12.0 if is_non_perish else 1.0
     max_h = 72.0 if is_non_perish else 8.0
     step_h = 6.0 if is_non_perish else 0.5
     if float(st.session_state[k_safe]) < min_h or float(st.session_state[k_safe]) > max_h:
         st.session_state[k_safe] = rec_hours
 
-    ea1, ea2 = st.columns([2.6, 1.1])
+    ea1, ea2 = st.columns([2.4, 1.3])
     with ea1:
         render_callout(
             f"Recommended safe window: **{rec_hours:g} hours** "
             f"(range {expiry_advice['min_hours']:g}–{expiry_advice['max_hours']:g}h). "
             f"{expiry_advice['rationale']}",
             kind="info",
-            title="AI Expiry Advisor",
+            title="AI & FSSAI Expiry Advisor",
         )
     with ea2:
         if st.button(
@@ -565,6 +565,21 @@ def render_surplus_composer(
             key=f"{prefix}_apply_expiry",
         ):
             st.session_state[pending_safe_key] = rec_hours
+            st.rerun()
+        if st.button(
+            "Refine with Gemini AI",
+            use_container_width=True,
+            key=f"{prefix}_refine_expiry_ai",
+        ):
+            ai_exp = suggest_expiry_window(
+                food_name=food_item_val,
+                perishability_type=perish_choice,
+                storage_mode=storage_mode_val,
+                is_veg=is_veg_val,
+                use_ai=True,
+            )
+            ai_exp["_sig"] = exp_sig
+            st.session_state[exp_cache_key] = ai_exp
             st.rerun()
 
     safe_hours_val = float(
