@@ -1551,18 +1551,26 @@ def test_postgres_sql_translation_and_pwa_assets() -> None:
     assert manifest_obj["scope"] == "/"
     assert manifest_obj["display"] == "standalone"
     assert len(manifest_obj["short_name"]) <= 12
-    assert any(ic.get("purpose") == "any" and ic.get("sizes") == "192x192" for ic in manifest_obj["icons"])
-    assert any(ic.get("purpose") == "maskable" and ic.get("sizes") == "512x512" for ic in manifest_obj["icons"])
+    assert any(ic.get("purpose") == "any" and ic.get("sizes") == "192x192" and ic.get("src") == "./icons/pwa-192x192.png" for ic in manifest_obj["icons"])
+    assert any(ic.get("purpose") == "maskable" and ic.get("sizes") == "512x512" and ic.get("src") == "./icons/pwa-maskable-512x512.png" for ic in manifest_obj["icons"])
 
     sw_text = sw_path.read_text(encoding="utf-8")
-    assert "surpluslink-mysuru-v2" in sw_text
+    assert "surpluslink-mysuru-v3" in sw_text
     assert "/_stcore/" in sw_text
+    assert "url.pathname.includes(seg)" in sw_text
+    assert "SW_BASE_PATH" in sw_text
     assert "AbortController" in sw_text
 
     pwa_text = pwa_html_path.read_text(encoding="utf-8")
     assert "firefox" in pwa_text.lower()
+    assert "samsung" in pwa_text.lower()
     assert "reset-pwa-btn" in pwa_text
-    assert "/app/static/sw.js" in pwa_text
+    assert "./manifest.webmanifest" in pwa_text
+    assert "./sw.js" in pwa_text
+    assert "/~/+/" in pwa_text
+
+    offline_text = offline_path.read_text(encoding="utf-8")
+    assert "./pwa.html" in offline_text
 
     cfg_text = streamlit_cfg_path.read_text(encoding="utf-8")
     assert "enableStaticServing = true" in cfg_text
@@ -1571,6 +1579,13 @@ def test_postgres_sql_translation_and_pwa_assets() -> None:
 
     server_text = server_js_path.read_text(encoding="utf-8")
     assert "Service-Worker-Allowed" in server_text
+    assert "/~/+/app/static/" in server_text
+
+    ui_theme_text = (root / "ui_theme.py").read_text(encoding="utf-8")
+    assert "/~/+/" in ui_theme_text
+    assert "pwa-toggle-btn" in ui_theme_text
+    assert "pwa-drawer" in ui_theme_text
+    assert "verifyInstallerLink" in ui_theme_text
 
     preview_html = web_bridge._handle("render_preview_html", {})["html"]
     assert "pwaInstallBtn" in preview_html

@@ -1,23 +1,23 @@
-const CACHE_NAME = "surpluslink-mysuru-v2";
+const CACHE_NAME = "surpluslink-mysuru-v3";
+const SW_BASE_PATH = new URL("./", self.location.href).pathname;
+const OFFLINE_PATH = new URL("./offline.html", self.location.href).pathname;
 const PRECACHE_ASSETS = [
-  "/app/static/offline.html",
-  "/app/static/pwa.html",
-  "/app/static/manifest.webmanifest",
-  "/app/static/icons/pwa-192x192.png",
-  "/app/static/icons/pwa-512x512.png",
-  "/app/static/icons/apple-touch-icon.png"
+  OFFLINE_PATH,
+  new URL("./pwa.html", self.location.href).pathname,
+  new URL("./manifest.webmanifest", self.location.href).pathname,
+  new URL("./icons/pwa-192x192.png", self.location.href).pathname,
+  new URL("./icons/pwa-512x512.png", self.location.href).pathname,
+  new URL("./icons/apple-touch-icon.png", self.location.href).pathname
 ];
 
-const BYPASS_PREFIXES = [
+const BYPASS_SEGMENTS = [
   "/_stcore/",
   "/api/",
   "/media/",
   "/component/",
   "/static/js/",
   "/static/css/",
-  "/static/media/",
-  "/healthz",
-  "/stream"
+  "/static/media/"
 ];
 
 const INLINE_OFFLINE_HTML = `<!DOCTYPE html>
@@ -83,7 +83,7 @@ function fetchWithTimeout(request, timeoutMs) {
 }
 
 async function offlineFallbackResponse() {
-  const cached = await caches.match("/app/static/offline.html");
+  const cached = await caches.match(OFFLINE_PATH);
   if (cached) {
     return cached;
   }
@@ -114,19 +114,20 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Strictly bypass Streamlit internal endpoints, API calls, and runtime bundles
+  // Strictly bypass Streamlit internal endpoints, API calls, and runtime bundles regardless of mount prefix
   if (
-    url.pathname === "/_stcore" ||
-    url.pathname === "/sw.js" ||
-    url.pathname === "/app/static/sw.js" ||
-    BYPASS_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))
+    url.pathname.endsWith("/_stcore") ||
+    url.pathname.endsWith("/sw.js") ||
+    url.pathname.endsWith("/healthz") ||
+    url.pathname.endsWith("/stream") ||
+    BYPASS_SEGMENTS.some((seg) => url.pathname.includes(seg))
   ) {
     return;
   }
 
   // Network-first for installer/manifest/offline static pages so updates land immediately
   if (
-    url.pathname.startsWith("/app/static/") &&
+    (url.pathname.startsWith(SW_BASE_PATH) || url.pathname.includes("/app/static/")) &&
     (url.pathname.endsWith(".html") || url.pathname.endsWith(".webmanifest"))
   ) {
     event.respondWith(
@@ -144,7 +145,11 @@ self.addEventListener("fetch", (event) => {
   }
 
   // Cache-first for static PWA icon assets
-  if (url.pathname.startsWith("/app/static/") || url.pathname.startsWith("/static/icons/")) {
+  if (
+    url.pathname.startsWith(SW_BASE_PATH) ||
+    url.pathname.includes("/app/static/") ||
+    url.pathname.includes("/static/icons/")
+  ) {
     event.respondWith(
       caches.match(req).then((cached) => {
         if (cached) return cached;

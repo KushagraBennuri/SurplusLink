@@ -8,8 +8,8 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="SurplusLink" />
-  <link rel="manifest" href="/app/static/manifest.webmanifest" />
-  <link rel="apple-touch-icon" sizes="180x180" href="/app/static/icons/apple-touch-icon.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
   <title>SurplusLink Mysuru — Mobile App Installer</title>
   <style>
     * { box-sizing: border-box; }
@@ -103,7 +103,7 @@
 <body>
   <main class="shell">
     <div class="brand">
-      <img src="/app/static/icons/pwa-192x192.png" alt="SurplusLink Mysuru Icon" />
+      <img src="./icons/pwa-192x192.png" alt="SurplusLink Mysuru Icon" />
       <div>
         <h1>SurplusLink Mysuru</h1>
         <div class="sub">Mobile-First Field Rescue PWA</div>
@@ -139,6 +139,7 @@
       const ua = navigator.userAgent || "";
       const isAndroid = /android/i.test(ua);
       const isFirefox = /firefox|fxios/i.test(ua);
+      const isSamsung = /samsungbrowser/i.test(ua);
       const isIos = /iphone|ipad|ipod/i.test(ua);
       const isStandalone =
         window.matchMedia("(display-mode: standalone)").matches ||
@@ -151,34 +152,43 @@
       } else if (isAndroid && isFirefox) {
         browserHint.style.display = "block";
         browserHint.textContent = "Android Firefox: Tap Firefox's 3-dot menu (⋮) and choose Install (or Add app to Home screen).";
+      } else if (isAndroid && isSamsung) {
+        browserHint.style.display = "block";
+        browserHint.textContent = "Samsung Internet: Tap the Menu icon -> Add page to -> Home screen.";
+      } else if (isAndroid) {
+        browserHint.style.display = "block";
+        browserHint.textContent = "Android Chrome/Edge: Tap Install below when shown, or open the browser 3-dot menu -> Install app.";
       } else if (isIos) {
         browserHint.style.display = "block";
         browserHint.textContent = "iPhone / iPad Safari: Tap the Share icon and choose Add to Home Screen.";
       }
+
+      const relSwUrl = new URL("./sw.js", window.location.href).pathname;
+      const relScope = new URL("./", window.location.href).pathname;
+      const isCloudSubpath = window.location.pathname.indexOf("/~/+/") === 0;
 
       async function registerSwWithFallback() {
         if (!("serviceWorker" in navigator)) {
           statusBox.textContent = "Browser does not support Service Workers. Tap Open SurplusLink Workspace directly.";
           return;
         }
-        const candidates = [
-          { path: "/sw.js", scope: "/" },
-          { path: "/app/static/sw.js", scope: "/" },
-          { path: "/app/static/sw.js", scope: "/app/static/" }
-        ];
+        const candidates = isCloudSubpath
+          ? [
+              { path: relSwUrl, scope: "/" },
+              { path: relSwUrl, scope: relScope }
+            ]
+          : [
+              { path: "/sw.js", scope: "/" },
+              { path: relSwUrl, scope: "/" },
+              { path: relSwUrl, scope: relScope }
+            ];
         for (const cand of candidates) {
           try {
             const reg = await navigator.serviceWorker.register(cand.path, { scope: cand.scope });
             if (reg && typeof reg.update === "function") {
               reg.update().catch(function() {});
             }
-            if (isAndroid && isFirefox) {
-              statusBox.textContent = "Mobile worker ready for Android Firefox. Use the 3-dot menu (⋮) -> Install, or tap Open SurplusLink Workspace.";
-            } else if (isIos) {
-              statusBox.textContent = "Mobile worker ready. Tap Share -> Add to Home Screen in Safari to install.";
-            } else {
-              statusBox.textContent = "Mobile worker active (" + cand.scope + "). Tap Install when prompted, or open the workspace.";
-            }
+            statusBox.textContent = "Mobile worker active (" + cand.scope + "). Follow the browser install step above or open the workspace.";
             return;
           } catch (_err) {
             // Try next scope candidate cleanly

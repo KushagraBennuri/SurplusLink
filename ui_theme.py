@@ -1405,7 +1405,7 @@ def render_whatsapp_link_button(url: str, label: str = "Send WhatsApp Dispatch")
 
 
 def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
-    """Inject PWA manifest/service-worker registration, live offline status banner, and 1-tap Install App prompt."""
+    """Inject mount-aware PWA manifest/SW registration, instant inline mobile installer drawer, and 1-tap cache reset."""
     import streamlit.components.v1 as components
 
     t = get_theme(theme_mode)
@@ -1478,11 +1478,34 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
     cursor: pointer;
     text-decoration: none;
     box-sizing: border-box;
+    margin-top: 5px;
+  }}
+  .sl-pwa-btn:first-of-type {{
+    margin-top: 0;
   }}
   .sl-pwa-btn-secondary {{
     background: {t["bg_surface"]};
     color: {t["text_primary"]};
     border-color: {t["border_strong"]};
+  }}
+  .sl-pwa-drawer {{
+    display: none;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid {t["border_strong"]};
+  }}
+  .sl-pwa-drawer.open {{
+    display: block;
+  }}
+  .sl-pwa-guide {{
+    font-size: 11px;
+    line-height: 1.45;
+    color: {t["text_secondary"]};
+    background: {t["bg_surface"]};
+    border: 1px solid {t["border"]};
+    border-radius: 6px;
+    padding: 7px 8px;
+    margin-bottom: 6px;
   }}
 </style>
 </head>
@@ -1494,33 +1517,82 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
   </div>
   <div class="sl-pwa-note" id="pwa-note">Installable mobile app with offline fallback &amp; GPS support.</div>
   <button type="button" class="sl-pwa-btn" id="pwa-install-btn" style="display:none;">Install SurplusLink App</button>
-  <a class="sl-pwa-btn sl-pwa-btn-secondary" id="pwa-shell-link" href="/app/static/pwa.html" target="_blank" rel="noopener noreferrer">Open Mobile App Installer</a>
+  <button type="button" class="sl-pwa-btn sl-pwa-btn-secondary" id="pwa-toggle-btn">Open Mobile App Installer</button>
+  <div class="sl-pwa-drawer" id="pwa-drawer">
+    <div class="sl-pwa-guide" id="pwa-guide-text"></div>
+    <a class="sl-pwa-btn sl-pwa-btn-secondary" id="pwa-shell-link" href="#" target="_blank" rel="noopener noreferrer" style="display:none;">Open Standalone Installer Tab</a>
+    <button type="button" class="sl-pwa-btn sl-pwa-btn-secondary" id="pwa-reset-btn">Reset Offline Cache</button>
+  </div>
 </div>
 <script>
 (function() {{
   const netBadge = document.getElementById("pwa-net");
   const noteEl = document.getElementById("pwa-note");
   const installBtn = document.getElementById("pwa-install-btn");
+  const toggleBtn = document.getElementById("pwa-toggle-btn");
+  const drawerEl = document.getElementById("pwa-drawer");
+  const guideTextEl = document.getElementById("pwa-guide-text");
   const shellLink = document.getElementById("pwa-shell-link");
+  const resetBtn = document.getElementById("pwa-reset-btn");
 
   const ua = navigator.userAgent || "";
   const isIos = /iphone|ipad|ipod/i.test(ua);
-  const isAndroidFirefox = /android/i.test(ua) && /firefox|fxios/i.test(ua);
+  const isAndroid = /android/i.test(ua);
+  const isFirefox = /firefox|fxios/i.test(ua);
+  const isSamsung = /samsungbrowser/i.test(ua);
+
+  let appBase = "/";
   let isStandalone = false;
   try {{
-    const topWin = (window.parent && window.parent.matchMedia) ? window.parent : window;
-    isStandalone =
-      topWin.matchMedia("(display-mode: standalone)").matches ||
-      topWin.navigator.standalone === true;
+    const pWin = (window.parent && window.parent.location) ? window.parent : window;
+    const pPath = String(pWin.location.pathname || "/");
+    const cloudIdx = pPath.indexOf("/~/+/");
+    if (cloudIdx >= 0) {{
+      appBase = pPath.slice(0, cloudIdx) + "/~/+/";
+    }}
+    if (pWin.matchMedia) {{
+      isStandalone =
+        pWin.matchMedia("(display-mode: standalone)").matches ||
+        pWin.navigator.standalone === true;
+    }}
   }} catch (_e) {{}}
+  const staticBase = appBase + "app/static/";
+
+  function resizeFrame(open) {{
+    try {{
+      if (window.frameElement) {{
+        window.frameElement.style.height = open ? "288px" : "136px";
+      }}
+    }} catch (_e) {{}}
+  }}
+
+  function buildGuideText() {{
+    if (isStandalone) {{
+      return "Already running inside the installed standalone PWA shell.";
+    }}
+    if (isAndroid && isFirefox) {{
+      return "Android Firefox: Tap the 3-dot menu (⋮) and choose Install (or Add app to Home screen).";
+    }}
+    if (isAndroid && isSamsung) {{
+      return "Samsung Internet: Tap Menu -> Add page to -> Home screen.";
+    }}
+    if (isAndroid) {{
+      return "Android Chrome / Edge: Tap Install SurplusLink App above, or open the 3-dot menu -> Install app.";
+    }}
+    if (isIos) {{
+      return "iPhone / iPad Safari: Tap the Share button -> Add to Home Screen.";
+    }}
+    return "Desktop Chrome / Edge: Click the install icon in the address bar or Install SurplusLink App.";
+  }}
+  guideTextEl.textContent = buildGuideText();
 
   function setIdleNote() {{
     if (isStandalone) {{
       noteEl.textContent = "Running in installed Mobile PWA mode.";
-    }} else if (isAndroidFirefox) {{
-      noteEl.textContent = "Android Firefox: Tap 3-dot menu (⋮) -> Install, or open the installer.";
+    }} else if (isAndroid && isFirefox) {{
+      noteEl.textContent = "Android Firefox: Tap 3-dot menu (⋮) -> Install, or tap below.";
     }} else if (isIos) {{
-      noteEl.textContent = "iOS: Tap Share -> Add to Home Screen or open the mobile installer.";
+      noteEl.textContent = "iOS: Tap Share -> Add to Home Screen, or tap below.";
     }} else {{
       noteEl.textContent = "Installable mobile app with offline fallback & GPS support.";
     }}
@@ -1540,21 +1612,20 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
   window.addEventListener("offline", syncNet);
   syncNet();
 
-  // Inject manifest & mobile meta tags into top Streamlit document once when same-origin
-  try {{
-    const topWin = (window.parent && window.parent.document) ? window.parent : window;
-    const doc = topWin.document;
-    if (doc && doc.head) {{
+  function injectHeadTags(targetWin) {{
+    try {{
+      const doc = targetWin && targetWin.document;
+      if (!doc || !doc.head) return;
       if (!doc.querySelector('link[rel="manifest"]')) {{
         const mf = doc.createElement("link");
         mf.rel = "manifest";
-        mf.href = "/app/static/manifest.webmanifest";
+        mf.href = staticBase + "manifest.webmanifest";
         doc.head.appendChild(mf);
       }}
       if (!doc.querySelector('link[rel="apple-touch-icon"]')) {{
         const apple = doc.createElement("link");
         apple.rel = "apple-touch-icon";
-        apple.href = "/app/static/icons/apple-touch-icon.png";
+        apple.href = staticBase + "icons/apple-touch-icon.png";
         doc.head.appendChild(apple);
       }}
       if (!doc.querySelector('meta[name="theme-color"]')) {{
@@ -1569,20 +1640,85 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
         mw.content = "yes";
         doc.head.appendChild(mw);
       }}
+    }} catch (_e) {{}}
+  }}
+
+  injectHeadTags(window.parent);
+  injectHeadTags(window.top);
+
+  try {{
+    const hostWin = (window.parent && window.parent.navigator) ? window.parent : window;
+    if ("caches" in hostWin) {{
+      hostWin.caches.delete("surpluslink-mysuru-v1").catch(function() {{}});
+      hostWin.caches.delete("surpluslink-mysuru-v2").catch(function() {{}});
     }}
-    if ("caches" in topWin) {{
-      topWin.caches.delete("surpluslink-mysuru-v1").catch(function() {{}});
-    }}
-    const nav = topWin.navigator || navigator;
-    if (nav && "serviceWorker" in nav && !topWin.__slSwRegistered) {{
-      topWin.__slSwRegistered = true;
-      nav.serviceWorker.register("/sw.js", {{ scope: "/" }})
-        .catch(function() {{
-          return nav.serviceWorker.register("/app/static/sw.js", {{ scope: "/app/static/" }});
-        }})
-        .catch(function() {{}});
+    const nav = hostWin.navigator || navigator;
+    if (nav && "serviceWorker" in nav && !hostWin.__slSwRegistered) {{
+      hostWin.__slSwRegistered = true;
+      if (appBase.indexOf("/~/+/") >= 0) {{
+        nav.serviceWorker.register(staticBase + "sw.js", {{ scope: staticBase }}).catch(function() {{}});
+      }} else {{
+        nav.serviceWorker.register("/sw.js", {{ scope: "/" }})
+          .catch(function() {{
+            return nav.serviceWorker.register(staticBase + "sw.js", {{ scope: staticBase }});
+          }})
+          .catch(function() {{}});
+      }}
     }}
   }} catch (_err) {{}}
+
+  // Reveal standalone installer link only if the static HTML page itself resolves cleanly (not a host wrapper spinner)
+  let verifiedInstaller = false;
+  function verifyInstallerLink() {{
+    if (verifiedInstaller) return;
+    verifiedInstaller = true;
+    const candidateUrl = staticBase + "pwa.html";
+    fetch(candidateUrl, {{ method: "GET", credentials: "same-origin" }})
+      .then(function(resp) {{
+        if (!resp.ok) return null;
+        return resp.text();
+      }})
+      .then(function(body) {{
+        if (body && body.indexOf("Mobile-First Field Rescue PWA") !== -1) {{
+          shellLink.href = candidateUrl;
+          shellLink.style.display = "inline-flex";
+          resizeFrame(drawerEl.classList.contains("open"));
+        }}
+      }})
+      .catch(function() {{}});
+  }}
+
+  toggleBtn.addEventListener("click", function() {{
+    const nowOpen = !drawerEl.classList.contains("open");
+    drawerEl.classList.toggle("open", nowOpen);
+    toggleBtn.textContent = nowOpen ? "Hide Mobile App Installer" : "Open Mobile App Installer";
+    resizeFrame(nowOpen);
+    if (nowOpen) {{
+      verifyInstallerLink();
+    }}
+  }});
+
+  resetBtn.addEventListener("click", async function() {{
+    resetBtn.disabled = true;
+    guideTextEl.textContent = "Clearing cached Service Workers and offline storage...";
+    try {{
+      const hostWin = (window.parent && window.parent.navigator) ? window.parent : window;
+      const nav = hostWin.navigator || navigator;
+      if (nav && "serviceWorker" in nav) {{
+        const regs = await nav.serviceWorker.getRegistrations();
+        await Promise.all(regs.map(function(r) {{ return r.unregister(); }}));
+      }}
+      if ("caches" in hostWin) {{
+        const keys = await hostWin.caches.keys();
+        await Promise.all(keys.map(function(k) {{ return hostWin.caches.delete(k); }}));
+      }}
+      guideTextEl.textContent = "Cache cleared! " + buildGuideText();
+    }} catch (_e) {{
+      guideTextEl.textContent = buildGuideText();
+    }} finally {{
+      resetBtn.disabled = false;
+    }}
+  }});
 
   let deferredPrompt = null;
   function bindInstall(targetWin) {{
@@ -1591,12 +1727,12 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
       ev.preventDefault();
       deferredPrompt = ev;
       installBtn.style.display = "inline-flex";
-      shellLink.style.display = "none";
       noteEl.textContent = "Ready to install on your home screen.";
     }});
   }}
   bindInstall(window);
   try {{ bindInstall(window.parent); }} catch (_e) {{}}
+  try {{ bindInstall(window.top); }} catch (_e) {{}}
 
   installBtn.addEventListener("click", function() {{
     if (!deferredPrompt) return;
@@ -1613,7 +1749,7 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
 </script>
 </body>
 </html>"""
-    components.html(widget_html, height=132, scrolling=False)
+    components.html(widget_html, height=136, scrolling=False)
 
 
 def render_batch_card_header(

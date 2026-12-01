@@ -217,6 +217,10 @@ const server = createServer(async (req, res) => {
     if (pathname === "/manifest.webmanifest") {
       if (serveStaticFile(res, STATIC_DIR, "manifest.webmanifest")) return;
     }
+    if (pathname.startsWith("/~/+/app/static/")) {
+      const rel = pathname.slice("/~/+/app/static/".length);
+      if (serveStaticFile(res, STATIC_DIR, rel)) return;
+    }
     if (pathname.startsWith("/app/static/")) {
       const rel = pathname.slice("/app/static/".length);
       if (serveStaticFile(res, STATIC_DIR, rel)) return;
