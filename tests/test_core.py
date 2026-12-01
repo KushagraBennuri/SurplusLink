@@ -1,10 +1,12 @@
-"""Automated checks for SurplusLink Mysuru SQLite core, safety gate, radius filter, broadcast escalation,
-30-min pickup deadline no-show auto-reassignment, NGO cancel penalties, penalty-free donor rescind, and forecast bias fix.
+"""Automated checks for SurplusLink Mysuru SQLite core, 4-role scrypt auth, Admin NGO CRUD,
+dynamic Mysuru Haversine distance, Veg-Only dietary filtering, 4-digit Handover PINs,
+volunteer driver capacity & busy locks, OpenStreetMap safe HTML output, and broadcast/no-show flows.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -14,29 +16,41 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from db import (
     PICKUP_WINDOW_MINUTES,
     add_ngo,
+    assign_pickup_driver,
+    authenticate_user,
+    compute_mysuru_distance_km,
     create_listing,
+    create_ngo_with_account,
     create_priority_offer,
     enforce_pickup_deadlines,
     escalate_offer,
     expire_stale_listings,
     get_connection,
+    get_demo_accounts,
     get_donations_audit_log,
     get_donor_summary,
+    get_driver_portal_data,
     get_impact_summary,
+    get_map_overlay_data,
     get_ngo_portal_data,
     get_ngo_stats,
     get_ngos,
+    get_volunteer_driver_statuses,
     get_weekday_surplus_average,
     handle_claimed_pickup_failure,
     init_db,
     mark_delivered,
     rank_ngos_for_listing,
+    release_pickup_driver,
     rescind_listing_by_donor,
+    resolve_mysuru_coords,
     respond_to_offer,
     set_ngo_verification_status,
+    update_ngo_profile,
 )
 from intake_ai import parse_surplus_intake
-from seed import seed_database
+from osm_map import build_mysuru_osm_html
+from seed import DEMO_PASSCODES, seed_database
 
 
 def _make_seeded_db(tmp_dir: Path) -> Path:
@@ -46,7 +60,7 @@ def _make_seeded_db(tmp_dir: Path) -> Path:
 
 
 def test_schema_and_mysuru_seed_integrity() -> None:
-    """Verify the 3 SQLite tables, 5 verified + 2 pending Mysuru NGOs, and Hope Kitchen low historical acceptance."""
+    """Verify the 4 SQLite tables, 5 verified + 2 pending Mysuru NGOs, and Hope Kitchen low historical acceptance."""
     with tempfile.TemporaryDirectory() as tmp:
         db_path = _make_seeded_db(Path(tmp))
         with get_connection(db_path) as conn:
@@ -56,16 +70,17 @@ def test_schema_and_mysuru_seed_integrity() -> None:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
-        assert {"ngos", "listings", "offers"}.issubset(tables)
+        assert {"users", "ngos", "listings", "offers"}.issubset(tables)
 
         verified_ngos = get_ngos(verified_only=True, db_path=db_path)
         all_ngos = get_ngos(verified_only=False, db_path=db_path)
         assert len(verified_ngos) == 5
         assert len(all_ngos) == 7
 
-        # Verify Mysuru local grounding across NGOs
         for ngo in all_ngos:
             assert "mysuru" in ngo["location"].lower()
+            assert 12.20 <= float(ngo["latitude"]) <= 12.40
+            assert 76.55 <= float(ngo["longitude"]) <= 76.75
 
         stats = {item["name"]: item for item in get_ngo_stats(db_path=db_path)}
         hope = stats["Hope Kitchen"]
@@ -74,6 +89,297 @@ def test_schema_and_mysuru_seed_integrity() -> None:
         assert hope["distance_km"] == 1.0
         assert hope["raw_acceptance_rate"] < 0.25
         assert annadata["raw_acceptance_rate"] > 0.70
+
+
+def test_four_role_scrypt_auth_and_admin_override() -> None:
+    """Verify scrypt authentication for Admin, Donor, NGO, Volunteer Driver and ADMIN_PASSCODE override."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+
+        # Verify all 4 roles succeed with valid seeded demo credentials
+        admin_u = authenticate_user("admin", DEMO_PASSCODES["admin"], expected_role="admin", db_path=db_path)
+        donor_u = authenticate_user("gokulam_grand", DEMO_PASSCODES["donor"], expected_role="donor", db_path=db_path)
+        ngo_u = authenticate_user("annadata_ngo", DEMO_PASSCODES["ngo"], expected_role="ngo", db_path=db_path)
+        drv_u = authenticate_user("kiran_driver", DEMO_PASSCODES["driver"], expected_role="driver", db_path=db_path)
+
+        assert admin_u is not None and admin_u["role"] == "admin"
+        assert donor_u is not None and donor_u["entity_ref"] == "Gokulam Grand Banquet"
+        assert ngo_u is not None and ngo_u["role"] == "ngo"
+        assert drv_u is not None and drv_u["entity_ref"] == "Kiran Gowda"
+
+        # Verify wrong passcode and role mismatch are strictly rejected
+        assert authenticate_user("admin", "wrongpass", expected_role="admin", db_path=db_path) is None
+        assert authenticate_user("gokulam_grand", DEMO_PASSCODES["donor"], expected_role="admin", db_path=db_path) is None
+        assert "passcode_hash" not in admin_u and "passcode_salt" not in admin_u
+
+        # Verify ADMIN_PASSCODE environment override takes precedence over seeded demo hash
+        prev_env = os.environ.get("ADMIN_PASSCODE")
+        try:
+            os.environ["ADMIN_PASSCODE"] = "MysuruSecure#2026"
+            assert authenticate_user("admin", DEMO_PASSCODES["admin"], expected_role="admin", db_path=db_path) is None
+            override_u = authenticate_user("admin", "MysuruSecure#2026", expected_role="admin", db_path=db_path)
+            assert override_u is not None and override_u["role"] == "admin"
+        finally:
+            if prev_env is None:
+                os.environ.pop("ADMIN_PASSCODE", None)
+            else:
+                os.environ["ADMIN_PASSCODE"] = prev_env
+
+        # Verify demo accounts list covers all 4 roles
+        accounts = get_demo_accounts(db_path=db_path)
+        roles_present = {a["role"] for a in accounts}
+        assert roles_present == {"admin", "donor", "ngo", "driver"}
+
+
+def test_admin_ngo_full_crud_and_auto_login() -> None:
+    """Verify Admin can add a Mysuru NGO with auto login, edit its details/coords/diet, and approve/suspend."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+
+        created = create_ngo_with_account(
+            name="Brindavan Relief Kitchen",
+            location="Jayalakshmipuram, Mysuru",
+            capacity=160,
+            has_vehicle=True,
+            veg_only=True,
+            registration_id="NGO-MYS-9901",
+            documents_note="Trust Deed & FSSAI verified",
+            verification_status="pending",
+            db_path=db_path,
+        )
+        nid = created["ngo_id"]
+
+        # Provisioned NGO account can immediately log in
+        logged_in = authenticate_user(created["username"], "ngo123", expected_role="ngo", db_path=db_path)
+        assert logged_in is not None
+        assert logged_in["entity_ref"] == str(nid)
+
+        # Pending NGO is blocked from matching until Admin edits/approves
+        assert nid not in {r["ngo_id"] for r in rank_ngos_for_listing(quantity=50, db_path=db_path)}
+
+        # Admin edits profile: moves neighborhood to Bannimantap, increases capacity, enables Non-Veg, approves
+        updated = update_ngo_profile(
+            ngo_id=nid,
+            name="Brindavan Community Kitchen",
+            location="Bannimantap, Mysuru",
+            capacity=240,
+            veg_only=False,
+            verification_status="verified",
+            db_path=db_path,
+        )
+        assert updated["name"] == "Brindavan Community Kitchen"
+        assert updated["capacity"] == 240
+        assert updated["veg_only"] == 0
+        assert updated["verification_status"] == "verified"
+        banni_lat, banni_lng = resolve_mysuru_coords("Bannimantap, Mysuru")
+        assert abs(float(updated["latitude"]) - banni_lat) < 0.001
+        assert abs(float(updated["longitude"]) - banni_lng) < 0.001
+
+        # Linked user display_name stays synchronized
+        re_login = authenticate_user(created["username"], "ngo123", expected_role="ngo", db_path=db_path)
+        assert re_login is not None and re_login["display_name"] == "Brindavan Community Kitchen"
+
+        # Now eligible in ranking, then blocked again when suspended
+        assert nid in {r["ngo_id"] for r in rank_ngos_for_listing(quantity=50, is_veg=False, db_path=db_path)}
+        set_ngo_verification_status(nid, "suspended", db_path=db_path)
+        assert nid not in {r["ngo_id"] for r in rank_ngos_for_listing(quantity=50, is_veg=False, db_path=db_path)}
+
+
+def test_mysuru_haversine_distance_and_veg_only_filter() -> None:
+    """Verify dynamic Donor <-> NGO road distance varies by neighborhood and Veg-Only NGOs are skipped for Non-Veg."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+
+        gok_lat, gok_lng = resolve_mysuru_coords("Gokulam 3rd Stage, Mysuru")
+        naz_lat, naz_lng = resolve_mysuru_coords("Nazarbad, Mysuru")
+        assert compute_mysuru_distance_km(gok_lat, gok_lng, naz_lat, naz_lng) > 3.0
+
+        # Distance to Annadata Foundation (Gokulam) must be much shorter from Gokulam than from Nazarbad
+        ranked_from_gokulam = {
+            r["name"]: r["distance_km"]
+            for r in rank_ngos_for_listing(quantity=40, is_veg=True, donor_lat=gok_lat, donor_lng=gok_lng, db_path=db_path)
+        }
+        ranked_from_nazarbad = {
+            r["name"]: r["distance_km"]
+            for r in rank_ngos_for_listing(quantity=40, is_veg=True, donor_lat=naz_lat, donor_lng=naz_lng, db_path=db_path)
+        }
+        assert ranked_from_gokulam["Annadata Foundation Mysuru"] < 1.0
+        assert ranked_from_nazarbad["Annadata Foundation Mysuru"] > 4.0
+
+        # Mysuru Seva Rasoi is Veg-Only: present for Veg, strictly excluded for Non-Veg
+        veg_names = {r["name"] for r in rank_ngos_for_listing(quantity=40, is_veg=True, db_path=db_path)}
+        non_veg_names = {r["name"] for r in rank_ngos_for_listing(quantity=40, is_veg=False, db_path=db_path)}
+        assert "Mysuru Seva Rasoi" in veg_names
+        assert "Mysuru Seva Rasoi" not in non_veg_names
+
+
+def test_handover_pin_verification_and_rotation_on_no_show() -> None:
+    """Verify 4-digit Handover PIN is generated on claim, rejects wrong PINs, clears on no-show, and completes on match."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 19, 0, 0)
+
+        listing = create_listing(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Vegetable Pulao & Kurma",
+            quantity=50,
+            is_veg=True,
+            cooked_at=now,
+            safe_hours=4.0,
+            now=now,
+            db_path=db_path,
+        )
+        offer1 = create_priority_offer(listing_id=listing["listing_id"], created_at=now, db_path=db_path)
+        claim1 = respond_to_offer(offer1["offer_id"], accepted=True, reply_minutes=4.0, now=now + timedelta(minutes=4), db_path=db_path)
+        pin1 = claim1["handover_pin"]
+        assert pin1 is not None and len(pin1) == 4 and pin1.isdigit()
+
+        # Wrong PIN must raise ValueError
+        wrong_pin = "0000" if pin1 != "0000" else "9999"
+        try:
+            mark_delivered(listing["listing_id"], assigned_driver="NGO Own Vehicle", handover_pin=wrong_pin, require_pin=True, db_path=db_path)
+            assert False, "Expected ValueError on wrong 4-digit Handover PIN"
+        except ValueError:
+            pass
+
+        # No-show clears old PIN and reassigns to Priority #2 NGO
+        re1 = handle_claimed_pickup_failure(
+            listing_id=listing["listing_id"],
+            outcome="no_show",
+            reason="Missed 30-min pickup limit",
+            now=now + timedelta(minutes=36),
+            db_path=db_path,
+        )
+        assert re1["reassigned"] is True
+        with get_connection(db_path) as conn:
+            row_after_fail = conn.execute("SELECT handover_pin FROM listings WHERE id = ?", (listing["listing_id"],)).fetchone()
+            assert row_after_fail["handover_pin"] is None
+
+        # Next NGO accepts and gets a fresh PIN -> correct PIN marks delivered and clears PIN
+        claim2 = respond_to_offer(re1["offer_id"], accepted=True, reply_minutes=3.0, now=now + timedelta(minutes=39), db_path=db_path)
+        pin2 = claim2["handover_pin"]
+        assert pin2 is not None and len(pin2) == 4 and pin2.isdigit()
+
+        mark_delivered(listing["listing_id"], assigned_driver="NGO Own Vehicle", handover_pin=pin2, require_pin=True, db_path=db_path)
+        with get_connection(db_path) as conn:
+            done_row = conn.execute("SELECT status, handover_pin FROM listings WHERE id = ?", (listing["listing_id"],)).fetchone()
+            assert done_row["status"] == "delivered"
+            assert done_row["handover_pin"] is None
+
+
+def test_volunteer_driver_capacity_and_busy_lock() -> None:
+    """Verify volunteer drivers cannot accept oversized batches or double-book concurrent active pickups."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 19, 30, 0)
+
+        # Create a 75-meal batch (too large for Kiran Gowda's 45-meal two-wheeler crate)
+        big = create_listing(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Bisi Bele Bath",
+            quantity=75,
+            is_veg=True,
+            cooked_at=now,
+            safe_hours=4.0,
+            now=now,
+            db_path=db_path,
+        )
+        big_o = create_priority_offer(big["listing_id"], created_at=now, db_path=db_path)
+        respond_to_offer(big_o["offer_id"], accepted=True, reply_minutes=3.0, now=now + timedelta(minutes=3), db_path=db_path)
+
+        try:
+            assign_pickup_driver(big["listing_id"], "Kiran Gowda", db_path=db_path)
+            assert False, "Expected ValueError when batch exceeds driver vehicle capacity"
+        except ValueError:
+            pass
+
+        # Create two 40-meal batches (fit Kiran Gowda's 45-meal capacity)
+        small1 = create_listing(
+            donor_name="Devaraja Tiffin House",
+            location="Devaraja Mohalla, Mysuru",
+            food_item="Masala Dosa",
+            quantity=40,
+            is_veg=True,
+            cooked_at=now,
+            safe_hours=4.0,
+            now=now,
+            db_path=db_path,
+        )
+        s1_o = create_priority_offer(small1["listing_id"], created_at=now, db_path=db_path)
+        respond_to_offer(s1_o["offer_id"], accepted=True, reply_minutes=2.0, now=now + timedelta(minutes=2), db_path=db_path)
+
+        small2 = create_listing(
+            donor_name="Green Leaf Veg Caterers",
+            location="Saraswathipuram, Mysuru",
+            food_item="Curd Rice",
+            quantity=35,
+            is_veg=True,
+            cooked_at=now,
+            safe_hours=4.0,
+            now=now,
+            db_path=db_path,
+        )
+        s2_o = create_priority_offer(small2["listing_id"], created_at=now, db_path=db_path)
+        respond_to_offer(s2_o["offer_id"], accepted=True, reply_minutes=2.0, now=now + timedelta(minutes=2), db_path=db_path)
+
+        # Kiran sees both small batches available and 1 oversized batch hidden
+        kiran_before = get_driver_portal_data("Kiran Gowda", db_path=db_path)
+        assert kiran_before["oversized_available_count"] == 1
+        assert len(kiran_before["available_pickups"]) == 2
+
+        # Kiran accepts small1 -> locked as busy -> double-booking small2 raises ValueError
+        assign_pickup_driver(small1["listing_id"], "Kiran Gowda", db_path=db_path)
+        kiran_busy = get_driver_portal_data("Kiran Gowda", db_path=db_path)
+        assert kiran_busy["driver"]["is_busy"] is True
+        assert kiran_busy["active_pickup"]["listing_id"] == small1["listing_id"]
+        assert kiran_busy["active_pickup"]["handover_pin"] is not None
+
+        try:
+            assign_pickup_driver(small2["listing_id"], "Kiran Gowda", db_path=db_path)
+            assert False, "Expected ValueError when busy driver attempts double-booking"
+        except ValueError:
+            pass
+
+        # Releasing pickup frees Kiran immediately
+        release_pickup_driver(small1["listing_id"], "Kiran Gowda", db_path=db_path)
+        statuses = {d["name"]: d for d in get_volunteer_driver_statuses(quantity=40, db_path=db_path)}
+        assert statuses["Kiran Gowda"]["is_busy"] is False
+        assert statuses["Kiran Gowda"]["eligible"] is True
+
+
+def test_osm_map_safe_html_and_dom_rendering() -> None:
+    """Verify OpenStreetMap HTML renders safely without innerHTML and escapes script-tag payloads."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        overlay = get_map_overlay_data(db_path=db_path)
+        # Inject an adversarial string to confirm safe JSON escaping
+        overlay["ngos"][0]["name"] = 'Test </script><img src=x onerror=alert(1)>'
+
+        light_html = build_mysuru_osm_html(
+            center_lat=12.3072,
+            center_lng=76.6420,
+            radius_km=8.0,
+            ngos=overlay["ngos"],
+            kitchens=overlay["kitchens"],
+            routes=overlay["active_routes"],
+            theme_mode="light",
+        )
+        dark_html = build_mysuru_osm_html(
+            center_lat=12.3072,
+            center_lng=76.6420,
+            radius_km=8.0,
+            ngos=overlay["ngos"],
+            kitchens=overlay["kitchens"],
+            routes=overlay["active_routes"],
+            theme_mode="dark",
+        )
+        assert "tile.openstreetmap.org" in light_html
+        assert "basemaps.cartocdn.com/dark_all" in dark_html
+        assert "innerHTML" not in light_html
+        assert "textContent" in light_html
+        assert "</script><img" not in light_html
 
 
 def test_safety_check_refuses_unsafe_or_unattested_food() -> None:
@@ -195,6 +501,8 @@ def test_two_stage_escalation_broadcast_claim_and_audit_log() -> None:
         mark_delivered(
             listing["listing_id"],
             assigned_driver="Meera Nayak — Hatchback Carrier",
+            handover_pin=claimed["handover_pin"],
+            require_pin=True,
             db_path=db_path,
         )
 
@@ -215,7 +523,6 @@ def test_pickup_deadline_capped_at_safe_until_and_auto_no_show_reassignment() ->
         db_path = _make_seeded_db(Path(tmp))
         now = datetime(2026, 11, 30, 20, 0, 0)
 
-        # Case 1: safe_until is 20 minutes away -> pickup_deadline must be capped at safe_until
         tight_listing = create_listing(
             donor_name="Devaraja Tiffin House",
             location="Devaraja Mohalla, Mysuru",
@@ -237,7 +544,6 @@ def test_pickup_deadline_capped_at_safe_until_and_auto_no_show_reassignment() ->
             db_path=db_path,
         )
         assert tight_claim["pickup_deadline"] == tight_listing["safe_until"]
-        # Sweep tight_listing at +21 min -> safe_until passed, so it expires safely instead of reassigning
         tight_events = enforce_pickup_deadlines(
             now=now + timedelta(minutes=21),
             max_distance_km=10.0,
@@ -248,7 +554,6 @@ def test_pickup_deadline_capped_at_safe_until_and_auto_no_show_reassignment() ->
         assert tight_events[0]["reassigned"] is False
         assert tight_events[0]["listing_status"] == "expired"
 
-        # Case 2: Normal 4h safe window -> NGO accepts, then misses 30-min pickup deadline -> auto-reassigned & penalized
         listing = create_listing(
             donor_name="Gokulam Grand Banquet",
             location="Gokulam 3rd Stage, Mysuru",
@@ -272,7 +577,6 @@ def test_pickup_deadline_capped_at_safe_until_and_auto_no_show_reassignment() ->
             db_path=db_path,
         )
 
-        # Sweep at +35 min (past 30-min pickup deadline, well within 4h safe window)
         events = enforce_pickup_deadlines(
             now=now + timedelta(minutes=35),
             max_distance_km=10.0,
@@ -284,7 +588,6 @@ def test_pickup_deadline_capped_at_safe_until_and_auto_no_show_reassignment() ->
         assert evt["previous_ngo_id"] == first_ngo_id
         assert evt["ngo_id"] != first_ngo_id
 
-        # Verify ML/reliability stats penalized the no-show NGO by exactly +1
         stats_after = {s["ngo_id"]: s for s in get_ngo_stats(db_path=db_path)}[first_ngo_id]
         assert stats_after["no_show_cancel_count"] == stats_before["no_show_cancel_count"] + 1
         assert stats_after["accepted_count"] == stats_before["accepted_count"]
@@ -312,7 +615,6 @@ def test_ngo_cancel_after_accept_and_broadcast_sibling_reassignment() -> None:
         offer1 = create_priority_offer(listing_id=listing["listing_id"], created_at=now, db_path=db_path)
         respond_to_offer(offer1["offer_id"], accepted=True, reply_minutes=4.0, now=now + timedelta(minutes=4), db_path=db_path)
 
-        # Priority #1 NGO cancels -> Priority #2 NGO alerted
         re1 = handle_claimed_pickup_failure(
             listing_id=listing["listing_id"],
             outcome="ngo_cancelled",
@@ -325,7 +627,6 @@ def test_ngo_cancel_after_accept_and_broadcast_sibling_reassignment() -> None:
         assert re1["broadcasted"] is False
         assert re1["ngo_id"] != offer1["ngo_id"]
 
-        # Priority #2 NGO accepts then also cancels -> opens Broadcast Pool to remaining NGOs
         respond_to_offer(re1["offer_id"], accepted=True, reply_minutes=3.0, now=now + timedelta(minutes=15), db_path=db_path)
         re2 = handle_claimed_pickup_failure(
             listing_id=listing["listing_id"],
@@ -339,7 +640,6 @@ def test_ngo_cancel_after_accept_and_broadcast_sibling_reassignment() -> None:
         assert re2["broadcasted"] is True
         assert len(re2["ngo_names"]) >= 2
 
-        # Broadcast winner accepts then no-shows -> remaining broadcast siblings must still be re-notifiable!
         with get_connection(db_path) as conn:
             bcast_offers = conn.execute(
                 "SELECT id, ngo_id FROM offers WHERE listing_id = ? AND status = 'pending' AND is_broadcast = 1",
@@ -384,7 +684,6 @@ def test_donor_rescind_before_pickup_has_zero_ngo_penalty() -> None:
         stats_before = {s["ngo_id"]: s for s in get_ngo_stats(db_path=db_path)}[ngo_id]
         respond_to_offer(offer1["offer_id"], accepted=True, reply_minutes=4.0, now=now + timedelta(minutes=4), db_path=db_path)
 
-        # Empty reason must raise ValueError
         try:
             rescind_listing_by_donor(listing_id=listing["listing_id"], reason="   ", db_path=db_path)
             assert False, "Expected ValueError when rescind reason is blank"
@@ -400,13 +699,11 @@ def test_donor_rescind_before_pickup_has_zero_ngo_penalty() -> None:
         assert rescind_res["previous_status"] == "claimed"
         assert len(rescind_res["notified_ngos"]) == 1
 
-        # NGO reliability stats must be completely unaffected by donor withdrawal
         stats_after = {s["ngo_id"]: s for s in get_ngo_stats(db_path=db_path)}[ngo_id]
         assert stats_after["total_decided"] == stats_before["total_decided"]
         assert stats_after["accepted_count"] == stats_before["accepted_count"]
         assert stats_after["smoothed_acceptance_rate"] == stats_before["smoothed_acceptance_rate"]
 
-        # Verify Donations Audit Log records cancellation and reason
         audit = get_donations_audit_log(db_path=db_path)
         entry = next(r for r in audit if r["id"] == listing["listing_id"])
         assert entry["status"] == "cancelled"
@@ -478,7 +775,6 @@ def test_donor_and_ngo_portal_views_sync_live() -> None:
         db_path = _make_seeded_db(Path(tmp))
         now = datetime(2026, 11, 30, 19, 15, 0)
 
-        # Pending Mysuru NGO must show is_verified=False and zero incoming offers
         all_ngos = get_ngos(verified_only=False, db_path=db_path)
         pending_ngo = next(n for n in all_ngos if n["verification_status"] == "pending")
         pending_portal = get_ngo_portal_data(pending_ngo["id"], db_path=db_path)
@@ -486,7 +782,6 @@ def test_donor_and_ngo_portal_views_sync_live() -> None:
         assert pending_portal["verification_status"] == "pending"
         assert len(pending_portal["priority_offers"]) == 0
 
-        # Donor posts a batch -> immediately visible in Donor active list AND target NGO's Incoming Offers
         listing = create_listing(
             donor_name="Gokulam Grand Banquet",
             location="Gokulam 3rd Stage, Mysuru",
@@ -508,16 +803,24 @@ def test_donor_and_ngo_portal_views_sync_live() -> None:
         assert ngo_view["is_verified"] is True
         assert any(o["listing_id"] == listing["listing_id"] for o in ngo_view["priority_offers"])
 
-        # NGO accepts -> moves from Incoming Offers to My Claimed Pickups with 30-min deadline
         respond_to_offer(offer1["offer_id"], accepted=True, reply_minutes=3.5, now=now + timedelta(minutes=3), db_path=db_path)
         ngo_after_claim = get_ngo_portal_data(offer1["ngo_id"], db_path=db_path)
         assert not any(o["listing_id"] == listing["listing_id"] for o in ngo_after_claim["priority_offers"])
-        assert any(p["listing_id"] == listing["listing_id"] and p["pickup_deadline"] for p in ngo_after_claim["claimed_pickups"])
+        assert any(
+            p["listing_id"] == listing["listing_id"] and p["pickup_deadline"] and p["handover_pin"]
+            for p in ngo_after_claim["claimed_pickups"]
+        )
 
 
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
+        test_four_role_scrypt_auth_and_admin_override,
+        test_admin_ngo_full_crud_and_auto_login,
+        test_mysuru_haversine_distance_and_veg_only_filter,
+        test_handover_pin_verification_and_rotation_on_no_show,
+        test_volunteer_driver_capacity_and_busy_lock,
+        test_osm_map_safe_html_and_dom_rendering,
         test_safety_check_refuses_unsafe_or_unattested_food,
         test_ranking_demotes_unreliable_nearby_ngo_and_respects_radius,
         test_two_stage_escalation_broadcast_claim_and_audit_log,

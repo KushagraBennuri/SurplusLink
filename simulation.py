@@ -9,7 +9,15 @@ from typing import Any
 
 import pandas as pd
 
-from db import WEEKDAYS, get_connection, get_ngo_stats, get_weekday_surplus_average
+from db import (
+    MYSURU_NEIGHBORHOOD_OPTIONS,
+    WEEKDAYS,
+    compute_mysuru_distance_km,
+    get_connection,
+    get_ngo_stats,
+    get_weekday_surplus_average,
+    resolve_mysuru_coords,
+)
 from ml_engine import rank_ngos_with_ml, train_acceptance_model
 
 
@@ -40,7 +48,7 @@ def forecast_tomorrow_and_backtest(
             """
             SELECT DATE(cooked_at) AS day_date, weekday, SUM(quantity) AS actual_meals
             FROM listings
-            WHERE status != 'refused'
+            WHERE status NOT IN ('refused', 'cancelled')
             GROUP BY DATE(cooked_at), weekday
             ORDER BY day_date DESC
             """
@@ -99,15 +107,13 @@ def run_400_listing_simulation(
 ) -> dict[str, Any]:
     """Compare Proximity-Only dispatch vs. SurplusLink ML Ranking + 15-min Escalation + Broadcast-All."""
     ngo_stats = [n for n in get_ngo_stats(db_path=db_path) if n["is_verified"]]
-    if max_distance_km is not None:
-        ngo_stats = [n for n in ngo_stats if float(n["distance_km"]) <= float(max_distance_km)]
-
     model_bundle = train_acceptance_model(db_path=db_path)
     true_probs = {
         ngo["name"]: max(0.08, min(0.95, float(ngo["raw_acceptance_rate"])))
         for ngo in ngo_stats
     }
 
+    sim_locations = [resolve_mysuru_coords(loc) for loc in MYSURU_NEIGHBORHOOD_OPTIONS[:7]]
     seed_results: list[dict[str, Any]] = []
 
     for seed in seeds:
@@ -125,13 +131,25 @@ def run_400_listing_simulation(
             weekday = rng.choice(WEEKDAYS)
             hour = rng.choice([14, 15, 20, 21, 22])
             safe_minutes = rng.choice([180.0, 210.0, 240.0])
+            is_veg = rng.random() < 0.78
+            donor_lat, donor_lng = rng.choice(sim_locations)
 
-            eligible = [n for n in ngo_stats if int(n["capacity"]) >= qty]
+            eligible = []
+            for n in ngo_stats:
+                if int(n["capacity"]) < qty:
+                    continue
+                if (not is_veg) and bool(n.get("veg_only")):
+                    continue
+                dist = compute_mysuru_distance_km(donor_lat, donor_lng, n["latitude"], n["longitude"])
+                if max_distance_km is not None and dist > float(max_distance_km):
+                    continue
+                eligible.append({**n, "eff_dist": dist})
+
             if not eligible:
                 continue
 
             # Strategy 1: Baseline (Nearest distance first, no ML demotion, slow manual retry)
-            nearest_first = sorted(eligible, key=lambda n: n["distance_km"])
+            nearest_first = sorted(eligible, key=lambda n: n["eff_dist"])
             chosen_base = nearest_first[0]
             if rng.random() < true_probs[chosen_base["name"]]:
                 baseline_rescued += 1
@@ -153,13 +171,15 @@ def run_400_listing_simulation(
                 weekday=weekday,
                 hour_of_day=hour,
                 max_distance_km=max_distance_km,
+                is_veg=is_veg,
+                donor_lat=donor_lat,
+                donor_lng=donor_lng,
                 model_bundle=model_bundle,
                 db_path=db_path,
             )["ranked_ngos"]
 
             elapsed = 0.0
             claimed = False
-            # First 2 priority rounds (15 min window each)
             for ngo in ml_ranked[:2]:
                 if elapsed + 15.0 > safe_minutes:
                     break
@@ -172,7 +192,6 @@ def run_400_listing_simulation(
                     break
                 elapsed += 15.0
 
-            # Stage 3: Broadcast to all remaining eligible NGOs simultaneously
             if not claimed and len(ml_ranked) > 2 and elapsed + 15.0 <= safe_minutes:
                 broadcast_replies: list[float] = []
                 for ngo in ml_ranked[2:]:

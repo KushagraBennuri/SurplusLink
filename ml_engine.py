@@ -14,7 +14,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from db import WEEKDAYS, get_ngo_stats, get_offer_history
+from db import WEEKDAYS, compute_mysuru_distance_km, get_ngo_stats, get_offer_history
 
 FEATURE_COLUMNS = ["ngo_name", "distance_km", "hour_of_day", "weekday", "quantity"]
 
@@ -92,7 +92,7 @@ def train_acceptance_model(
         "test_size": int(len(X_test)),
         "total_offers": int(len(df)),
         "acceptance_base_rate": round(float(y.mean()), 4),
-        "note": "Logistic Regression trained on NGO, distance, time of day, weekday, and quantity.",
+        "note": "Logistic Regression trained on NGO, dynamic Mysuru distance, time of day, weekday, and quantity.",
     }
 
 
@@ -133,10 +133,13 @@ def rank_ngos_with_ml(
     exclude_ngo_ids: set[int] | None = None,
     require_verified: bool = True,
     max_distance_km: float | None = None,
+    is_veg: bool = True,
+    donor_lat: float | None = None,
+    donor_lng: float | None = None,
     model_bundle: dict[str, Any] | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Rank eligible NGOs by ML predicted acceptance, smoothed waiting penalty, radius, and distance."""
+    """Rank eligible NGOs by ML predicted acceptance, smoothed wait, dietary match, and dynamic Mysuru distance."""
     now = datetime.now()
     resolved_weekday = weekday or now.strftime("%A")
     resolved_hour = int(hour_of_day if hour_of_day is not None else now.hour)
@@ -146,6 +149,8 @@ def rank_ngos_with_ml(
     ngo_stats = get_ngo_stats(db_path=db_path)
 
     ranked: list[dict[str, Any]] = []
+    excluded_veg_only: list[str] = []
+
     for ngo in ngo_stats:
         if ngo["ngo_id"] in excluded:
             continue
@@ -153,13 +158,27 @@ def rank_ngos_with_ml(
             continue
         if int(ngo["capacity"]) < int(quantity):
             continue
-        if max_distance_km is not None and float(ngo["distance_km"]) > float(max_distance_km):
+        if (not is_veg) and bool(ngo.get("veg_only")):
+            excluded_veg_only.append(str(ngo["name"]))
+            continue
+
+        if (
+            donor_lat is not None
+            and donor_lng is not None
+            and ngo.get("latitude") is not None
+            and ngo.get("longitude") is not None
+        ):
+            eff_dist = compute_mysuru_distance_km(donor_lat, donor_lng, ngo["latitude"], ngo["longitude"])
+        else:
+            eff_dist = float(ngo["distance_km"])
+
+        if max_distance_km is not None and eff_dist > float(max_distance_km):
             continue
 
         ml_prob = predict_acceptance_probability(
             model_bundle=bundle,
             ngo_name=ngo["name"],
-            distance_km=ngo["distance_km"],
+            distance_km=eff_dist,
             hour_of_day=resolved_hour,
             weekday=resolved_weekday,
             quantity=quantity,
@@ -170,21 +189,24 @@ def rank_ngos_with_ml(
         decided = int(ngo["total_decided"])
         smoothed_wait = (float(ngo["avg_reply_minutes"]) * decided + 8.0 * 2.0) / (decided + 2.0)
         waiting_penalty = (smoothed_wait / 15.0) * 0.25
-        distance_penalty = (float(ngo["distance_km"]) / 10.0) * 0.15
+        distance_penalty = (eff_dist / 10.0) * 0.15
         vehicle_bonus = 0.05 if ngo["has_vehicle"] else -0.05
 
         score = blended_acceptance + vehicle_bonus - waiting_penalty - distance_penalty
         vehicle_label = "Own vehicle" if ngo["has_vehicle"] else "Volunteer driver needed"
+        dietary_policy = "Veg Only" if ngo.get("veg_only") else "Veg & Non-Veg"
 
         explanation = (
-            f"{ngo['name']} ({ngo['distance_km']:.1f} km): "
+            f"{ngo['name']} ({eff_dist:.1f} km): "
             f"{blended_acceptance * 100:.0f}% predicted acceptance, "
-            f"{smoothed_wait:.1f} min typical reply, {vehicle_label.lower()}."
+            f"{smoothed_wait:.1f} min typical reply, {vehicle_label.lower()}, {dietary_policy}."
         )
 
         ranked.append(
             {
                 **ngo,
+                "hub_distance_km": float(ngo["distance_km"]),
+                "distance_km": eff_dist,
                 "ml_acceptance_pct": round(ml_prob * 100.0, 1),
                 "predicted_acceptance_pct": round(blended_acceptance * 100.0, 1),
                 "smoothed_wait_minutes": round(smoothed_wait, 1),
@@ -192,15 +214,22 @@ def rank_ngos_with_ml(
                 "distance_penalty": round(distance_penalty, 4),
                 "score": round(score, 4),
                 "vehicle_label": vehicle_label,
+                "dietary_policy": dietary_policy,
                 "explanation": explanation,
             }
         )
 
     ranked.sort(key=lambda item: (-item["score"], item["distance_km"], item["ngo_id"]))
 
-    why_summary = _build_plain_english_summary(ranked, max_distance_km=max_distance_km)
+    why_summary = _build_plain_english_summary(
+        ranked,
+        max_distance_km=max_distance_km,
+        is_veg=is_veg,
+        excluded_veg_only=excluded_veg_only,
+    )
     return {
         "ranked_ngos": ranked,
+        "excluded_veg_only": excluded_veg_only,
         "why_summary": why_summary,
         "model_metrics": {
             "trained": bundle.get("trained", False),
@@ -214,16 +243,19 @@ def rank_ngos_with_ml(
 def _build_plain_english_summary(
     ranked: list[dict[str, Any]],
     max_distance_km: float | None = None,
+    is_veg: bool = True,
+    excluded_veg_only: list[str] | None = None,
 ) -> str:
     """Create a plain-English summary explaining why NGOs are ordered this way."""
     if not ranked:
         radius_note = f" within {max_distance_km:.0f} km" if max_distance_km is not None else ""
-        return f"No verified NGOs currently have enough capacity{radius_note} for this quantity."
+        diet_note = " accepting Non-Veg food" if not is_veg else ""
+        return f"No verified NGOs{diet_note} currently have enough capacity{radius_note} for this quantity."
 
     top = ranked[0]
     lines = [
         f"**{top['name']}** is ranked #1 ({top['predicted_acceptance_pct']:.0f}% predicted acceptance, "
-        f"~{top['smoothed_wait_minutes']:.1f} min typical reply, {top['distance_km']:.1f} km away)."
+        f"~{top['smoothed_wait_minutes']:.1f} min typical reply, {top['distance_km']:.1f} km road distance)."
     ]
 
     demoted_nearby = [
@@ -239,6 +271,11 @@ def _build_plain_english_summary(
         )
     else:
         lines.append(
-            "Rankings weigh predicted acceptance likelihood, smoothed reply speed, vehicle readiness, and distance."
+            "Rankings weigh predicted acceptance likelihood, smoothed reply speed, vehicle readiness, and live Mysuru road distance."
         )
+
+    if (not is_veg) and excluded_veg_only:
+        skipped = ", ".join(excluded_veg_only)
+        lines.append(f"Dietary filter automatically excluded Veg-Only NGO(s): **{skipped}**.")
+
     return " ".join(lines)

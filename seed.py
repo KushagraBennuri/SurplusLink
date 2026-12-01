@@ -1,9 +1,10 @@
 """Deterministic Mysuru seed data for SurplusLink's surplus.db.
 
-Populates 5 verified Mysuru NGOs (with Hope Kitchen at 1.0 km rarely answering so the ML
-ranker demotes it below reliable farther NGOs), 2 pending-verification Mysuru NGOs awaiting
-admin approval, 6 Mysuru kitchens/caterers, 8 weeks of weekday history including
-zero-surplus days, and realistic historical offer trails.
+Populates 4-role scrypt-hashed demo accounts (Admin, Donor, NGO, Volunteer Driver),
+5 verified Mysuru NGOs (with Hope Kitchen at 1.0 km rarely answering so the ML
+ranker demotes it below reliable farther NGOs, and Mysuru Seva Rasoi marked Veg-Only),
+2 pending-verification Mysuru NGOs awaiting admin approval, 6 Mysuru kitchens/caterers,
+8 weeks of weekday history including zero-surplus days, and realistic historical offer trails.
 """
 
 from __future__ import annotations
@@ -12,14 +13,34 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import random
 
-from db import DEFAULT_DB_PATH, VOLUNTEER_DRIVERS, WEEKDAYS, add_ngo, get_connection, init_db
+from db import (
+    DEFAULT_DB_PATH,
+    VOLUNTEER_DRIVERS,
+    WEEKDAYS,
+    add_ngo,
+    compute_mysuru_distance_km,
+    create_or_update_user,
+    get_connection,
+    init_db,
+    resolve_mysuru_coords,
+)
+
+# Demo passcodes used only for local hackathon seeding and 1-click Login Autofill
+DEMO_PASSCODES: dict[str, str] = {
+    "admin": "admin123",
+    "donor": "donor123",
+    "ngo": "ngo123",
+    "driver": "driver123",
+}
 
 VERIFIED_NGOS = [
     {
         "name": "Hope Kitchen",
+        "username": "hope_kitchen",
         "distance_km": 1.0,
         "capacity": 120,
         "has_vehicle": True,
+        "veg_only": False,
         "location": "Sayyaji Rao Road, Mysuru",
         "is_verified": True,
         "verification_status": "verified",
@@ -30,9 +51,11 @@ VERIFIED_NGOS = [
     },
     {
         "name": "Annadata Foundation Mysuru",
+        "username": "annadata_ngo",
         "distance_km": 2.4,
         "capacity": 220,
         "has_vehicle": True,
+        "veg_only": False,
         "location": "Gokulam 3rd Stage, Mysuru",
         "is_verified": True,
         "verification_status": "verified",
@@ -43,22 +66,26 @@ VERIFIED_NGOS = [
     },
     {
         "name": "Mysuru Seva Rasoi",
+        "username": "seva_rasoi",
         "distance_km": 3.1,
         "capacity": 150,
         "has_vehicle": True,
+        "veg_only": True,
         "location": "Saraswathipuram, Mysuru",
         "is_verified": True,
         "verification_status": "verified",
         "registration_id": "NGO-MYS-2345",
-        "documents_note": "Society Registration verified · FSSAI Permit #2345",
+        "documents_note": "Society Registration verified · FSSAI Permit #2345 · Pure Veg Kitchen",
         "accept_prob": 0.84,
         "accept_reply_range": (4.0, 8.5),
     },
     {
         "name": "Chamundi Aahaar Relief",
+        "username": "chamundi_ngo",
         "distance_km": 4.2,
         "capacity": 110,
         "has_vehicle": True,
+        "veg_only": False,
         "location": "Vijayanagar 2nd Stage, Mysuru",
         "is_verified": True,
         "verification_status": "verified",
@@ -69,9 +96,11 @@ VERIFIED_NGOS = [
     },
     {
         "name": "Karuna Night Shelter Mysuru",
+        "username": "karuna_ngo",
         "distance_km": 5.0,
         "capacity": 90,
         "has_vehicle": False,
+        "veg_only": False,
         "location": "Nazarbad, Mysuru",
         "is_verified": True,
         "verification_status": "verified",
@@ -85,9 +114,11 @@ VERIFIED_NGOS = [
 PENDING_NGOS = [
     {
         "name": "Jan Seva Kitchen Kuvempunagar",
+        "username": "janseva_pending",
         "distance_km": 2.9,
         "capacity": 140,
         "has_vehicle": True,
+        "veg_only": True,
         "location": "Kuvempunagar, Mysuru",
         "is_verified": False,
         "verification_status": "pending",
@@ -96,9 +127,11 @@ PENDING_NGOS = [
     },
     {
         "name": "Udaan Youth Food Bank Hebbal",
+        "username": "udaan_pending",
         "distance_km": 6.4,
         "capacity": 100,
         "has_vehicle": False,
+        "veg_only": False,
         "location": "Hebbal Industrial Area, Mysuru",
         "is_verified": False,
         "verification_status": "pending",
@@ -115,6 +148,15 @@ SAMPLE_DONORS = [
     ("Vinoba Road Residency Banquet", "Vinoba Road, Mysuru"),
     ("Devaraja Tiffin House", "Devaraja Mohalla, Mysuru"),
 ]
+
+DONOR_USERNAMES: dict[str, str] = {
+    "Gokulam Grand Banquet": "gokulam_grand",
+    "Vijayanagar Courtyard Kitchen": "vijayanagar_kitchen",
+    "Royal Pavilion Event Caterers": "royal_pavilion",
+    "Green Leaf Veg Caterers": "green_leaf",
+    "Vinoba Road Residency Banquet": "vinoba_banquet",
+    "Devaraja Tiffin House": "devaraja_tiffin",
+}
 
 SAMPLE_FOODS = [
     ("Vegetable Pulao & Kurma", True),
@@ -135,40 +177,107 @@ def seed_database(
     reset: bool = True,
     seed: int = 42,
 ) -> dict[str, int]:
-    """Initialize and seed surplus.db with Mysuru demo history."""
+    """Initialize and seed surplus.db with 4-role Mysuru demo accounts and realistic history."""
     rng = random.Random(seed)
     target = init_db(db_path=db_path, reset=reset)
 
+    # Seed Admin account
+    users_count = 0
+    create_or_update_user(
+        username="admin",
+        role="admin",
+        display_name="Mysuru Ops Coordinator",
+        passcode=DEMO_PASSCODES["admin"],
+        entity_ref="admin",
+        db_path=target,
+    )
+    users_count += 1
+
+    # Seed Mysuru Donor kitchen accounts
+    for donor_name, _ in SAMPLE_DONORS:
+        create_or_update_user(
+            username=DONOR_USERNAMES[donor_name],
+            role="donor",
+            display_name=donor_name,
+            passcode=DEMO_PASSCODES["donor"],
+            entity_ref=donor_name,
+            db_path=target,
+        )
+        users_count += 1
+
+    # Seed Mysuru Volunteer Driver accounts
+    for drv in VOLUNTEER_DRIVERS:
+        create_or_update_user(
+            username=drv["username"],
+            role="driver",
+            display_name=drv["name"],
+            passcode=DEMO_PASSCODES["driver"],
+            entity_ref=drv["name"],
+            db_path=target,
+        )
+        users_count += 1
+
     ngo_ids: dict[str, int] = {}
+    ngo_coords: dict[str, tuple[float, float]] = {}
     ngo_profiles = {item["name"]: item for item in VERIFIED_NGOS}
 
     for ngo in VERIFIED_NGOS:
-        ngo_ids[ngo["name"]] = add_ngo(
+        lat, lng = resolve_mysuru_coords(ngo["location"])
+        ngo_coords[ngo["name"]] = (lat, lng)
+        nid = add_ngo(
             name=ngo["name"],
             distance_km=ngo["distance_km"],
             capacity=ngo["capacity"],
             has_vehicle=ngo["has_vehicle"],
+            veg_only=ngo["veg_only"],
             location=ngo["location"],
+            latitude=lat,
+            longitude=lng,
             is_verified=True,
             registration_id=ngo["registration_id"],
             documents_note=ngo["documents_note"],
             verification_status="verified",
             db_path=target,
         )
+        ngo_ids[ngo["name"]] = nid
+        create_or_update_user(
+            username=ngo["username"],
+            role="ngo",
+            display_name=ngo["name"],
+            passcode=DEMO_PASSCODES["ngo"],
+            entity_ref=str(nid),
+            db_path=target,
+        )
+        users_count += 1
 
     for ngo in PENDING_NGOS:
-        ngo_ids[ngo["name"]] = add_ngo(
+        lat, lng = resolve_mysuru_coords(ngo["location"])
+        ngo_coords[ngo["name"]] = (lat, lng)
+        nid = add_ngo(
             name=ngo["name"],
             distance_km=ngo["distance_km"],
             capacity=ngo["capacity"],
             has_vehicle=ngo["has_vehicle"],
+            veg_only=ngo["veg_only"],
             location=ngo["location"],
+            latitude=lat,
+            longitude=lng,
             is_verified=False,
             registration_id=ngo["registration_id"],
             documents_note=ngo["documents_note"],
             verification_status="pending",
             db_path=target,
         )
+        ngo_ids[ngo["name"]] = nid
+        create_or_update_user(
+            username=ngo["username"],
+            role="ngo",
+            display_name=ngo["name"],
+            passcode=DEMO_PASSCODES["ngo"],
+            entity_ref=str(nid),
+            db_path=target,
+        )
+        users_count += 1
 
     end_day = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=1)
     start_day = end_day - timedelta(days=days - 1)
@@ -183,22 +292,24 @@ def seed_database(
             weekday = WEEKDAYS[day_dt.weekday()]
             is_weekend = weekday in ("Friday", "Saturday", "Sunday")
 
-            # Include realistic zero-surplus quiet days (~30% on Mon-Thu, ~10% on weekends)
             zero_prob = 0.10 if is_weekend else 0.30
             if rng.random() < zero_prob:
                 cooked_dt = day_dt.replace(hour=21, minute=0, second=0)
                 safe_dt = cooked_dt + timedelta(hours=4)
+                z_lat, z_lng = resolve_mysuru_coords("Mysuru — All Zones")
                 conn.execute(
                     """
                     INSERT INTO listings (
-                        donor_name, location, food_item, quantity, is_veg,
+                        donor_name, location, latitude, longitude, food_item, quantity, is_veg,
                         weekday, cooked_at, safe_until, status, fssai_confirmed, broadcast_mode
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'zero_surplus', 1, 0)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'zero_surplus', 1, 0)
                     """,
                     (
                         "Daily Summary",
                         "Mysuru — All Zones",
+                        z_lat,
+                        z_lng,
                         "No surplus",
                         0,
                         1,
@@ -214,6 +325,7 @@ def seed_database(
             daily_events = 2 if (is_weekend or rng.random() < 0.45) else 1
             for event_idx in range(daily_events):
                 donor_name, donor_loc = rng.choice(SAMPLE_DONORS)
+                d_lat, d_lng = resolve_mysuru_coords(donor_loc)
                 food_item, is_veg = rng.choice(SAMPLE_FOODS)
                 if "Veg" in donor_name and not is_veg:
                     food_item, is_veg = "Bisi Bele Bath", True
@@ -228,14 +340,16 @@ def seed_database(
                 cursor = conn.execute(
                     """
                     INSERT INTO listings (
-                        donor_name, location, food_item, quantity, is_veg,
+                        donor_name, location, latitude, longitude, food_item, quantity, is_veg,
                         weekday, cooked_at, safe_until, status, fssai_confirmed, broadcast_mode
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, 0)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, 0)
                     """,
                     (
                         donor_name,
                         donor_loc,
+                        d_lat,
+                        d_lng,
                         food_item,
                         base_qty,
                         1 if is_veg else 0,
@@ -247,8 +361,17 @@ def seed_database(
                 listing_id = int(cursor.lastrowid)
                 listings_count += 1
 
-                eligible = [n for n in VERIFIED_NGOS if n["capacity"] >= base_qty]
-                eligible.sort(key=lambda n: n["distance_km"])
+                # Respect capacity and Veg-Only NGO policy in seeded history
+                eligible = [
+                    n
+                    for n in VERIFIED_NGOS
+                    if n["capacity"] >= base_qty and (is_veg or not n["veg_only"])
+                ]
+                eligible.sort(
+                    key=lambda n: compute_mysuru_distance_km(
+                        d_lat, d_lng, ngo_coords[n["name"]][0], ngo_coords[n["name"]][1]
+                    )
+                )
 
                 if rng.random() < 0.35 and len(eligible) > 1:
                     first = eligible.pop(0)
@@ -283,11 +406,12 @@ def seed_database(
                                 offer_time.isoformat(timespec="seconds"),
                             ),
                         )
-                        driver_label = (
-                            "NGO Own Vehicle"
-                            if profile["has_vehicle"]
-                            else f"{rng.choice(VOLUNTEER_DRIVERS)['name']} (Volunteer)"
-                        )
+                        if profile["has_vehicle"]:
+                            driver_label = "NGO Own Vehicle"
+                        else:
+                            fit_drivers = [v for v in VOLUNTEER_DRIVERS if v["capacity_meals"] >= base_qty]
+                            chosen_v = rng.choice(fit_drivers or VOLUNTEER_DRIVERS)
+                            driver_label = f"{chosen_v['name']} — {chosen_v['vehicle']} ({chosen_v['area']})"
                         conn.execute(
                             "UPDATE listings SET status = 'delivered', assigned_driver = ?, broadcast_mode = ? WHERE id = ?",
                             (driver_label, is_bcast, listing_id),
@@ -323,6 +447,7 @@ def seed_database(
         conn.commit()
 
     return {
+        "users": users_count,
         "ngos": len(VERIFIED_NGOS) + len(PENDING_NGOS),
         "verified_ngos": len(VERIFIED_NGOS),
         "pending_ngos": len(PENDING_NGOS),

@@ -1,9 +1,17 @@
-"""SQLite data access, safety checks, radius-filtered matching, two-stage broadcast escalation, and impact logic."""
+"""SQLite data access, 4-role scrypt auth, Mysuru coordinates & Haversine distance,
+veg-only dietary matching, 4-digit handover PINs, driver fleet locking, and impact logic.
+"""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import hashlib
+import hmac
+import math
+import os
 from pathlib import Path
+import re
+import secrets
 import sqlite3
 from typing import Any
 
@@ -19,6 +27,9 @@ PRIORITY_ROUNDS_BEFORE_BROADCAST = 2
 # Default pickup collection time limit once an NGO claims a batch (capped at safe_until)
 PICKUP_WINDOW_MINUTES = 30
 
+# Urban road detour factor applied to straight-line Haversine distance in Mysuru
+MYSURU_ROAD_FACTOR = 1.25
+
 WEEKDAYS = (
     "Monday",
     "Tuesday",
@@ -29,21 +40,102 @@ WEEKDAYS = (
     "Sunday",
 )
 
+# Real Mysuru neighborhood coordinates for dynamic Donor <-> NGO Haversine distance & OpenStreetMap
+MYSURU_LOCATIONS: dict[str, tuple[float, float]] = {
+    "Sayyaji Rao Road, Mysuru": (12.3072, 76.6524),
+    "Devaraja Mohalla, Mysuru": (12.3112, 76.6502),
+    "Gokulam 3rd Stage, Mysuru": (12.3278, 76.6258),
+    "Gokulam, Mysuru": (12.3264, 76.6285),
+    "Saraswathipuram, Mysuru": (12.2998, 76.6291),
+    "Vijayanagar 2nd Stage, Mysuru": (12.3324, 76.6122),
+    "Vijayanagar, Mysuru": (12.3310, 76.6145),
+    "Nazarbad, Mysuru": (12.3046, 76.6669),
+    "Kuvempunagar, Mysuru": (12.2856, 76.6248),
+    "Hebbal Industrial Area, Mysuru": (12.3526, 76.6094),
+    "Vinoba Road, Mysuru": (12.3161, 76.6416),
+    "Jayanagar, Mysuru": (12.2879, 76.6378),
+    "Bannimantap, Mysuru": (12.3316, 76.6572),
+    "Yadavagiri, Mysuru": (12.3248, 76.6435),
+    "Jayalakshmipuram, Mysuru": (12.3204, 76.6279),
+    "Central Mysuru": (12.3052, 76.6552),
+    "Mysuru — All Zones": (12.3072, 76.6420),
+}
+
+MYSURU_NEIGHBORHOOD_OPTIONS: tuple[str, ...] = (
+    "Gokulam 3rd Stage, Mysuru",
+    "Sayyaji Rao Road, Mysuru",
+    "Devaraja Mohalla, Mysuru",
+    "Saraswathipuram, Mysuru",
+    "Vijayanagar 2nd Stage, Mysuru",
+    "Kuvempunagar, Mysuru",
+    "Nazarbad, Mysuru",
+    "Vinoba Road, Mysuru",
+    "Jayanagar, Mysuru",
+    "Bannimantap, Mysuru",
+    "Yadavagiri, Mysuru",
+    "Jayalakshmipuram, Mysuru",
+    "Hebbal Industrial Area, Mysuru",
+)
+
 MYSURU_ZONES: dict[str, dict[str, Any]] = {
-    "Mysuru — All Zones": {"default_radius_km": 10.0, "default_area": "Gokulam, Mysuru"},
-    "Central Heritage & Devaraja": {"default_radius_km": 6.0, "default_area": "Devaraja Mohalla, Mysuru"},
-    "Vijayanagar & Gokulam": {"default_radius_km": 8.0, "default_area": "Vijayanagar 2nd Stage, Mysuru"},
-    "Kuvempunagar & Saraswathipuram": {"default_radius_km": 8.0, "default_area": "Kuvempunagar, Mysuru"},
+    "Mysuru — All Zones": {
+        "default_radius_km": 10.0,
+        "default_area": "Gokulam 3rd Stage, Mysuru",
+        "center_lat": 12.3072,
+        "center_lng": 76.6420,
+    },
+    "Central Heritage & Devaraja": {
+        "default_radius_km": 6.0,
+        "default_area": "Devaraja Mohalla, Mysuru",
+        "center_lat": 12.3102,
+        "center_lng": 76.6510,
+    },
+    "Vijayanagar & Gokulam": {
+        "default_radius_km": 8.0,
+        "default_area": "Vijayanagar 2nd Stage, Mysuru",
+        "center_lat": 12.3296,
+        "center_lng": 76.6195,
+    },
+    "Kuvempunagar & Saraswathipuram": {
+        "default_radius_km": 8.0,
+        "default_area": "Kuvempunagar, Mysuru",
+        "center_lat": 12.2928,
+        "center_lng": 76.6270,
+    },
 }
 
 # Backward-compatible alias
 CITY_PRESETS = MYSURU_ZONES
 
 VOLUNTEER_DRIVERS = [
-    {"name": "Kiran Gowda", "vehicle": "Insulated Two-Wheeler Crate", "capacity_meals": 45, "area": "Gokulam & Vijayanagar, Mysuru"},
-    {"name": "Meera Nayak", "vehicle": "Hatchback Carrier", "capacity_meals": 90, "area": "Sayyaji Rao Rd & Devaraja, Mysuru"},
-    {"name": "Arjun Urs", "vehicle": "Temperature-Safe Mini Van", "capacity_meals": 200, "area": "Kuvempunagar & Jayanagar, Mysuru"},
-    {"name": "Rohan Shetty", "vehicle": "Compact Utility Van", "capacity_meals": 150, "area": "Nazarbad & Bannimantap, Mysuru"},
+    {
+        "name": "Kiran Gowda",
+        "username": "kiran_driver",
+        "vehicle": "Insulated Two-Wheeler Crate",
+        "capacity_meals": 45,
+        "area": "Gokulam & Vijayanagar, Mysuru",
+    },
+    {
+        "name": "Meera Nayak",
+        "username": "meera_driver",
+        "vehicle": "Hatchback Carrier",
+        "capacity_meals": 90,
+        "area": "Sayyaji Rao Rd & Devaraja, Mysuru",
+    },
+    {
+        "name": "Arjun Urs",
+        "username": "arjun_driver",
+        "vehicle": "Temperature-Safe Mini Van",
+        "capacity_meals": 200,
+        "area": "Kuvempunagar & Jayanagar, Mysuru",
+    },
+    {
+        "name": "Rohan Shetty",
+        "username": "rohan_driver",
+        "vehicle": "Compact Utility Van",
+        "capacity_meals": 150,
+        "area": "Nazarbad & Bannimantap, Mysuru",
+    },
 ]
 
 
@@ -59,8 +151,115 @@ def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def resolve_mysuru_coords(location_text: str | None) -> tuple[float, float]:
+    """Resolve a Mysuru neighborhood or address string to real (latitude, longitude) coordinates."""
+    if not location_text:
+        return MYSURU_LOCATIONS["Central Mysuru"]
+
+    cleaned = location_text.strip()
+    if cleaned in MYSURU_LOCATIONS:
+        return MYSURU_LOCATIONS[cleaned]
+
+    lower = cleaned.lower()
+    # Match longest known neighborhood name first for precision
+    for loc_name in sorted(MYSURU_LOCATIONS.keys(), key=len, reverse=True):
+        base_token = loc_name.split(",")[0].strip().lower()
+        if base_token and base_token in lower:
+            return MYSURU_LOCATIONS[loc_name]
+
+    keyword_map = {
+        "gokulam": "Gokulam 3rd Stage, Mysuru",
+        "vijayanagar": "Vijayanagar 2nd Stage, Mysuru",
+        "sayyaji": "Sayyaji Rao Road, Mysuru",
+        "devaraja": "Devaraja Mohalla, Mysuru",
+        "saraswathi": "Saraswathipuram, Mysuru",
+        "nazarbad": "Nazarbad, Mysuru",
+        "kuvempu": "Kuvempunagar, Mysuru",
+        "hebbal": "Hebbal Industrial Area, Mysuru",
+        "vinoba": "Vinoba Road, Mysuru",
+        "jayanagar": "Jayanagar, Mysuru",
+        "bannimantap": "Bannimantap, Mysuru",
+        "yadavagiri": "Yadavagiri, Mysuru",
+        "jayalakshmi": "Jayalakshmipuram, Mysuru",
+    }
+    for kw, canonical in keyword_map.items():
+        if kw in lower:
+            return MYSURU_LOCATIONS[canonical]
+
+    return MYSURU_LOCATIONS["Central Mysuru"]
+
+
+def compute_mysuru_distance_km(
+    lat1: float,
+    lng1: float,
+    lat2: float,
+    lng2: float,
+) -> float:
+    """Compute road-adjusted Haversine distance (km) between two Mysuru coordinates."""
+    r_km = 6371.0
+    phi1 = math.radians(float(lat1))
+    phi2 = math.radians(float(lat2))
+    d_phi = math.radians(float(lat2) - float(lat1))
+    d_lam = math.radians(float(lng2) - float(lng1))
+
+    a = (
+        math.sin(d_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lam / 2.0) ** 2
+    )
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    road_km = r_km * c * MYSURU_ROAD_FACTOR
+    return round(max(0.3, road_km), 1)
+
+
+# =============================================================================
+# 4-ROLE LOCAL AUTHENTICATION (scrypt + constant-time verification)
+# =============================================================================
+def hash_passcode(passcode: str, salt_hex: str | None = None) -> tuple[str, str]:
+    """Hash a passcode using per-user random salt and hashlib.scrypt."""
+    salt = salt_hex or secrets.token_hex(16)
+    derived = hashlib.scrypt(
+        passcode.encode("utf-8"),
+        salt=bytes.fromhex(salt),
+        n=2**14,
+        r=8,
+        p=1,
+        dklen=32,
+    )
+    return salt, derived.hex()
+
+
+def verify_passcode(passcode: str, salt_hex: str, expected_hash: str) -> bool:
+    """Constant-time verification of a passcode against a stored scrypt hash."""
+    if not passcode or not salt_hex or not expected_hash:
+        return False
+    _, computed = hash_passcode(passcode, salt_hex=salt_hex)
+    return hmac.compare_digest(computed, expected_hash)
+
+
+def _get_admin_passcode_override() -> str | None:
+    """Read optional ADMIN_PASSCODE override from environment or Streamlit secrets."""
+    env_val = os.getenv("ADMIN_PASSCODE", "").strip()
+    if env_val and env_val != "YOUR_ADMIN_PASSCODE":
+        return env_val
+    try:
+        import streamlit as st  # type: ignore
+
+        secret_val = str(st.secrets.get("ADMIN_PASSCODE", "")).strip()
+        if secret_val and secret_val != "YOUR_ADMIN_PASSCODE":
+            return secret_val
+    except Exception:
+        pass
+    return None
+
+
+def _slugify_username(name: str, suffix: str = "ngo") -> str:
+    tokens = re.findall(r"[a-z0-9]+", name.lower())
+    base = "_".join(tokens[:2]) if tokens else "mysuru"
+    return f"{base}_{suffix}"
+
+
 def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
-    """Create the 3 core SQLite tables: ngos, listings, and offers."""
+    """Create core SQLite tables: users, ngos, listings, and offers."""
     target = _resolve_db_path(db_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -71,18 +270,33 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 DROP TABLE IF EXISTS offers;
                 DROP TABLE IF EXISTS listings;
                 DROP TABLE IF EXISTS ngos;
+                DROP TABLE IF EXISTS users;
                 """
             )
 
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'donor', 'ngo', 'driver')),
+                display_name TEXT NOT NULL,
+                entity_ref TEXT,
+                passcode_salt TEXT NOT NULL,
+                passcode_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS ngos (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE,
                 distance_km REAL NOT NULL CHECK (distance_km >= 0),
                 capacity INTEGER NOT NULL CHECK (capacity > 0),
                 has_vehicle INTEGER NOT NULL DEFAULT 1 CHECK (has_vehicle IN (0, 1)),
+                veg_only INTEGER NOT NULL DEFAULT 0 CHECK (veg_only IN (0, 1)),
                 location TEXT NOT NULL DEFAULT 'Central Mysuru',
+                latitude REAL NOT NULL DEFAULT 12.3072,
+                longitude REAL NOT NULL DEFAULT 76.6420,
                 is_verified INTEGER NOT NULL DEFAULT 1 CHECK (is_verified IN (0, 1)),
                 registration_id TEXT NOT NULL DEFAULT 'NGO-MYS-PENDING',
                 documents_note TEXT NOT NULL DEFAULT 'Trust Deed, FSSAI Permit, Pickup Contact',
@@ -94,6 +308,8 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 donor_name TEXT NOT NULL,
                 location TEXT NOT NULL DEFAULT 'Central Mysuru',
+                latitude REAL NOT NULL DEFAULT 12.3072,
+                longitude REAL NOT NULL DEFAULT 76.6420,
                 food_item TEXT NOT NULL,
                 quantity INTEGER NOT NULL CHECK (quantity >= 0),
                 is_veg INTEGER NOT NULL CHECK (is_veg IN (0, 1)),
@@ -106,6 +322,7 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 assigned_driver TEXT,
                 broadcast_mode INTEGER NOT NULL DEFAULT 0 CHECK (broadcast_mode IN (0, 1)),
                 pickup_deadline TEXT,
+                handover_pin TEXT,
                 cancel_reason TEXT
             );
 
@@ -132,6 +349,7 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 created_at TEXT NOT NULL
             );
 
+            CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
             CREATE INDEX IF NOT EXISTS idx_listings_weekday_status ON listings(weekday, status);
             CREATE INDEX IF NOT EXISTS idx_offers_listing_id ON offers(listing_id);
             CREATE INDEX IF NOT EXISTS idx_offers_ngo_id ON offers(ngo_id);
@@ -142,79 +360,375 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
 
 
 def ensure_schema_current(db_path: str | Path | None = None) -> bool:
-    """Return True if database exists and has the upgraded Mysuru + pickup accountability schema."""
+    """Return True if database exists and has the upgraded 4-role auth, Mysuru coords, veg_only & PIN schema."""
     target = _resolve_db_path(db_path)
     if not target.exists():
         return False
     try:
         with get_connection(target) as conn:
+            tables = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if not {"users", "ngos", "listings", "offers"}.issubset(tables):
+                return False
+
             ngo_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ngos)").fetchall()}
             listing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(listings)").fetchall()}
             offer_cols = {r["name"] for r in conn.execute("PRAGMA table_info(offers)").fetchall()}
             has_mysuru = (
                 conn.execute("SELECT COUNT(*) AS c FROM ngos WHERE location LIKE '%Mysuru%'").fetchone()["c"] > 0
             )
-        return (
-            {"registration_id", "documents_note", "verification_status"}.issubset(ngo_cols)
-            and {"fssai_confirmed", "assigned_driver", "broadcast_mode", "pickup_deadline", "cancel_reason"}.issubset(
-                listing_cols
+            has_users = (
+                conn.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'").fetchone()["c"] > 0
+                and conn.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'driver'").fetchone()["c"] > 0
             )
+        return (
+            {"registration_id", "documents_note", "verification_status", "latitude", "longitude", "veg_only"}.issubset(
+                ngo_cols
+            )
+            and {
+                "fssai_confirmed",
+                "assigned_driver",
+                "broadcast_mode",
+                "pickup_deadline",
+                "cancel_reason",
+                "latitude",
+                "longitude",
+                "handover_pin",
+            }.issubset(listing_cols)
             and {"is_broadcast", "cancel_reason"}.issubset(offer_cols)
             and has_mysuru
+            and has_users
         )
     except sqlite3.Error:
         return False
 
 
+def create_or_update_user(
+    username: str,
+    role: str,
+    display_name: str,
+    passcode: str,
+    entity_ref: str | None = None,
+    db_path: str | Path | None = None,
+) -> int:
+    """Create or update a salted scrypt-hashed user account."""
+    if role not in ("admin", "donor", "ngo", "driver"):
+        raise ValueError(f"Unsupported user role: {role}")
+    clean_user = username.strip().lower()
+    if not clean_user:
+        raise ValueError("Username cannot be empty.")
+    if not passcode or len(passcode) < 4:
+        raise ValueError("Passcode must be at least 4 characters.")
+
+    salt_hex, hash_hex = hash_passcode(passcode)
+    created_at = datetime.now().isoformat(timespec="seconds")
+
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO users (username, role, display_name, entity_ref, passcode_salt, passcode_hash, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(username) DO UPDATE SET
+                role = excluded.role,
+                display_name = excluded.display_name,
+                entity_ref = excluded.entity_ref,
+                passcode_salt = excluded.passcode_salt,
+                passcode_hash = excluded.passcode_hash
+            """,
+            (clean_user, role, display_name.strip(), entity_ref, salt_hex, hash_hex, created_at),
+        )
+        row = conn.execute("SELECT id FROM users WHERE username = ?", (clean_user,)).fetchone()
+        conn.commit()
+        return int(row["id"])
+
+
+def authenticate_user(
+    username: str,
+    passcode: str,
+    expected_role: str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Verify username and passcode using scrypt (or ADMIN_PASSCODE override for admin)."""
+    clean_user = (username or "").strip().lower()
+    if not clean_user or not passcode:
+        return None
+
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM users WHERE username = ?", (clean_user,)).fetchone()
+
+    if row is None:
+        return None
+    if expected_role and row["role"] != expected_role:
+        return None
+
+    if row["role"] == "admin":
+        override = _get_admin_passcode_override()
+        if override is not None:
+            if not hmac.compare_digest(passcode, override):
+                return None
+        elif not verify_passcode(passcode, row["passcode_salt"], row["passcode_hash"]):
+            return None
+    else:
+        if not verify_passcode(passcode, row["passcode_salt"], row["passcode_hash"]):
+            return None
+
+    return {
+        "id": int(row["id"]),
+        "username": str(row["username"]),
+        "role": str(row["role"]),
+        "display_name": str(row["display_name"]),
+        "entity_ref": row["entity_ref"],
+    }
+
+
+def get_demo_accounts(
+    role: str | None = None,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return non-secret account metadata for the login screen's 1-click demo autofill."""
+    query = "SELECT id, username, role, display_name, entity_ref FROM users"
+    params: list[Any] = []
+    if role:
+        query += " WHERE role = ?"
+        params.append(role)
+    query += " ORDER BY id ASC"
+
+    with get_connection(db_path) as conn:
+        rows = [dict(r) for r in conn.execute(query, params).fetchall()]
+        ngo_status_map = {
+            str(r["id"]): str(r["verification_status"])
+            for r in conn.execute("SELECT id, verification_status FROM ngos").fetchall()
+        }
+
+    for item in rows:
+        if item["role"] == "ngo" and item.get("entity_ref") in ngo_status_map:
+            item["verification_status"] = ngo_status_map[str(item["entity_ref"])]
+    return rows
+
+
+# =============================================================================
+# NGO MANAGEMENT (FULL CRUD + VERIFICATION + DIETARY POLICY + MYSURU COORDS)
+# =============================================================================
 def add_ngo(
     name: str,
-    distance_km: float,
-    capacity: int,
+    distance_km: float | None = None,
+    capacity: int = 100,
     has_vehicle: bool = True,
     location: str = "Central Mysuru",
     is_verified: bool = True,
     registration_id: str = "NGO-MYS-000",
     documents_note: str = "Trust Deed, FSSAI Handler Permit, Pickup Contact",
     verification_status: str | None = None,
+    veg_only: bool = False,
+    latitude: float | None = None,
+    longitude: float | None = None,
     db_path: str | Path | None = None,
 ) -> int:
-    """Insert or update an NGO profile and return its ID."""
+    """Insert or update an NGO profile with Mysuru coordinates & dietary policy, returning its ID."""
     resolved_status = verification_status or ("verified" if is_verified else "pending")
     verified_flag = 1 if resolved_status == "verified" else 0
+    lat, lng = (
+        (float(latitude), float(longitude))
+        if (latitude is not None and longitude is not None)
+        else resolve_mysuru_coords(location)
+    )
+    center_lat, center_lng = MYSURU_LOCATIONS["Mysuru — All Zones"]
+    resolved_dist = (
+        float(distance_km)
+        if distance_km is not None
+        else compute_mysuru_distance_km(center_lat, center_lng, lat, lng)
+    )
 
     with get_connection(db_path) as conn:
         conn.execute(
             """
             INSERT INTO ngos (
-                name, distance_km, capacity, has_vehicle, location,
-                is_verified, registration_id, documents_note, verification_status
+                name, distance_km, capacity, has_vehicle, veg_only, location,
+                latitude, longitude, is_verified, registration_id, documents_note, verification_status
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 distance_km = excluded.distance_km,
                 capacity = excluded.capacity,
                 has_vehicle = excluded.has_vehicle,
+                veg_only = excluded.veg_only,
                 location = excluded.location,
+                latitude = excluded.latitude,
+                longitude = excluded.longitude,
                 is_verified = excluded.is_verified,
                 registration_id = excluded.registration_id,
                 documents_note = excluded.documents_note,
                 verification_status = excluded.verification_status
             """,
             (
-                name,
-                float(distance_km),
+                name.strip(),
+                resolved_dist,
                 int(capacity),
                 1 if has_vehicle else 0,
-                location,
+                1 if veg_only else 0,
+                location.strip(),
+                lat,
+                lng,
                 verified_flag,
-                registration_id,
-                documents_note,
+                registration_id.strip(),
+                documents_note.strip(),
                 resolved_status,
             ),
         )
-        row = conn.execute("SELECT id FROM ngos WHERE name = ?", (name,)).fetchone()
+        row = conn.execute("SELECT id FROM ngos WHERE name = ?", (name.strip(),)).fetchone()
         conn.commit()
         return int(row["id"])
+
+
+def create_ngo_with_account(
+    name: str,
+    location: str,
+    capacity: int,
+    has_vehicle: bool = True,
+    veg_only: bool = False,
+    registration_id: str = "NGO-MYS-NEW",
+    documents_note: str = "Verified by Admin",
+    verification_status: str = "verified",
+    account_passcode: str = "ngo123",
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Admin helper: create a new Mysuru NGO profile and provision its NGO Portal login account."""
+    if not name or not name.strip():
+        raise ValueError("NGO name is required.")
+    if int(capacity) <= 0:
+        raise ValueError("NGO capacity must be greater than zero.")
+
+    lat, lng = resolve_mysuru_coords(location)
+    ngo_id = add_ngo(
+        name=name.strip(),
+        distance_km=None,
+        capacity=int(capacity),
+        has_vehicle=has_vehicle,
+        location=location.strip(),
+        is_verified=(verification_status == "verified"),
+        registration_id=registration_id.strip() or f"NGO-MYS-{secrets.randbelow(8999) + 1000}",
+        documents_note=documents_note.strip() or "Admin onboarded",
+        verification_status=verification_status,
+        veg_only=veg_only,
+        latitude=lat,
+        longitude=lng,
+        db_path=db_path,
+    )
+
+    base_username = _slugify_username(name.strip(), suffix="ngo")
+    username = base_username
+    with get_connection(db_path) as conn:
+        existing = conn.execute("SELECT id, entity_ref FROM users WHERE username = ?", (username,)).fetchone()
+        if existing is not None and str(existing["entity_ref"]) != str(ngo_id):
+            username = f"{base_username}_{ngo_id}"
+
+    create_or_update_user(
+        username=username,
+        role="ngo",
+        display_name=name.strip(),
+        passcode=account_passcode,
+        entity_ref=str(ngo_id),
+        db_path=db_path,
+    )
+    return {
+        "ngo_id": ngo_id,
+        "name": name.strip(),
+        "username": username,
+        "latitude": lat,
+        "longitude": lng,
+        "verification_status": verification_status,
+    }
+
+
+def update_ngo_profile(
+    ngo_id: int,
+    name: str | None = None,
+    location: str | None = None,
+    capacity: int | None = None,
+    has_vehicle: bool | None = None,
+    veg_only: bool | None = None,
+    registration_id: str | None = None,
+    documents_note: str | None = None,
+    verification_status: str | None = None,
+    distance_km: float | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Admin CRUD action: edit an existing Mysuru NGO's details, coordinates, dietary policy, or status."""
+    with get_connection(db_path) as conn:
+        existing = conn.execute("SELECT * FROM ngos WHERE id = ?", (int(ngo_id),)).fetchone()
+        if existing is None:
+            raise ValueError(f"NGO {ngo_id} not found.")
+
+        new_name = name.strip() if name is not None and name.strip() else str(existing["name"])
+        new_loc = location.strip() if location is not None and location.strip() else str(existing["location"])
+        new_cap = int(capacity) if capacity is not None else int(existing["capacity"])
+        if new_cap <= 0:
+            raise ValueError("Capacity must be greater than zero.")
+        new_veh = (1 if has_vehicle else 0) if has_vehicle is not None else int(existing["has_vehicle"])
+        new_veg_only = (1 if veg_only else 0) if veg_only is not None else int(existing["veg_only"])
+        new_reg = (
+            registration_id.strip()
+            if registration_id is not None and registration_id.strip()
+            else str(existing["registration_id"])
+        )
+        new_docs = (
+            documents_note.strip()
+            if documents_note is not None
+            else str(existing["documents_note"])
+        )
+
+        new_status = verification_status or str(existing["verification_status"])
+        if new_status not in ("verified", "pending", "suspended"):
+            raise ValueError(f"Unsupported verification status: {new_status}")
+        new_verified = 1 if new_status == "verified" else 0
+
+        if location is not None and new_loc != str(existing["location"]):
+            new_lat, new_lng = resolve_mysuru_coords(new_loc)
+            center_lat, center_lng = MYSURU_LOCATIONS["Mysuru — All Zones"]
+            new_dist = (
+                float(distance_km)
+                if distance_km is not None
+                else compute_mysuru_distance_km(center_lat, center_lng, new_lat, new_lng)
+            )
+        else:
+            new_lat = float(existing["latitude"])
+            new_lng = float(existing["longitude"])
+            new_dist = float(distance_km) if distance_km is not None else float(existing["distance_km"])
+
+        conn.execute(
+            """
+            UPDATE ngos
+            SET name = ?, distance_km = ?, capacity = ?, has_vehicle = ?, veg_only = ?,
+                location = ?, latitude = ?, longitude = ?, is_verified = ?,
+                registration_id = ?, documents_note = ?, verification_status = ?
+            WHERE id = ?
+            """,
+            (
+                new_name,
+                new_dist,
+                new_cap,
+                new_veh,
+                new_veg_only,
+                new_loc,
+                new_lat,
+                new_lng,
+                new_verified,
+                new_reg,
+                new_docs,
+                new_status,
+                int(ngo_id),
+            ),
+        )
+        # Keep linked NGO login account display name synchronized
+        conn.execute(
+            "UPDATE users SET display_name = ? WHERE role = 'ngo' AND entity_ref = ?",
+            (new_name, str(int(ngo_id))),
+        )
+        updated = dict(conn.execute("SELECT * FROM ngos WHERE id = ?", (int(ngo_id),)).fetchone())
+        conn.commit()
+    return updated
 
 
 def get_ngos(
@@ -268,6 +782,9 @@ def set_ngo_verified(
     )
 
 
+# =============================================================================
+# FOOD SAFETY GATE & LISTINGS
+# =============================================================================
 def is_listing_safe(
     cooked_at: datetime | str,
     safe_until: datetime | str,
@@ -298,10 +815,12 @@ def create_listing(
     cooked_at: datetime | str | None = None,
     safe_hours: float = 4.0,
     fssai_confirmed: bool = True,
+    latitude: float | None = None,
+    longitude: float | None = None,
     now: datetime | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Validate safety window and FSSAI attestation, then create a surplus food listing."""
+    """Validate safety window and FSSAI attestation, resolve Mysuru coordinates, then create listing."""
     if quantity <= 0:
         raise ValueError("Surplus listing quantity must be greater than zero.")
 
@@ -313,6 +832,11 @@ def create_listing(
     )
     safe_dt = cooked_dt + timedelta(hours=float(safe_hours))
     resolved_weekday = weekday or cooked_dt.strftime("%A")
+    lat, lng = (
+        (float(latitude), float(longitude))
+        if (latitude is not None and longitude is not None)
+        else resolve_mysuru_coords(location)
+    )
 
     safe, reason = is_listing_safe(cooked_dt, safe_dt, now=current)
     if safe and not fssai_confirmed:
@@ -324,14 +848,16 @@ def create_listing(
         cursor = conn.execute(
             """
             INSERT INTO listings (
-                donor_name, location, food_item, quantity, is_veg,
+                donor_name, location, latitude, longitude, food_item, quantity, is_veg,
                 weekday, cooked_at, safe_until, status, fssai_confirmed, broadcast_mode
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
             (
                 donor_name,
                 location,
+                lat,
+                lng,
                 food_item,
                 int(quantity),
                 1 if is_veg else 0,
@@ -351,6 +877,8 @@ def create_listing(
         "status": status,
         "reason": reason,
         "weekday": resolved_weekday,
+        "latitude": lat,
+        "longitude": lng,
         "safe_until": safe_dt.isoformat(timespec="seconds"),
         "cooked_at": cooked_dt.isoformat(timespec="seconds"),
     }
@@ -390,6 +918,8 @@ def get_donations_audit_log(
                 l.id,
                 l.donor_name,
                 l.location,
+                l.latitude,
+                l.longitude,
                 l.food_item,
                 l.quantity,
                 l.is_veg,
@@ -400,6 +930,7 @@ def get_donations_audit_log(
                 l.assigned_driver,
                 l.broadcast_mode,
                 l.pickup_deadline,
+                l.handover_pin,
                 l.cancel_reason,
                 acc.ngo_name AS claimed_by_ngo,
                 acc.reply_minutes AS claim_reply_minutes,
@@ -439,11 +970,16 @@ def get_offer_history(db_path: str | Path | None = None) -> list[dict[str, Any]]
                 o.ngo_id,
                 n.name AS ngo_name,
                 n.distance_km,
+                n.latitude AS ngo_lat,
+                n.longitude AS ngo_lng,
                 n.capacity,
                 n.has_vehicle,
+                n.veg_only,
                 n.is_verified,
                 l.donor_name,
                 l.location AS donor_location,
+                l.latitude AS donor_lat,
+                l.longitude AS donor_lng,
                 l.food_item,
                 l.quantity,
                 l.is_veg,
@@ -469,6 +1005,10 @@ def get_offer_history(db_path: str | Path | None = None) -> list[dict[str, Any]]
         cooked_dt = datetime.fromisoformat(item["cooked_at"])
         item["hour_of_day"] = cooked_dt.hour
         item["accepted"] = 1 if item["offer_status"] == "accepted" else 0
+        if item.get("donor_lat") is not None and item.get("ngo_lat") is not None:
+            item["distance_km"] = compute_mysuru_distance_km(
+                item["donor_lat"], item["donor_lng"], item["ngo_lat"], item["ngo_lng"]
+            )
         results.append(item)
     return results
 
@@ -484,7 +1024,10 @@ def get_ngo_stats(db_path: str | Path | None = None) -> list[dict[str, Any]]:
                 n.distance_km,
                 n.capacity,
                 n.has_vehicle,
+                n.veg_only,
                 n.location,
+                n.latitude,
+                n.longitude,
                 n.is_verified,
                 n.registration_id,
                 n.documents_note,
@@ -537,9 +1080,12 @@ def rank_ngos_for_listing(
     exclude_ngo_ids: set[int] | None = None,
     require_verified: bool = True,
     max_distance_km: float | None = None,
+    is_veg: bool = True,
+    donor_lat: float | None = None,
+    donor_lng: float | None = None,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank eligible NGOs by reliability, smoothed waiting penalty, distance, radius, and vehicle readiness."""
+    """Rank eligible NGOs by reliability, smoothed waiting penalty, dynamic Mysuru distance, dietary match, and vehicle."""
     excluded = exclude_ngo_ids or set()
     stats = get_ngo_stats(db_path=db_path)
     ranked: list[dict[str, Any]] = []
@@ -551,12 +1097,24 @@ def rank_ngos_for_listing(
             continue
         if int(ngo["capacity"]) < int(quantity):
             continue
-        if max_distance_km is not None and float(ngo["distance_km"]) > float(max_distance_km):
+        if (not is_veg) and bool(ngo.get("veg_only")):
+            continue
+
+        if (
+            donor_lat is not None
+            and donor_lng is not None
+            and ngo.get("latitude") is not None
+            and ngo.get("longitude") is not None
+        ):
+            dist = compute_mysuru_distance_km(donor_lat, donor_lng, ngo["latitude"], ngo["longitude"])
+        else:
+            dist = float(ngo["distance_km"])
+
+        if max_distance_km is not None and dist > float(max_distance_km):
             continue
 
         acc = float(ngo["smoothed_acceptance_rate"])
         wait_min = float(ngo["avg_reply_minutes"])
-        dist = float(ngo["distance_km"])
         vehicle_bonus = 0.05 if ngo["has_vehicle"] else -0.05
 
         waiting_penalty = (wait_min / 15.0) * 0.25
@@ -564,15 +1122,18 @@ def rank_ngos_for_listing(
         score = acc + vehicle_bonus - waiting_penalty - distance_penalty
 
         vehicle_note = "has pickup vehicle" if ngo["has_vehicle"] else "needs volunteer driver"
+        diet_note = "Veg-Only policy" if ngo.get("veg_only") else "Veg & Non-Veg"
         explanation = (
             f"{ngo['name']} ({dist:.1f} km): {acc * 100:.0f}% smoothed acceptance "
             f"({ngo['accepted_count']}/{ngo['total_decided']} offers), "
-            f"avg reply {wait_min:.1f} min, {vehicle_note}."
+            f"avg reply {wait_min:.1f} min, {vehicle_note}, {diet_note}."
         )
 
         ranked.append(
             {
                 **ngo,
+                "hub_distance_km": float(ngo["distance_km"]),
+                "distance_km": dist,
                 "score": round(score, 4),
                 "predicted_acceptance_pct": round(acc * 100.0, 1),
                 "explanation": explanation,
@@ -624,19 +1185,27 @@ def create_priority_offer(
             quantity=int(listing["quantity"]),
             exclude_ngo_ids=asked_ids,
             max_distance_km=max_distance_km,
+            is_veg=bool(listing["is_veg"]),
+            donor_lat=listing["latitude"],
+            donor_lng=listing["longitude"],
             db_path=db_path,
         )
         if not candidates:
-            return {"created": False, "reason": "No remaining eligible NGOs with sufficient capacity in radius."}
+            return {
+                "created": False,
+                "reason": "No remaining eligible verified NGOs matching dietary policy and capacity in radius.",
+            }
         chosen = candidates[0]
         target_ngo_id = int(chosen["ngo_id"])
         target_ngo_name = str(chosen["name"])
     else:
         target_ngo_id = int(ngo_id)
         with get_connection(db_path) as conn:
-            ngo_row = conn.execute("SELECT name FROM ngos WHERE id = ?", (target_ngo_id,)).fetchone()
+            ngo_row = conn.execute("SELECT name, veg_only FROM ngos WHERE id = ?", (target_ngo_id,)).fetchone()
             if ngo_row is None:
                 raise ValueError(f"NGO {target_ngo_id} not found.")
+            if not bool(listing["is_veg"]) and bool(ngo_row["veg_only"]):
+                raise ValueError(f"{ngo_row['name']} is Vegetarian-Only and cannot accept Non-Veg batches.")
             target_ngo_name = str(ngo_row["name"])
 
     with get_connection(db_path) as conn:
@@ -703,13 +1272,16 @@ def broadcast_to_remaining_ngos(
         quantity=int(listing["quantity"]),
         exclude_ngo_ids=asked_ids,
         max_distance_km=max_distance_km,
+        is_veg=bool(listing["is_veg"]),
+        donor_lat=listing["latitude"],
+        donor_lng=listing["longitude"],
         db_path=db_path,
     )
     if not candidates:
         return {
             "broadcasted": False,
             "ngo_names": [],
-            "reason": "No remaining eligible verified NGOs within the configured distance radius.",
+            "reason": "No remaining eligible verified NGOs matching dietary policy within the active distance radius.",
         }
 
     created_offers: list[dict[str, Any]] = []
@@ -752,8 +1324,8 @@ def respond_to_offer(
 ) -> dict[str, Any]:
     """Record an NGO accepting, declining, or ignoring a pending offer.
 
-    When accepted, assigns a pickup_deadline = min(now + pickup_window_minutes, safe_until)
-    so no-shows are automatically caught and reassigned before food spoils.
+    When accepted, sets pickup_deadline = min(now + pickup_window_minutes, safe_until)
+    and generates a fresh 4-digit Handover PIN for physical pickup verification.
     """
     current = now or datetime.now()
     with get_connection(db_path) as conn:
@@ -777,15 +1349,21 @@ def respond_to_offer(
 
         listing_status = "open"
         pickup_deadline_iso: str | None = None
+        handover_pin: str | None = None
         if is_accepted:
             safe_dt = datetime.fromisoformat(listing["safe_until"])
             target_deadline = current + timedelta(minutes=int(pickup_window_minutes))
             effective_deadline = min(target_deadline, safe_dt)
             pickup_deadline_iso = effective_deadline.isoformat(timespec="seconds")
+            handover_pin = f"{secrets.randbelow(9000) + 1000}"
 
             conn.execute(
-                "UPDATE listings SET status = 'claimed', pickup_deadline = ?, cancel_reason = NULL WHERE id = ?",
-                (pickup_deadline_iso, offer["listing_id"]),
+                """
+                UPDATE listings
+                SET status = 'claimed', pickup_deadline = ?, handover_pin = ?, cancel_reason = NULL
+                WHERE id = ?
+                """,
+                (pickup_deadline_iso, handover_pin, offer["listing_id"]),
             )
             conn.execute(
                 "UPDATE offers SET status = 'expired' WHERE listing_id = ? AND id != ? AND status = 'pending'",
@@ -803,6 +1381,7 @@ def respond_to_offer(
         "listing_status": listing_status,
         "reply_minutes": float(reply_minutes),
         "pickup_deadline": pickup_deadline_iso,
+        "handover_pin": handover_pin,
     }
 
 
@@ -817,9 +1396,8 @@ def handle_claimed_pickup_failure(
 ) -> dict[str, Any]:
     """Handle NGO cancellation after accepting or a missed 30-min pickup deadline (no-show).
 
-    Penalizes the failing NGO in offer history/ML stats, clears pickup assignment, re-runs
-    the food-safety window check, and immediately alerts the next ranked eligible NGO
-    (or opens Broadcast-to-All if priority rounds are exhausted).
+    Penalizes the failing NGO in offer history/ML stats, invalidates the old Handover PIN,
+    releases any assigned volunteer driver, re-checks safety, and immediately alerts the next NGO.
     """
     if outcome not in ("ngo_cancelled", "no_show"):
         raise ValueError(f"Unsupported claimed pickup failure outcome: {outcome}")
@@ -878,7 +1456,12 @@ def handle_claimed_pickup_failure(
         safe, safety_msg = is_listing_safe(listing["cooked_at"], listing["safe_until"], now=current)
         if not safe:
             conn.execute(
-                "UPDATE listings SET status = 'expired', pickup_deadline = NULL, assigned_driver = NULL, cancel_reason = ? WHERE id = ?",
+                """
+                UPDATE listings
+                SET status = 'expired', pickup_deadline = NULL, assigned_driver = NULL,
+                    handover_pin = NULL, cancel_reason = ?
+                WHERE id = ?
+                """,
                 (f"{prev_ngo_name} ({outcome.replace('_', ' ')}): {resolved_reason} | {safety_msg}", listing_id),
             )
             conn.commit()
@@ -893,9 +1476,12 @@ def handle_claimed_pickup_failure(
                 "reason": f"{prev_ngo_name} marked {outcome.replace('_', ' ')}. {safety_msg}",
             }
 
-        # Reopen listing safely and check whether to send next priority offer or Broadcast-to-All
         conn.execute(
-            "UPDATE listings SET status = 'open', pickup_deadline = NULL, assigned_driver = NULL WHERE id = ?",
+            """
+            UPDATE listings
+            SET status = 'open', pickup_deadline = NULL, assigned_driver = NULL, handover_pin = NULL
+            WHERE id = ?
+            """,
             (listing_id,),
         )
         decided_priority_count = int(
@@ -1050,7 +1636,8 @@ def rescind_listing_by_donor(
         conn.execute(
             """
             UPDATE listings
-            SET status = 'cancelled', pickup_deadline = NULL, assigned_driver = NULL, cancel_reason = ?
+            SET status = 'cancelled', pickup_deadline = NULL, assigned_driver = NULL,
+                handover_pin = NULL, cancel_reason = ?
             WHERE id = ?
             """,
             (cleaned_reason, listing_id),
@@ -1086,7 +1673,7 @@ def escalate_offer(
 
         safe, reason = is_listing_safe(listing["cooked_at"], listing["safe_until"], now=current)
         if not safe:
-            conn.execute("UPDATE listings SET status = 'expired' WHERE id = ?", (listing_id,))
+            conn.execute("UPDATE listings SET status = 'expired', handover_pin = NULL WHERE id = ?", (listing_id,))
             conn.execute(
                 "UPDATE offers SET status = 'expired' WHERE listing_id = ? AND status = 'pending'",
                 (listing_id,),
@@ -1112,7 +1699,6 @@ def escalate_offer(
             ).fetchone()["cnt"]
         )
 
-    # After configured priority rounds (default 2: top NGO -> next NGO), broadcast to all remaining eligible NGOs
     if decided_priority_count >= int(priority_rounds):
         bcast = broadcast_to_remaining_ngos(
             listing_id=listing_id,
@@ -1155,18 +1741,32 @@ def escalate_offer(
 def mark_delivered(
     listing_id: int,
     assigned_driver: str | None = None,
+    handover_pin: str | None = None,
+    require_pin: bool = False,
     db_path: str | Path | None = None,
 ) -> None:
-    """Mark a claimed listing as delivered and record transport driver in the delivery log."""
+    """Mark a claimed listing as delivered after optional/required 4-digit Handover PIN verification."""
     with get_connection(db_path) as conn:
+        listing = conn.execute("SELECT * FROM listings WHERE id = ?", (int(listing_id),)).fetchone()
+        if listing is None:
+            raise ValueError(f"Listing {listing_id} not found.")
+
+        expected_pin = listing["handover_pin"]
+        if (require_pin or handover_pin is not None) and expected_pin:
+            entered = str(handover_pin or "").strip()
+            if not entered or not hmac.compare_digest(entered, str(expected_pin)):
+                raise ValueError(
+                    "Invalid 4-digit Pickup Handover PIN. Verify the batch PIN with the arriving NGO or volunteer driver."
+                )
+
         if assigned_driver is not None:
             conn.execute(
-                "UPDATE listings SET status = 'delivered', assigned_driver = ? WHERE id = ?",
+                "UPDATE listings SET status = 'delivered', assigned_driver = ?, handover_pin = NULL WHERE id = ?",
                 (assigned_driver, int(listing_id)),
             )
         else:
             conn.execute(
-                "UPDATE listings SET status = 'delivered' WHERE id = ?",
+                "UPDATE listings SET status = 'delivered', handover_pin = NULL WHERE id = ?",
                 (int(listing_id),),
             )
         conn.commit()
@@ -1189,7 +1789,7 @@ def expire_stale_listings(
 
         placeholders = ",".join("?" for _ in stale_ids)
         conn.execute(
-            f"UPDATE listings SET status = 'expired' WHERE id IN ({placeholders})",
+            f"UPDATE listings SET status = 'expired', handover_pin = NULL WHERE id IN ({placeholders})",
             stale_ids,
         )
         conn.execute(
@@ -1200,6 +1800,229 @@ def expire_stale_listings(
     return len(stale_ids)
 
 
+# =============================================================================
+# VOLUNTEER DRIVER CAPACITY & BUSY-STATUS TRACKING
+# =============================================================================
+def get_volunteer_driver_statuses(
+    quantity: int | None = None,
+    exclude_listing_id: int | None = None,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return Mysuru volunteer fleet with live Busy/Available status and meal-capacity eligibility."""
+    with get_connection(db_path) as conn:
+        active_claimed = conn.execute(
+            """
+            SELECT id, donor_name, food_item, quantity, assigned_driver
+            FROM listings
+            WHERE status = 'claimed' AND assigned_driver IS NOT NULL AND assigned_driver != ''
+            """
+        ).fetchall()
+
+    results: list[dict[str, Any]] = []
+    for drv in VOLUNTEER_DRIVERS:
+        busy_listing_id: int | None = None
+        busy_summary = ""
+        for row in active_claimed:
+            if exclude_listing_id is not None and int(row["id"]) == int(exclude_listing_id):
+                continue
+            if drv["name"].lower() in str(row["assigned_driver"]).lower():
+                busy_listing_id = int(row["id"])
+                busy_summary = f"Batch #{row['id']} ({row['food_item']})"
+                break
+
+        is_busy = busy_listing_id is not None
+        capacity_ok = True if quantity is None else int(drv["capacity_meals"]) >= int(quantity)
+        if is_busy:
+            status_label = f"On Active Pickup (#{busy_listing_id})"
+        elif not capacity_ok:
+            status_label = f"Over Capacity (Max {drv['capacity_meals']} meals)"
+        else:
+            status_label = "Available"
+
+        results.append(
+            {
+                **drv,
+                "is_busy": is_busy,
+                "active_listing_id": busy_listing_id,
+                "busy_summary": busy_summary,
+                "capacity_ok": capacity_ok,
+                "eligible": (not is_busy) and capacity_ok,
+                "status_label": status_label,
+                "option_label": f"{drv['name']} — {drv['vehicle']} (Cap {drv['capacity_meals']} · {drv['area']})",
+            }
+        )
+    return results
+
+
+def assign_pickup_driver(
+    listing_id: int,
+    driver_name: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Assign a volunteer driver to a claimed listing after enforcing vehicle capacity and non-busy lock."""
+    with get_connection(db_path) as conn:
+        listing = conn.execute("SELECT * FROM listings WHERE id = ?", (int(listing_id),)).fetchone()
+        if listing is None:
+            raise ValueError(f"Listing #{listing_id} not found.")
+        if listing["status"] != "claimed":
+            raise ValueError(f"Listing #{listing_id} is '{listing['status']}' and cannot be assigned to a driver.")
+
+    statuses = get_volunteer_driver_statuses(
+        quantity=int(listing["quantity"]),
+        exclude_listing_id=int(listing_id),
+        db_path=db_path,
+    )
+    driver = next((d for d in statuses if d["name"].lower() == driver_name.strip().lower()), None)
+    if driver is None:
+        raise ValueError(f"Volunteer driver '{driver_name}' not found in Mysuru fleet.")
+    if driver["is_busy"]:
+        raise ValueError(
+            f"{driver['name']} is already on an active pickup (Batch #{driver['active_listing_id']}). Complete or release it first."
+        )
+    if not driver["capacity_ok"]:
+        raise ValueError(
+            f"{driver['name']}'s {driver['vehicle']} holds max {driver['capacity_meals']} meals, "
+            f"which is smaller than this {listing['quantity']}-meal batch."
+        )
+
+    assigned_label = f"{driver['name']} — {driver['vehicle']} ({driver['area']})"
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE listings SET assigned_driver = ? WHERE id = ?",
+            (assigned_label, int(listing_id)),
+        )
+        conn.commit()
+
+    return {
+        "assigned": True,
+        "listing_id": int(listing_id),
+        "driver_name": driver["name"],
+        "assigned_driver": assigned_label,
+    }
+
+
+def release_pickup_driver(
+    listing_id: int,
+    driver_name: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Release a volunteer driver from a claimed pickup so another capacity-matched driver can accept it."""
+    with get_connection(db_path) as conn:
+        listing = conn.execute("SELECT * FROM listings WHERE id = ?", (int(listing_id),)).fetchone()
+        if listing is None:
+            raise ValueError(f"Listing #{listing_id} not found.")
+        if listing["status"] != "claimed":
+            raise ValueError(f"Listing #{listing_id} is no longer active.")
+        if not listing["assigned_driver"] or driver_name.lower() not in str(listing["assigned_driver"]).lower():
+            raise ValueError(f"{driver_name} is not currently assigned to Batch #{listing_id}.")
+        conn.execute("UPDATE listings SET assigned_driver = NULL WHERE id = ?", (int(listing_id),))
+        conn.commit()
+    return {"released": True, "listing_id": int(listing_id), "driver_name": driver_name}
+
+
+def get_driver_portal_data(
+    driver_name: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return Volunteer Driver Portal state: active pickup, capacity-filtered available pickups, and history."""
+    statuses = get_volunteer_driver_statuses(db_path=db_path)
+    driver = next((d for d in statuses if d["name"].lower() == driver_name.strip().lower()), None)
+    if driver is None:
+        raise ValueError(f"Volunteer driver '{driver_name}' not found.")
+
+    with get_connection(db_path) as conn:
+        claimed_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    l.id AS listing_id,
+                    l.donor_name,
+                    l.location AS donor_location,
+                    l.latitude AS donor_lat,
+                    l.longitude AS donor_lng,
+                    l.food_item,
+                    l.quantity,
+                    l.is_veg,
+                    l.cooked_at,
+                    l.safe_until,
+                    l.pickup_deadline,
+                    l.handover_pin,
+                    l.assigned_driver,
+                    n.id AS ngo_id,
+                    n.name AS ngo_name,
+                    n.location AS ngo_location,
+                    n.latitude AS ngo_lat,
+                    n.longitude AS ngo_lng,
+                    n.has_vehicle AS ngo_has_vehicle
+                FROM listings l
+                JOIN offers o ON o.listing_id = l.id AND o.status = 'accepted'
+                JOIN ngos n ON n.id = o.ngo_id
+                WHERE l.status = 'claimed'
+                ORDER BY l.pickup_deadline ASC, l.id DESC
+                """
+            ).fetchall()
+        ]
+
+        completed_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    l.id AS listing_id,
+                    l.donor_name,
+                    l.location AS donor_location,
+                    l.food_item,
+                    l.quantity,
+                    l.is_veg,
+                    l.cooked_at,
+                    l.assigned_driver,
+                    n.name AS ngo_name,
+                    n.location AS ngo_location
+                FROM listings l
+                LEFT JOIN offers o ON o.listing_id = l.id AND o.status = 'accepted'
+                LEFT JOIN ngos n ON n.id = o.ngo_id
+                WHERE l.status = 'delivered'
+                  AND LOWER(COALESCE(l.assigned_driver, '')) LIKE ?
+                ORDER BY l.cooked_at DESC, l.id DESC
+                LIMIT 30
+                """,
+                (f"%{driver['name'].lower()}%",),
+            ).fetchall()
+        ]
+
+    active_pickup: dict[str, Any] | None = None
+    available_pickups: list[dict[str, Any]] = []
+    oversized_available_count = 0
+
+    for item in claimed_rows:
+        item["distance_km"] = compute_mysuru_distance_km(
+            item["donor_lat"], item["donor_lng"], item["ngo_lat"], item["ngo_lng"]
+        )
+        assigned = str(item.get("assigned_driver") or "").strip()
+        if assigned and driver["name"].lower() in assigned.lower():
+            active_pickup = item
+        elif not assigned:
+            if int(item["quantity"]) <= int(driver["capacity_meals"]):
+                available_pickups.append(item)
+            else:
+                oversized_available_count += 1
+
+    total_meals = sum(int(r["quantity"]) for r in completed_rows)
+    return {
+        "driver": driver,
+        "active_pickup": active_pickup,
+        "available_pickups": available_pickups,
+        "oversized_available_count": oversized_available_count,
+        "completed_deliveries": completed_rows,
+        "total_trips": len(completed_rows),
+        "total_meals_transported": total_meals,
+    }
+
+
+# =============================================================================
+# FORECASTING, IMPACT, FEED, PORTAL SUMMARIES & MAP OVERLAY DATA
+# =============================================================================
 def get_weekday_surplus_average(
     weekday: str,
     db_path: str | Path | None = None,
@@ -1243,7 +2066,7 @@ def get_weekday_surplus_average(
 
 
 def get_impact_summary(db_path: str | Path | None = None) -> dict[str, Any]:
-    """Aggregate Slide 8 KPIs: meals delivered, kg rescued, CO2e avoided, avg time to claim, and share collected before expiry."""
+    """Aggregate Slide 8 KPIs: meals delivered, kg rescued, CO2e avoided, avg time to claim, and share before expiry."""
     with get_connection(db_path) as conn:
         row = conn.execute(
             """
@@ -1255,7 +2078,6 @@ def get_impact_summary(db_path: str | Path | None = None) -> dict[str, Any]:
             """
         ).fetchone()
 
-        # Total time to claim per accepted listing = prior escalation waits (15m * (rank - 1)) + accepted reply time
         claim_row = conn.execute(
             """
             SELECT
@@ -1427,7 +2249,7 @@ def get_donor_summary(
     donor_name: str,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Return Donor Portal KPIs, active open/claimed dispatches, and audit history for one kitchen."""
+    """Return Donor Portal KPIs, active open/claimed dispatches (with Haversine km & PIN), and audit history."""
     all_audit = get_donations_audit_log(db_path=db_path)
     donor_records = [row for row in all_audit if row["donor_name"] == donor_name]
 
@@ -1454,7 +2276,8 @@ def get_donor_summary(
                 dict(o)
                 for o in conn.execute(
                     """
-                    SELECT o.*, n.name AS ngo_name, n.has_vehicle, n.distance_km, n.location AS ngo_location
+                    SELECT o.*, n.name AS ngo_name, n.has_vehicle, n.distance_km,
+                           n.location AS ngo_location, n.latitude AS ngo_lat, n.longitude AS ngo_lng
                     FROM offers o
                     JOIN ngos n ON n.id = o.ngo_id
                     WHERE o.listing_id = ?
@@ -1463,6 +2286,10 @@ def get_donor_summary(
                     (item["id"],),
                 ).fetchall()
             ]
+            for o in offer_rows:
+                o["distance_km"] = compute_mysuru_distance_km(
+                    item["latitude"], item["longitude"], o["ngo_lat"], o["ngo_lng"]
+                )
             item["offers"] = offer_rows
             item["pending_priority"] = next(
                 (o for o in offer_rows if o["status"] == "pending" and not o["is_broadcast"]),
@@ -1490,11 +2317,14 @@ def get_ngo_portal_data(
     ngo_id: int,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Return NGO Portal profile, incoming Priority & Broadcast offers, claimed pickups, and personal metrics."""
+    """Return NGO Portal profile, incoming offers with live km, claimed pickups with PIN, and personal metrics."""
     stats_list = get_ngo_stats(db_path=db_path)
     ngo_profile = next((s for s in stats_list if int(s["ngo_id"]) == int(ngo_id)), None)
     if ngo_profile is None:
         raise ValueError(f"NGO {ngo_id} not found.")
+
+    ngo_lat = float(ngo_profile["latitude"])
+    ngo_lng = float(ngo_profile["longitude"])
 
     with get_connection(db_path) as conn:
         incoming_rows = [
@@ -1510,6 +2340,8 @@ def get_ngo_portal_data(
                     o.created_at AS offer_created_at,
                     l.donor_name,
                     l.location AS donor_location,
+                    l.latitude AS donor_lat,
+                    l.longitude AS donor_lng,
                     l.food_item,
                     l.quantity,
                     l.is_veg,
@@ -1539,12 +2371,15 @@ def get_ngo_portal_data(
                     o.created_at AS offer_created_at,
                     l.donor_name,
                     l.location AS donor_location,
+                    l.latitude AS donor_lat,
+                    l.longitude AS donor_lng,
                     l.food_item,
                     l.quantity,
                     l.is_veg,
                     l.cooked_at,
                     l.safe_until,
                     l.pickup_deadline,
+                    l.handover_pin,
                     l.assigned_driver
                 FROM offers o
                 JOIN listings l ON l.id = o.listing_id
@@ -1599,6 +2434,11 @@ def get_ngo_portal_data(
             ).fetchall()
         ]
 
+    for row in incoming_rows:
+        row["distance_km"] = compute_mysuru_distance_km(row["donor_lat"], row["donor_lng"], ngo_lat, ngo_lng)
+    for row in claimed_pickups:
+        row["distance_km"] = compute_mysuru_distance_km(row["donor_lat"], row["donor_lng"], ngo_lat, ngo_lng)
+
     priority_offers = [row for row in incoming_rows if not row["is_broadcast"]]
     broadcast_offers = [row for row in incoming_rows if row["is_broadcast"]]
     meals_rescued = int(impact_row["meals_rescued"] or 0) if impact_row else 0
@@ -1620,3 +2460,69 @@ def get_ngo_portal_data(
         "recent_history": recent_history,
     }
 
+
+def get_map_overlay_data(db_path: str | Path | None = None) -> dict[str, Any]:
+    """Collect Mysuru NGOs, donor kitchens, and active Donor -> NGO routes for the OpenStreetMap map."""
+    ngos = get_ngo_stats(db_path=db_path)
+
+    with get_connection(db_path) as conn:
+        kitchen_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    donor_name AS name,
+                    MAX(location) AS location,
+                    AVG(latitude) AS latitude,
+                    AVG(longitude) AS longitude,
+                    COUNT(CASE WHEN status IN ('open', 'claimed') THEN 1 END) AS active_count,
+                    COALESCE(SUM(CASE WHEN status IN ('claimed', 'delivered') THEN quantity ELSE 0 END), 0) AS delivered_meals
+                FROM listings
+                WHERE status != 'zero_surplus' AND donor_name != 'Daily Summary'
+                GROUP BY donor_name
+                ORDER BY donor_name ASC
+                """
+            ).fetchall()
+        ]
+
+        route_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    l.id AS listing_id,
+                    l.donor_name,
+                    l.location AS donor_location,
+                    l.latitude AS donor_lat,
+                    l.longitude AS donor_lng,
+                    l.food_item,
+                    l.quantity,
+                    l.is_veg,
+                    l.status AS listing_status,
+                    l.assigned_driver,
+                    o.status AS offer_status,
+                    o.is_broadcast,
+                    n.name AS ngo_name,
+                    n.location AS ngo_location,
+                    n.latitude AS ngo_lat,
+                    n.longitude AS ngo_lng
+                FROM listings l
+                JOIN offers o ON o.listing_id = l.id
+                JOIN ngos n ON n.id = o.ngo_id
+                WHERE (l.status = 'claimed' AND o.status = 'accepted')
+                   OR (l.status = 'open' AND o.status = 'pending')
+                ORDER BY l.id DESC, o.id DESC
+                """
+            ).fetchall()
+        ]
+
+    for rt in route_rows:
+        rt["distance_km"] = compute_mysuru_distance_km(
+            rt["donor_lat"], rt["donor_lng"], rt["ngo_lat"], rt["ngo_lng"]
+        )
+
+    return {
+        "ngos": ngos,
+        "kitchens": kitchen_rows,
+        "active_routes": route_rows,
+    }

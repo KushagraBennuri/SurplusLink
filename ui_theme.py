@@ -172,6 +172,34 @@ def inject_theme_css(mode: str) -> None:
         color: var(--sl-ink-muted);
         margin-top: 0.25rem;
       }}
+      .sl-user-card {{
+        background: var(--sl-elevated);
+        border: 1px solid var(--sl-border);
+        border-radius: 8px;
+        padding: 0.65rem 0.75rem;
+        margin-bottom: 0.75rem;
+      }}
+      .sl-user-role {{
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.68rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--sl-accent-hi);
+      }}
+      .sl-user-name {{
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 0.92rem;
+        font-weight: 600;
+        color: var(--sl-ink);
+        margin-top: 0.15rem;
+      }}
+      .sl-user-handle {{
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.72rem;
+        color: var(--sl-ink-muted);
+        margin-top: 0.1rem;
+      }}
 
       /* Page header */
       .sl-page-header {{

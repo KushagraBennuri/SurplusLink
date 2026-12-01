@@ -1,14 +1,16 @@
 """SurplusLink — Byte Crew (Team 26NGB20260) Intelligent Surplus Food Redistribution App (Mysuru).
 
-5-section Streamlit workspace (Overview, Post Surplus, Match & Escalate, Donations Log, Analytics & Proof)
-with dual Light/Dark themes, zero emojis, Mysuru zone presets & distance radius filtering,
-two-stage auto-escalation ('next NGO, then all' broadcast), 30-min pickup deadline no-show
-auto-reassignment, bidirectional rescind controls, FSSAI safety records, and live ML learning.
+4-role authenticated Streamlit platform (Admin, Donor, NGO, Volunteer Driver) with scrypt-hashed
+credentials + 1-click demo autofill, full-CRUD Admin Approved NGOs management, interactive
+OpenStreetMap Mysuru visual coverage, dynamic Donor <-> NGO Haversine distances, Veg-Only NGO
+dietary filtering, 4-digit Pickup Handover PIN verification, volunteer vehicle capacity & busy
+tracking, zero-flicker bound sidebar widgets, and live ML + 400-donation proof.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import html
 import importlib
 import inspect
 
@@ -16,11 +18,23 @@ import pandas as pd
 import streamlit as st
 
 import db as _db_mod
+import ml_engine as _ml_mod
+import osm_map as _osm_mod
+import portal_views as _portal_mod
+import seed as _seed_mod
 import ui_theme as _ui_theme_mod
 
 # Guard against Streamlit Community Cloud keeping stale helper modules in sys.modules on hot-reload
-if not hasattr(_db_mod, "get_ngo_portal_data") or not hasattr(_db_mod, "get_donor_summary"):
+if not hasattr(_db_mod, "authenticate_user") or not hasattr(_db_mod, "get_driver_portal_data"):
     _db_mod = importlib.reload(_db_mod)
+if "is_veg" not in inspect.signature(_ml_mod.rank_ngos_with_ml).parameters:
+    _ml_mod = importlib.reload(_ml_mod)
+if not hasattr(_osm_mod, "render_mysuru_osm_map"):
+    _osm_mod = importlib.reload(_osm_mod)
+if not hasattr(_portal_mod, "render_driver_portal") or not hasattr(_portal_mod, "render_admin_ngo_management"):
+    _portal_mod = importlib.reload(_portal_mod)
+if not hasattr(_seed_mod, "DEMO_PASSCODES"):
+    _seed_mod = importlib.reload(_seed_mod)
 if "breadcrumb_prefix" not in inspect.signature(_ui_theme_mod.render_page_header).parameters:
     _ui_theme_mod = importlib.reload(_ui_theme_mod)
 
@@ -28,8 +42,9 @@ from db import (
     DEFAULT_DB_PATH,
     MYSURU_ZONES,
     PICKUP_WINDOW_MINUTES,
-    VOLUNTEER_DRIVERS,
     WEEKDAYS,
+    authenticate_user,
+    compute_mysuru_distance_km,
     create_listing,
     create_priority_offer,
     enforce_pickup_deadlines,
@@ -37,28 +52,37 @@ from db import (
     escalate_offer,
     expire_stale_listings,
     get_connection,
+    get_demo_accounts,
     get_donations_audit_log,
     get_impact_summary,
     get_last_30_days_meals,
     get_listings,
+    get_map_overlay_data,
     get_ngo_portal_data,
     get_ngos,
     get_recent_notifications,
+    get_volunteer_driver_statuses,
     handle_claimed_pickup_failure,
     mark_delivered,
     rescind_listing_by_donor,
+    resolve_mysuru_coords,
     respond_to_offer,
-    set_ngo_verification_status,
 )
 from intake_ai import parse_surplus_intake
 from ml_engine import rank_ngos_with_ml, train_acceptance_model
+from osm_map import render_mysuru_osm_map
 from portal_views import (
     DONOR_NAV_SECTIONS,
+    DONOR_RESCIND_REASONS,
+    DRIVER_NAV_SECTIONS,
+    NGO_CANCEL_REASONS,
     NGO_NAV_SECTIONS,
+    render_admin_ngo_management,
     render_donor_portal,
+    render_driver_portal,
     render_ngo_portal,
 )
-from seed import SAMPLE_DONORS, seed_database
+from seed import DEMO_PASSCODES, SAMPLE_DONORS, seed_database
 from simulation import forecast_tomorrow_and_backtest, run_400_listing_simulation
 from ui_theme import (
     build_altair_bar_chart,
@@ -82,45 +106,43 @@ if not ensure_schema_current(DEFAULT_DB_PATH):
 
 expire_stale_listings(db_path=DEFAULT_DB_PATH)
 
-NAV_SECTIONS = (
-    "Overview",
+ADMIN_NAV_SECTIONS = (
+    "Overview & Map",
+    "NGO Management",
     "Post Surplus",
     "Match & Escalate",
     "Donations Log",
     "Analytics & Proof",
 )
 
-DONOR_RESCIND_REASONS = (
-    "Food redistributed / consumed on-site",
-    "Food storage or temperature safety concern",
-    "Kitchen schedule changed before pickup",
-    "Other reason (specify below)",
-)
+ROLE_LABELS = {
+    "admin": "Admin / Operations",
+    "donor": "Donor Kitchen",
+    "ngo": "NGO Partner",
+    "driver": "Volunteer Driver",
+}
 
-NGO_CANCEL_REASONS = (
-    "Pickup vehicle unavailable / breakdown",
-    "Shelter distribution capacity already full",
-    "Volunteer driver unable to reach kitchen in time",
-    "Other reason (specify below)",
-)
-
-
-PORTAL_ROLES = (
-    "Admin / Operations",
-    "Donor Portal",
-    "NGO Portal",
+LOGIN_ROLE_OPTIONS = (
+    ("admin", "Admin"),
+    ("donor", "Donor"),
+    ("ngo", "NGO"),
+    ("driver", "Volunteer Driver"),
 )
 
 
 def _init_session_state() -> None:
     defaults = {
-        "portal_role": "Admin / Operations",
-        "nav_section": "Overview",
+        "auth_user": None,
+        "login_role_choice": "admin",
+        "login_username": "",
+        "login_passcode": "",
+        "login_feedback": None,
+        "nav_section": ADMIN_NAV_SECTIONS[0],
         "donor_nav_section": DONOR_NAV_SECTIONS[0],
         "ngo_nav_section": NGO_NAV_SECTIONS[0],
-        "active_donor_name": SAMPLE_DONORS[0][0],
-        "active_ngo_id": None,
-        "theme_mode": "light",
+        "driver_nav_section": DRIVER_NAV_SECTIONS[0],
+        "pending_nav_update": None,
+        "theme_label": "Light",
         "mysuru_zone": "Mysuru — All Zones",
         "max_radius_km": 10.0,
         "ai_food_name": "Vegetable Pulao & Kurma",
@@ -130,7 +152,6 @@ def _init_session_state() -> None:
         "ai_status_msg": "",
         "ai_status_kind": "info",
         "sim_results": None,
-        "assigned_volunteers": {},
         "selected_listing_id": None,
         "intake_sentence": "",
         "last_feedback": None,
@@ -138,6 +159,49 @@ def _init_session_state() -> None:
     for key, val in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = val
+
+
+def _apply_pending_nav_update() -> None:
+    """Apply queued navigation updates BEFORE sidebar radio widgets instantiate (prevents flicker & exceptions)."""
+    pending = st.session_state.get("pending_nav_update")
+    if pending:
+        key_name, target_val = pending
+        st.session_state[key_name] = target_val
+        st.session_state["pending_nav_update"] = None
+
+
+def _queue_nav(state_key: str, target_section: str) -> None:
+    st.session_state["pending_nav_update"] = (state_key, target_section)
+
+
+def _on_zone_change() -> None:
+    zone = st.session_state["mysuru_zone"]
+    if zone in MYSURU_ZONES:
+        st.session_state["max_radius_km"] = float(MYSURU_ZONES[zone]["default_radius_km"])
+
+
+def _on_login_role_change() -> None:
+    st.session_state["login_username"] = ""
+    st.session_state["login_passcode"] = ""
+    st.session_state["login_feedback"] = None
+
+
+def _autofill_demo_account(role_key: str, username: str, display_name: str) -> None:
+    st.session_state["login_role_choice"] = role_key
+    st.session_state["login_username"] = username
+    st.session_state["login_passcode"] = DEMO_PASSCODES.get(role_key, "")
+    st.session_state["login_feedback"] = (
+        "info",
+        f"Autofilled demo credentials for **{display_name}** (`{username}`). Click **Sign In** above to enter.",
+    )
+
+
+def _logout_user() -> None:
+    st.session_state["auth_user"] = None
+    st.session_state["login_username"] = ""
+    st.session_state["login_passcode"] = ""
+    st.session_state["login_feedback"] = ("info", "Signed out cleanly. Choose any role below to sign in again.")
+    st.session_state["last_feedback"] = None
 
 
 def _format_remaining(target_dt: datetime, now: datetime) -> tuple[int, str]:
@@ -158,71 +222,6 @@ def _format_priority_window(created_at_iso: str, now: datetime, window_min: int 
     if rem_sec == 0:
         return "00:00 (Ready to escalate)"
     return f"{mins:02d}:{secs:02d} remaining"
-
-
-def _post_and_match_now(
-    donor_name: str,
-    location: str,
-    food_item: str,
-    quantity: int,
-    is_veg: bool,
-    safe_hours: float,
-    hours_since_cooked: float = 0.0,
-    fssai_confirmed: bool = True,
-) -> tuple[bool, str, int | None]:
-    """Post a cooked-food listing, enforce safety & FSSAI checks, and dispatch Priority Offer #1."""
-    now = datetime.now()
-    cooked_at = now - timedelta(hours=float(hours_since_cooked))
-    radius_km = float(st.session_state["max_radius_km"])
-
-    res = create_listing(
-        donor_name=donor_name,
-        location=location,
-        food_item=food_item,
-        quantity=quantity,
-        is_veg=is_veg,
-        cooked_at=cooked_at,
-        safe_hours=safe_hours,
-        fssai_confirmed=fssai_confirmed,
-        now=now,
-        db_path=DEFAULT_DB_PATH,
-    )
-    if not res["accepted"]:
-        return False, res["reason"], None
-
-    ranking = rank_ngos_with_ml(
-        quantity=int(quantity),
-        weekday=res["weekday"],
-        hour_of_day=cooked_at.hour,
-        max_distance_km=radius_km,
-        db_path=DEFAULT_DB_PATH,
-    )["ranked_ngos"]
-    if not ranking:
-        return (
-            True,
-            f"Listing #{res['listing_id']} posted, but no verified NGO within {radius_km:.0f} km has capacity for {quantity} meals.",
-            int(res["listing_id"]),
-        )
-
-    offer = create_priority_offer(
-        listing_id=res["listing_id"],
-        ngo_id=int(ranking[0]["ngo_id"]),
-        created_at=now,
-        max_distance_km=radius_km,
-        db_path=DEFAULT_DB_PATH,
-    )
-    st.session_state["selected_listing_id"] = int(res["listing_id"])
-    next_hint = (
-        f"Track live in Active Dispatches, or switch Portal Role to NGO Portal ({offer['ngo_name']}) to respond."
-        if st.session_state.get("portal_role") == "Donor Portal"
-        else "Open Match & Escalate to manage live responses, or switch to NGO Portal to respond as the NGO."
-    )
-    return (
-        True,
-        f"Listing #{res['listing_id']} posted. Priority Offer #1 dispatched to **{offer['ngo_name']}** "
-        f"(within {radius_km:.0f} km radius). {next_hint}",
-        int(res["listing_id"]),
-    )
 
 
 def _format_pickup_deadline(deadline_iso: str | None, now: datetime) -> tuple[int, str]:
@@ -257,7 +256,78 @@ def _format_reassignment_feedback(res: dict, action_label: str) -> tuple[str, st
     )
 
 
+def _post_and_match_now(
+    donor_name: str,
+    location: str,
+    food_item: str,
+    quantity: int,
+    is_veg: bool,
+    safe_hours: float,
+    hours_since_cooked: float = 0.0,
+    fssai_confirmed: bool = True,
+) -> tuple[bool, str, int | None]:
+    """Post cooked surplus, enforce safety/FSSAI, filter Veg-Only & dynamic km, and dispatch Priority Offer #1."""
+    now = datetime.now()
+    cooked_at = now - timedelta(hours=float(hours_since_cooked))
+    radius_km = float(st.session_state["max_radius_km"])
+
+    res = create_listing(
+        donor_name=donor_name,
+        location=location,
+        food_item=food_item,
+        quantity=quantity,
+        is_veg=is_veg,
+        cooked_at=cooked_at,
+        safe_hours=safe_hours,
+        fssai_confirmed=fssai_confirmed,
+        now=now,
+        db_path=DEFAULT_DB_PATH,
+    )
+    if not res["accepted"]:
+        return False, res["reason"], None
+
+    ml_out = rank_ngos_with_ml(
+        quantity=int(quantity),
+        weekday=res["weekday"],
+        hour_of_day=cooked_at.hour,
+        max_distance_km=radius_km,
+        is_veg=is_veg,
+        donor_lat=res["latitude"],
+        donor_lng=res["longitude"],
+        db_path=DEFAULT_DB_PATH,
+    )
+    ranking = ml_out["ranked_ngos"]
+    if not ranking:
+        diet_note = " accepting Non-Veg batches" if not is_veg else ""
+        return (
+            True,
+            f"Listing #{res['listing_id']} posted, but no verified NGO{diet_note} within {radius_km:.0f} km has capacity for {quantity} meals.",
+            int(res["listing_id"]),
+        )
+
+    top_ngo = ranking[0]
+    offer = create_priority_offer(
+        listing_id=res["listing_id"],
+        ngo_id=int(top_ngo["ngo_id"]),
+        created_at=now,
+        max_distance_km=radius_km,
+        db_path=DEFAULT_DB_PATH,
+    )
+    st.session_state["selected_listing_id"] = int(res["listing_id"])
+    veg_skip_note = ""
+    if not is_veg and ml_out.get("excluded_veg_only"):
+        veg_skip_note = f" (Veg-Only NGOs skipped: {', '.join(ml_out['excluded_veg_only'])}.)"
+
+    return (
+        True,
+        f"Listing #{res['listing_id']} posted. Priority Offer #1 dispatched to **{offer['ngo_name']}** "
+        f"(~{top_ngo['distance_km']:.1f} km road distance).{veg_skip_note}",
+        int(res["listing_id"]),
+    )
+
+
 _init_session_state()
+_apply_pending_nav_update()
 
 # Automatic background enforcement: catch any claimed batch past its 30-min pickup limit
 auto_reassigned = enforce_pickup_deadlines(
@@ -270,25 +340,157 @@ if auto_reassigned and not st.session_state.get("last_feedback"):
         first_evt, "missed the 30-min pickup deadline"
     )
 
-inject_theme_css(st.session_state["theme_mode"])
+current_mode = st.session_state["theme_label"].lower()
+inject_theme_css(current_mode)
+
 
 # =============================================================================
-# SIDEBAR: Portal Role Switcher, Navigation, Theme, Mysuru Zone/Radius & Feed
+# AUTHENTICATION GATE: 4-ROLE LOGIN MENU WITH 1-CLICK DEMO AUTOFILL
 # =============================================================================
+def _render_login_screen() -> None:
+    with st.sidebar:
+        st.markdown(
+            '<div class="sl-brand">'
+            '<div class="sl-brand-title">SurplusLink</div>'
+            '<div class="sl-brand-meta">Byte Crew &middot; Mysuru Food Rescue</div>'
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        st.radio("Appearance", options=["Light", "Dark"], key="theme_label", horizontal=True)
+        st.markdown("---")
+        st.caption(
+            "Sign in as an Admin, Mysuru Donor Kitchen, NGO Partner, or Volunteer Driver. "
+            "All credentials are verified with salted scrypt hashes."
+        )
+        if st.button("Reset Demo Data", use_container_width=True, key="login_reset_demo"):
+            seed_database(DEFAULT_DB_PATH, reset=True)
+            st.session_state["login_feedback"] = (
+                "success",
+                "Mysuru demo database and 4-role accounts reset cleanly.",
+            )
+            st.rerun()
+
+    render_page_header(
+        section="Sign In",
+        title="SurplusLink Mysuru — Role Portal Login",
+        subtitle="Authenticate into your role workspace (Admin, Donor Kitchen, Verified/Pending NGO, or Volunteer Driver) or use 1-click Demo Autofill for live walkthroughs.",
+        context_text="Mysuru District · OpenStreetMap · ML Dispatch",
+    )
+
+    if st.session_state.get("login_feedback"):
+        l_kind, l_msg = st.session_state["login_feedback"]
+        render_callout(l_msg, kind=l_kind)
+
+    left_col, right_col = st.columns([1.15, 1], gap="large")
+
+    with left_col:
+        st.markdown('<div class="sl-section-title">1. Select Role & Sign In</div>', unsafe_allow_html=True)
+        role_keys = [r[0] for r in LOGIN_ROLE_OPTIONS]
+        role_display = dict(LOGIN_ROLE_OPTIONS)
+        selected_role = st.radio(
+            "Account Role",
+            options=role_keys,
+            format_func=lambda rk: role_display[rk],
+            horizontal=True,
+            key="login_role_choice",
+            on_change=_on_login_role_change,
+        )
+
+        with st.form("surpluslink_login_form"):
+            username_in = st.text_input(
+                "Username",
+                key="login_username",
+                placeholder="Enter username or click a demo account on the right",
+            )
+            passcode_in = st.text_input(
+                "Passcode",
+                type="password",
+                key="login_passcode",
+                placeholder="Enter passcode",
+            )
+            sign_in_btn = st.form_submit_button(
+                f"Sign In as {role_display[selected_role]}",
+                type="primary",
+                use_container_width=True,
+            )
+
+        if sign_in_btn:
+            user = authenticate_user(
+                username=username_in,
+                passcode=passcode_in,
+                expected_role=selected_role,
+                db_path=DEFAULT_DB_PATH,
+            )
+            if user is None:
+                st.session_state["login_feedback"] = (
+                    "danger",
+                    f"Invalid username or passcode for role **{role_display[selected_role]}**. "
+                    "Use a 1-click Demo Autofill button on the right to populate valid Mysuru demo credentials.",
+                )
+                st.rerun()
+            else:
+                st.session_state["auth_user"] = user
+                st.session_state["login_feedback"] = None
+                st.session_state["last_feedback"] = (
+                    "success",
+                    f"Signed in as **{user['display_name']}** ({ROLE_LABELS[user['role']]}).",
+                )
+                st.rerun()
+
+    with right_col:
+        st.markdown('<div class="sl-section-title">2. Quick Demo Sign-In (1-Click Autofill)</div>', unsafe_allow_html=True)
+        demo_accounts = get_demo_accounts(role=selected_role, db_path=DEFAULT_DB_PATH)
+        st.caption(
+            f"Click any Mysuru {role_display[selected_role]} account below to autofill its username & demo passcode, then click Sign In."
+        )
+
+        for acc in demo_accounts[:6]:
+            tag = ""
+            if acc["role"] == "ngo":
+                v_status = str(acc.get("verification_status", "verified")).title()
+                tag = f" · {v_status}"
+            elif acc["role"] == "driver":
+                drv_info = next(
+                    (d for d in get_volunteer_driver_statuses(db_path=DEFAULT_DB_PATH) if d["name"] == acc["entity_ref"]),
+                    None,
+                )
+                if drv_info:
+                    tag = f" · Cap {drv_info['capacity_meals']} ({'Busy' if drv_info['is_busy'] else 'Available'})"
+
+            btn_text = f"Autofill: {acc['display_name']} (@{acc['username']}){tag}"
+            st.button(
+                btn_text,
+                key=f"autofill_{acc['role']}_{acc['username']}",
+                use_container_width=True,
+                on_click=_autofill_demo_account,
+                args=(acc["role"], acc["username"], acc["display_name"]),
+            )
+
+    st.markdown("---")
+    impact = get_impact_summary(db_path=DEFAULT_DB_PATH)
+    render_kpi_grid(
+        [
+            {"label": "Mysuru Meals Rescued", "value": f"{impact['meals_delivered']:,}", "sub": f"{impact['deliveries']} verified transfers"},
+            {"label": "Food Diverted", "value": f"{impact['food_rescued_kg']:,.1f} kg", "sub": "0.4 kg per meal"},
+            {"label": "CO2e Avoided", "value": f"{impact['co2e_avoided_kg']:,.1f} kg", "sub": "FAO 2013 factor"},
+            {"label": "Avg Claim Time", "value": f"{impact['avg_time_to_claim_min']:.1f} min", "sub": "ML + 15m escalation + broadcast"},
+        ]
+    )
+
+
+if st.session_state["auth_user"] is None:
+    _render_login_screen()
+    st.stop()
+
+
+# =============================================================================
+# AUTHENTICATED SIDEBAR (ZERO-FLICKER BOUND WIDGETS)
+# =============================================================================
+auth_user = st.session_state["auth_user"]
+user_role = str(auth_user["role"])
 all_ngos_sidebar = get_ngos(verified_only=False, db_path=DEFAULT_DB_PATH)
 pending_ngo_count = sum(1 for n in all_ngos_sidebar if n.get("verification_status") == "pending")
 donor_location_map = {name: loc for name, loc in SAMPLE_DONORS}
-
-# Default active NGO to Annadata Foundation Mysuru (or first verified NGO)
-if st.session_state["active_ngo_id"] is None or not any(
-    int(n["id"]) == int(st.session_state["active_ngo_id"]) for n in all_ngos_sidebar
-):
-    preferred = next(
-        (n for n in all_ngos_sidebar if "Annadata" in n["name"]),
-        all_ngos_sidebar[0] if all_ngos_sidebar else None,
-    )
-    if preferred is not None:
-        st.session_state["active_ngo_id"] = int(preferred["id"])
 
 with st.sidebar:
     st.markdown(
@@ -299,187 +501,159 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-    chosen_role = st.selectbox(
-        "Portal Role",
-        options=list(PORTAL_ROLES),
-        index=PORTAL_ROLES.index(st.session_state["portal_role"])
-        if st.session_state["portal_role"] in PORTAL_ROLES
-        else 0,
+    user_card_html = (
+        '<div class="sl-user-card">'
+        f'<div class="sl-user-role">{html.escape(ROLE_LABELS.get(user_role, user_role.title()))}</div>'
+        f'<div class="sl-user-name">{html.escape(str(auth_user["display_name"]))}</div>'
+        f'<div class="sl-user-handle">@{html.escape(str(auth_user["username"]))}</div>'
+        "</div>"
     )
-    if chosen_role != st.session_state["portal_role"]:
-        st.session_state["portal_role"] = chosen_role
-        st.rerun()
+    st.markdown(user_card_html, unsafe_allow_html=True)
 
-    if chosen_role == "Donor Portal":
-        donor_names = [d[0] for d in SAMPLE_DONORS]
-        selected_donor = st.selectbox(
-            "Active Mysuru Kitchen",
-            options=donor_names,
-            index=donor_names.index(st.session_state["active_donor_name"])
-            if st.session_state["active_donor_name"] in donor_names
-            else 0,
-        )
-        if selected_donor != st.session_state["active_donor_name"]:
-            st.session_state["active_donor_name"] = selected_donor
-            st.rerun()
+    st.button(
+        "Sign Out / Switch Role",
+        key="sidebar_sign_out",
+        use_container_width=True,
+        on_click=_logout_user,
+    )
+    st.markdown("---")
 
-        chosen_donor_nav = st.radio(
+    if user_role == "donor":
+        st.radio(
             "Donor Workspace",
             options=list(DONOR_NAV_SECTIONS),
-            index=DONOR_NAV_SECTIONS.index(st.session_state["donor_nav_section"]),
+            key="donor_nav_section",
             label_visibility="collapsed",
         )
-        if chosen_donor_nav != st.session_state["donor_nav_section"]:
-            st.session_state["donor_nav_section"] = chosen_donor_nav
-            st.rerun()
-
-    elif chosen_role == "NGO Portal":
-        ngo_id_list = [int(n["id"]) for n in all_ngos_sidebar]
-        ngo_label_map = {
-            int(n["id"]): (
-                f"{n['name']} ({n.get('verification_status', 'pending').title()})"
-                if not n["is_verified"]
-                else n["name"]
-            )
-            for n in all_ngos_sidebar
-        }
-        selected_ngo_id = st.selectbox(
-            "Active Mysuru NGO",
-            options=ngo_id_list,
-            index=ngo_id_list.index(int(st.session_state["active_ngo_id"]))
-            if st.session_state["active_ngo_id"] in ngo_id_list
-            else 0,
-            format_func=lambda nid: ngo_label_map.get(nid, f"NGO #{nid}"),
-        )
-        if int(selected_ngo_id) != int(st.session_state["active_ngo_id"]):
-            st.session_state["active_ngo_id"] = int(selected_ngo_id)
-            st.rerun()
-
-        chosen_ngo_nav = st.radio(
+    elif user_role == "ngo":
+        st.radio(
             "NGO Workspace",
             options=list(NGO_NAV_SECTIONS),
-            index=NGO_NAV_SECTIONS.index(st.session_state["ngo_nav_section"]),
+            key="ngo_nav_section",
             label_visibility="collapsed",
         )
-        if chosen_ngo_nav != st.session_state["ngo_nav_section"]:
-            st.session_state["ngo_nav_section"] = chosen_ngo_nav
-            st.rerun()
-
-        ngo_badge = get_ngo_portal_data(int(st.session_state["active_ngo_id"]), db_path=DEFAULT_DB_PATH)
-        inbox_cnt = len(ngo_badge["priority_offers"]) + len(ngo_badge["broadcast_offers"])
-        pk_cnt = len(ngo_badge["claimed_pickups"])
-        st.caption(f"Inbox: {inbox_cnt} pending offer(s) · {pk_cnt} active pickup(s)")
-
+        try:
+            ngo_badge = get_ngo_portal_data(int(auth_user["entity_ref"]), db_path=DEFAULT_DB_PATH)
+            inbox_cnt = len(ngo_badge["priority_offers"]) + len(ngo_badge["broadcast_offers"])
+            pk_cnt = len(ngo_badge["claimed_pickups"])
+            st.caption(f"Inbox: {inbox_cnt} pending offer(s) · {pk_cnt} active pickup(s)")
+        except Exception:
+            pass
+    elif user_role == "driver":
+        st.radio(
+            "Driver Workspace",
+            options=list(DRIVER_NAV_SECTIONS),
+            key="driver_nav_section",
+            label_visibility="collapsed",
+        )
     else:
-        chosen_nav = st.radio(
+        st.radio(
             "Admin Workspace",
-            options=list(NAV_SECTIONS),
-            index=NAV_SECTIONS.index(st.session_state["nav_section"]),
+            options=list(ADMIN_NAV_SECTIONS),
+            key="nav_section",
             label_visibility="collapsed",
         )
-        if chosen_nav != st.session_state["nav_section"]:
-            st.session_state["nav_section"] = chosen_nav
-            st.rerun()
-
         if pending_ngo_count > 0:
-            st.caption(f"Admin queue: {pending_ngo_count} NGO registration(s) awaiting approval in Donations Log.")
+            st.caption(f"Admin queue: {pending_ngo_count} NGO(s) awaiting approval in NGO Management.")
 
     st.markdown("---")
-    theme_label = st.radio(
+    st.radio(
         "Appearance",
         options=["Light", "Dark"],
-        index=0 if st.session_state["theme_mode"] == "light" else 1,
+        key="theme_label",
         horizontal=True,
     )
-    new_mode = theme_label.lower()
-    if new_mode != st.session_state["theme_mode"]:
-        st.session_state["theme_mode"] = new_mode
-        st.rerun()
 
     zone_names = list(MYSURU_ZONES.keys())
-    selected_zone = st.selectbox(
+    st.selectbox(
         "Mysuru Zone Preset",
         options=zone_names,
-        index=zone_names.index(st.session_state["mysuru_zone"])
-        if st.session_state["mysuru_zone"] in zone_names
-        else 0,
+        key="mysuru_zone",
+        on_change=_on_zone_change,
     )
-    if selected_zone != st.session_state["mysuru_zone"]:
-        st.session_state["mysuru_zone"] = selected_zone
-        st.session_state["max_radius_km"] = float(MYSURU_ZONES[selected_zone]["default_radius_km"])
-        st.rerun()
 
-    radius_val = st.slider(
+    st.slider(
         "Max Dispatch Radius (km)",
         min_value=2.0,
         max_value=15.0,
-        value=float(st.session_state["max_radius_km"]),
         step=0.5,
+        key="max_radius_km",
     )
-    st.session_state["max_radius_km"] = float(radius_val)
 
     st.markdown("---")
     notifications = get_recent_notifications(limit=6, db_path=DEFAULT_DB_PATH)
     with st.expander(f"Activity Feed ({len(notifications)})", expanded=True):
         render_activity_feed(notifications)
 
-    with st.expander("Demo Walkthrough", expanded=False):
-        st.markdown(
-            "1. **Donor Portal**: Select a Mysuru kitchen, post surplus with Gemini AI + FSSAI check, and track live pickups or rescind.\n"
-            "2. **NGO Portal**: Switch to **Annadata Foundation Mysuru** to accept/decline real incoming offers, manage the 30-min pickup timer, or switch to a **Pending** NGO to see the verification gate.\n"
-            "3. **Admin / Operations**: Inspect ML ranking (**Hope Kitchen** demotion), trigger 15-min timeouts into **Broadcast Pool**, approve pending NGOs, and run the 400-donation proof."
-        )
-
-    st.markdown("---")
-    if st.button("Reset Demo Data", use_container_width=True):
-        seed_database(DEFAULT_DB_PATH, reset=True)
-        st.session_state["sim_results"] = None
-        st.session_state["assigned_volunteers"] = {}
-        st.session_state["ai_status_msg"] = ""
-        st.session_state["selected_listing_id"] = None
-        st.session_state["active_ngo_id"] = None
-        st.session_state["last_feedback"] = ("success", "Mysuru demo dataset restored with fresh historical records and pending NGO queue.")
-        st.rerun()
+    if user_role == "admin":
+        st.markdown("---")
+        if st.button("Reset Demo Data", use_container_width=True, key="admin_reset_demo"):
+            seed_database(DEFAULT_DB_PATH, reset=True)
+            st.session_state["sim_results"] = None
+            st.session_state["ai_status_msg"] = ""
+            st.session_state["selected_listing_id"] = None
+            st.session_state["last_feedback"] = (
+                "success",
+                "Mysuru demo dataset restored with fresh historical records, 4-role accounts, and pending NGO queue.",
+            )
+            st.rerun()
 
 
-current_role = st.session_state["portal_role"]
 current_section = st.session_state["nav_section"]
-current_mode = st.session_state["theme_mode"]
+current_mode = st.session_state["theme_label"].lower()
 current_radius = float(st.session_state["max_radius_km"])
+zone_cfg = MYSURU_ZONES[st.session_state["mysuru_zone"]]
+zone_center_lat = float(zone_cfg["center_lat"])
+zone_center_lng = float(zone_cfg["center_lng"])
 header_ctx = f"{st.session_state['mysuru_zone']} · Radius <= {current_radius:.1f} km"
 
-# Route directly to dedicated Donor Portal or NGO Portal when selected
-if current_role == "Donor Portal":
-    active_donor = st.session_state["active_donor_name"]
+
+# =============================================================================
+# ROLE ROUTING: DONOR, NGO, VOLUNTEER DRIVER
+# =============================================================================
+if user_role == "donor":
+    active_donor = str(auth_user["entity_ref"] or auth_user["display_name"])
     render_donor_portal(
         donor_name=active_donor,
-        donor_location=donor_location_map.get(active_donor, MYSURU_ZONES[st.session_state["mysuru_zone"]]["default_area"]),
+        donor_location=donor_location_map.get(active_donor, zone_cfg["default_area"]),
         section=st.session_state["donor_nav_section"],
         current_radius=current_radius,
         header_ctx=header_ctx,
         post_and_match_fn=_post_and_match_now,
+        theme_mode=current_mode,
     )
     st.stop()
 
-if current_role == "NGO Portal":
+if user_role == "ngo":
     render_ngo_portal(
-        ngo_id=int(st.session_state["active_ngo_id"]),
+        ngo_id=int(auth_user["entity_ref"]),
         section=st.session_state["ngo_nav_section"],
         current_radius=current_radius,
         header_ctx=header_ctx,
+        theme_mode=current_mode,
+    )
+    st.stop()
+
+if user_role == "driver":
+    render_driver_portal(
+        driver_name=str(auth_user["entity_ref"] or auth_user["display_name"]),
+        section=st.session_state["driver_nav_section"],
+        header_ctx=header_ctx,
+        theme_mode=current_mode,
     )
     st.stop()
 
 
 # =============================================================================
-# ADMIN / OPERATIONS — VIEW 1: OVERVIEW
+# ADMIN PORTAL — VIEW 1: OVERVIEW & OPENSTREETMAP COVERAGE
 # =============================================================================
-if current_section == "Overview":
+if current_section == "Overview & Map":
     render_page_header(
-        section="Overview",
-        title="Operations Overview",
-        subtitle="Real-time cooked surplus food rescue performance across verified NGOs, volunteer transport, and timed auto-escalation.",
+        section="Overview & Map",
+        title="Mysuru Operations Overview & Spatial Coverage",
+        subtitle="Real-time cooked surplus food rescue performance across verified Mysuru NGOs, OpenStreetMap dispatch radius coverage, volunteer transport, and timed auto-escalation.",
         context_text=header_ctx,
+        breadcrumb_prefix="SurplusLink · Admin",
     )
 
     if st.session_state.get("last_feedback"):
@@ -509,19 +683,49 @@ if current_section == "Overview":
         ]
     )
 
+    st.markdown('<div class="sl-section-title">Interactive OpenStreetMap Coverage — Mysuru</div>', unsafe_allow_html=True)
+    overlay = get_map_overlay_data(db_path=DEFAULT_DB_PATH)
+    render_mysuru_osm_map(
+        center_lat=zone_center_lat,
+        center_lng=zone_center_lng,
+        radius_km=current_radius,
+        ngos=overlay["ngos"],
+        kitchens=overlay["kitchens"],
+        routes=overlay["active_routes"],
+        theme_mode=current_mode,
+        height_px=440,
+        focus_label=st.session_state["mysuru_zone"],
+    )
+
     st.markdown('<div class="sl-section-title">Closed-Loop Intelligent Architecture</div>', unsafe_allow_html=True)
     render_loop_strip()
 
-    action_col1, action_col2, action_col3 = st.columns(3)
-    if action_col1.button("Post New Surplus Batch", type="primary", use_container_width=True):
-        st.session_state["nav_section"] = "Post Surplus"
-        st.rerun()
-    if action_col2.button("Open Match & Escalate", use_container_width=True):
-        st.session_state["nav_section"] = "Match & Escalate"
-        st.rerun()
-    if action_col3.button("Inspect Analytics & Proof", use_container_width=True):
-        st.session_state["nav_section"] = "Analytics & Proof"
-        st.rerun()
+    action_col1, action_col2, action_col3, action_col4 = st.columns(4)
+    action_col1.button(
+        "Manage Approved NGOs",
+        type="primary",
+        use_container_width=True,
+        on_click=_queue_nav,
+        args=("nav_section", "NGO Management"),
+    )
+    action_col2.button(
+        "Post Surplus Batch",
+        use_container_width=True,
+        on_click=_queue_nav,
+        args=("nav_section", "Post Surplus"),
+    )
+    action_col3.button(
+        "Open Match & Escalate",
+        use_container_width=True,
+        on_click=_queue_nav,
+        args=("nav_section", "Match & Escalate"),
+    )
+    action_col4.button(
+        "Analytics & 400-Batch Proof",
+        use_container_width=True,
+        on_click=_queue_nav,
+        args=("nav_section", "Analytics & Proof"),
+    )
 
     st.markdown('<div class="sl-section-title">Active Rescue Queue</div>', unsafe_allow_html=True)
     open_listings = get_listings(status="open", db_path=DEFAULT_DB_PATH)
@@ -536,7 +740,7 @@ if current_section == "Overview":
         if st.button("Launch 50-Meal Sample Batch", type="primary"):
             ok, msg, lid = _post_and_match_now(
                 donor_name="Gokulam Grand Banquet",
-                location=MYSURU_ZONES[st.session_state["mysuru_zone"]]["default_area"],
+                location=zone_cfg["default_area"],
                 food_item="Vegetable Pulao & Kurma",
                 quantity=50,
                 is_veg=True,
@@ -544,7 +748,7 @@ if current_section == "Overview":
             )
             st.session_state["last_feedback"] = ("success" if ok else "danger", msg)
             if ok and lid is not None:
-                st.session_state["nav_section"] = "Match & Escalate"
+                _queue_nav("nav_section", "Match & Escalate")
             st.rerun()
     else:
         now = datetime.now()
@@ -564,6 +768,7 @@ if current_section == "Overview":
                     "Donor Kitchen": item["donor_name"],
                     "Food Item": item["food_item"],
                     "Portions": item["quantity"],
+                    "Diet": "Veg" if item["is_veg"] else "Non-Veg",
                     "Stage": stage,
                     "Pickup Limit": pickup_col,
                     "Safe Window": rem_label,
@@ -574,14 +779,28 @@ if current_section == "Overview":
 
 
 # =============================================================================
-# VIEW 2: POST SURPLUS (PERCEIVE & SAFETY GATE)
+# ADMIN PORTAL — VIEW 2: APPROVED NGOs MANAGEMENT (FULL CRUD)
+# =============================================================================
+elif current_section == "NGO Management":
+    render_admin_ngo_management(
+        current_radius=current_radius,
+        center_lat=zone_center_lat,
+        center_lng=zone_center_lng,
+        theme_mode=current_mode,
+        header_ctx=header_ctx,
+    )
+
+
+# =============================================================================
+# ADMIN PORTAL — VIEW 3: POST SURPLUS (PERCEIVE & SAFETY GATE)
 # =============================================================================
 elif current_section == "Post Surplus":
     render_page_header(
         section="Post Surplus",
         title="Perceive & Post Surplus Food",
-        subtitle="Use one-tap Mysuru kitchen templates or multimodal Google Gemini intake with an automatic offline fallback. Human donors always verify FSSAI safety before dispatch.",
+        subtitle="Use one-tap Mysuru kitchen templates or multimodal Google Gemini intake. Non-Veg batches automatically exclude Veg-Only Mysuru NGOs.",
         context_text=header_ctx,
+        breadcrumb_prefix="SurplusLink · Admin",
     )
 
     st.markdown('<div class="sl-section-title">One-Tap Repeat Donations (Mysuru)</div>', unsafe_allow_html=True)
@@ -597,9 +816,9 @@ elif current_section == "Post Surplus":
             "Vijayanagar Courtyard Kitchen", "Vijayanagar 2nd Stage, Mysuru", "Bisi Bele Bath", 55, True, 4.0
         )
         quick_result = (ok, msg)
-    if r3.button("Devaraja Tiffin · 45 Masala Dosa", use_container_width=True):
+    if r3.button("Royal Pavilion · 70 Chicken Biryani (Non-Veg)", use_container_width=True):
         ok, msg, _ = _post_and_match_now(
-            "Devaraja Tiffin House", "Devaraja Mohalla, Mysuru", "Masala Dosa & Sambar", 45, True, 3.5
+            "Royal Pavilion Event Caterers", "Sayyaji Rao Road, Mysuru", "Chicken Biryani", 70, False, 3.5
         )
         quick_result = (ok, msg)
 
@@ -670,7 +889,7 @@ elif current_section == "Post Surplus":
         render_callout(st.session_state["ai_status_msg"], kind=st.session_state["ai_status_kind"])
 
     st.markdown('<div class="sl-section-title">Human Confirmation & FSSAI Safety Attestation</div>', unsafe_allow_html=True)
-    default_area = MYSURU_ZONES[st.session_state["mysuru_zone"]]["default_area"]
+    default_area = zone_cfg["default_area"]
 
     with st.form("confirm_surplus_form"):
         c1, c2 = st.columns(2)
@@ -735,14 +954,15 @@ elif current_section == "Post Surplus":
 
 
 # =============================================================================
-# VIEW 3: MATCH & ESCALATE (PREDICT, DECIDE, ACT & LEARN)
+# ADMIN PORTAL — VIEW 4: MATCH & ESCALATE (DYNAMIC KM, DIET FILTER, PIN)
 # =============================================================================
 elif current_section == "Match & Escalate":
     render_page_header(
         section="Match & Escalate",
-        title="Smart NGO Matching & Two-Stage Escalation",
-        subtitle="ML acceptance probability, reply-speed smoothing, and distance radius rank verified NGOs. Unanswered offers escalate from Priority #1 to Priority #2, then broadcast to all remaining eligible NGOs.",
+        title="Smart NGO Matching, Dynamic Road Distance & Escalation",
+        subtitle="ML acceptance probability, reply-speed smoothing, Veg-Only dietary filtering, and real Donor <-> NGO Mysuru Haversine distances rank verified NGOs live.",
         context_text=header_ctx,
+        breadcrumb_prefix="SurplusLink · Admin",
     )
 
     if st.session_state.get("last_feedback"):
@@ -761,8 +981,8 @@ elif current_section == "Match & Escalate":
         )
         if st.button("Create 50-Meal Sample Batch", type="primary"):
             ok, msg, _ = _post_and_match_now(
-                donor_name="Grand Spice Banquet",
-                location=CITY_PRESETS[st.session_state["city_preset"]]["default_area"],
+                donor_name="Gokulam Grand Banquet",
+                location=zone_cfg["default_area"],
                 food_item="Vegetable Pulao & Kurma",
                 quantity=50,
                 is_veg=True,
@@ -772,13 +992,16 @@ elif current_section == "Match & Escalate":
             st.rerun()
         selected_listing = None
         preview_qty = 50
+        preview_is_veg = True
+        preview_lat, preview_lng = zone_center_lat, zone_center_lng
     else:
         option_labels = []
         option_map = {}
         default_idx = 0
         for idx, item in enumerate(active_pool):
             stage_tag = "BROADCAST" if (item["status"] == "open" and item.get("broadcast_mode")) else item["status"].upper()
-            label = f"#{item['id']} — {item['food_item']} ({item['quantity']} meals · {item['donor_name']} · {stage_tag})"
+            diet_tag = "Veg" if item["is_veg"] else "Non-Veg"
+            label = f"#{item['id']} — {item['food_item']} ({item['quantity']} {diet_tag} · {item['donor_name']} · {stage_tag})"
             option_labels.append(label)
             option_map[label] = item
             if st.session_state.get("selected_listing_id") == item["id"]:
@@ -788,6 +1011,9 @@ elif current_section == "Match & Escalate":
         selected_listing = option_map[selected_label]
         st.session_state["selected_listing_id"] = int(selected_listing["id"])
         preview_qty = int(selected_listing["quantity"])
+        preview_is_veg = bool(selected_listing["is_veg"])
+        preview_lat = float(selected_listing["latitude"])
+        preview_lng = float(selected_listing["longitude"])
 
         now = datetime.now()
         safe_dt = datetime.fromisoformat(selected_listing["safe_until"])
@@ -798,7 +1024,8 @@ elif current_section == "Match & Escalate":
                 dict(r)
                 for r in conn.execute(
                     """
-                    SELECT o.*, n.name AS ngo_name, n.has_vehicle, n.distance_km
+                    SELECT o.*, n.name AS ngo_name, n.has_vehicle, n.distance_km,
+                           n.latitude AS ngo_lat, n.longitude AS ngo_lng, n.location AS ngo_location
                     FROM offers o
                     JOIN ngos n ON n.id = o.ngo_id
                     WHERE o.listing_id = ?
@@ -807,6 +1034,10 @@ elif current_section == "Match & Escalate":
                     (selected_listing["id"],),
                 ).fetchall()
             ]
+        for o in offers_for_listing:
+            o["distance_km"] = compute_mysuru_distance_km(
+                preview_lat, preview_lng, o["ngo_lat"], o["ngo_lng"]
+            )
 
         pending_priority = next(
             (o for o in offers_for_listing if o["status"] == "pending" and not o["is_broadcast"]),
@@ -845,8 +1076,8 @@ elif current_section == "Match & Escalate":
 
         render_kpi_grid(
             [
-                {"label": "Batch Quantity", "value": f"{selected_listing['quantity']} meals", "sub": "Veg" if selected_listing["is_veg"] else "Non-Veg"},
-                {"label": "Dispatch Stage", "value": stage_display, "sub": selected_listing["donor_name"]},
+                {"label": "Batch Quantity", "value": f"{selected_listing['quantity']} meals", "sub": "Vegetarian" if preview_is_veg else "Non-Vegetarian (Veg-Only excluded)"},
+                {"label": "Dispatch Stage", "value": stage_display, "sub": f"{selected_listing['donor_name']} ({selected_listing['location']})"},
                 {
                     "label": "Safe-Until Countdown",
                     "value": safe_label,
@@ -878,6 +1109,9 @@ elif current_section == "Match & Escalate":
         weekday=selected_listing["weekday"] if selected_listing else None,
         hour_of_day=cooked_dt.hour,
         max_distance_km=current_radius,
+        is_veg=preview_is_veg,
+        donor_lat=preview_lat,
+        donor_lng=preview_lng,
         db_path=DEFAULT_DB_PATH,
     )
 
@@ -890,8 +1124,9 @@ elif current_section == "Match & Escalate":
                 {
                     "Rank": idx + 1,
                     "NGO Name": r["name"],
-                    "Distance (km)": r["distance_km"],
+                    "Road Distance (km)": r["distance_km"],
                     "Capacity": r["capacity"],
+                    "Dietary Policy": r["dietary_policy"],
                     "Transport": r["vehicle_label"],
                     "Predicted Acceptance (%)": r["predicted_acceptance_pct"],
                     "Typical Reply (min)": r["smoothed_wait_minutes"],
@@ -903,11 +1138,35 @@ elif current_section == "Match & Escalate":
         )
         st.dataframe(display_df, use_container_width=True, hide_index=True)
 
-    # Live Offer Controls: Priority Stage, Broadcast-to-All Stage, or Volunteer Pickup
+    # Interactive OpenStreetMap preview for this batch's Donor <-> NGO coverage & active routes
     if selected_listing is not None:
+        overlay = get_map_overlay_data(db_path=DEFAULT_DB_PATH)
+        listing_routes = [r for r in overlay["active_routes"] if r["listing_id"] == int(selected_listing["id"])]
+        with st.expander("OpenStreetMap Coverage & Route View for Selected Batch", expanded=True):
+            render_mysuru_osm_map(
+                center_lat=preview_lat,
+                center_lng=preview_lng,
+                radius_km=current_radius,
+                ngos=overlay["ngos"],
+                kitchens=[
+                    {
+                        "name": selected_listing["donor_name"],
+                        "location": selected_listing["location"],
+                        "latitude": preview_lat,
+                        "longitude": preview_lng,
+                        "active_count": 1,
+                        "delivered_meals": 0,
+                    }
+                ],
+                routes=listing_routes,
+                theme_mode=current_mode,
+                height_px=340,
+                focus_label=f"{selected_listing['donor_name']} ({selected_listing['location']})",
+            )
+
         if selected_listing["status"] == "open" and pending_priority is not None:
             st.markdown(
-                f'<div class="sl-section-title">Priority Offer #{pending_priority["escalated_rank"]} · {pending_priority["ngo_name"]} (Awaiting Reply)</div>',
+                f'<div class="sl-section-title">Priority Offer #{pending_priority["escalated_rank"]} · {pending_priority["ngo_name"]} (~{pending_priority["distance_km"]:.1f} km · Awaiting Reply)</div>',
                 unsafe_allow_html=True,
             )
             b1, b2, b3 = st.columns(3)
@@ -927,7 +1186,7 @@ elif current_section == "Match & Escalate":
                 st.session_state["last_feedback"] = (
                     "success",
                     f"**{pending_priority['ngo_name']}** accepted Offer #{pending_priority['escalated_rank']}. "
-                    f"Pickup collection deadline set to **{deadline_hm}** ({PICKUP_WINDOW_MINUTES}-min limit, capped at safe-until).",
+                    f"Generated Handover PIN **{acc_res.get('handover_pin', '----')}** · Pickup limit **{deadline_hm}**.",
                 )
                 st.rerun()
 
@@ -983,13 +1242,13 @@ elif current_section == "Match & Escalate":
                 unsafe_allow_html=True,
             )
             render_callout(
-                "Priority rounds timed out or were declined. This batch is now broadcast simultaneously to all remaining verified Mysuru NGOs within the active radius. First claim locks the pickup with a 30-min collection deadline.",
+                "Priority rounds timed out or were declined. This batch is now broadcast simultaneously to all remaining verified, diet-compatible Mysuru NGOs within the active radius.",
                 kind="warn",
             )
             cols = st.columns(min(3, len(pending_broadcasts)))
             for idx, b_offer in enumerate(pending_broadcasts):
                 col = cols[idx % len(cols)]
-                btn_label = f"Claim as {b_offer['ngo_name']} ({b_offer['distance_km']:.1f} km)"
+                btn_label = f"Claim as {b_offer['ngo_name']} (~{b_offer['distance_km']:.1f} km)"
                 if col.button(btn_label, key=f"bcast_claim_{b_offer['id']}", type="primary" if idx == 0 else "secondary", use_container_width=True):
                     acc_res = respond_to_offer(
                         offer_id=int(b_offer["id"]),
@@ -1005,43 +1264,69 @@ elif current_section == "Match & Escalate":
                     )
                     st.session_state["last_feedback"] = (
                         "success",
-                        f"**{b_offer['ngo_name']}** claimed the batch from the Broadcast Pool. Pickup deadline set to **{deadline_hm}** and sibling offers closed.",
+                        f"**{b_offer['ngo_name']}** claimed from Broadcast Pool! Handover PIN: **{acc_res.get('handover_pin', '----')}** · Pickup limit **{deadline_hm}**.",
                     )
                     st.rerun()
 
         elif selected_listing["status"] == "claimed":
-            st.markdown('<div class="sl-section-title">Pickup Transport & Delivery Confirmation</div>', unsafe_allow_html=True)
+            st.markdown('<div class="sl-section-title">Pickup Transport & 4-Digit Handover PIN Confirmation</div>', unsafe_allow_html=True)
             needs_volunteer = accepted_offer is not None and not bool(accepted_offer["has_vehicle"])
             listing_key = str(selected_listing["id"])
 
             if needs_volunteer:
                 render_callout(
-                    f"**{accepted_offer['ngo_name']}** does not operate its own pickup vehicle. Assign a Mysuru volunteer driver from the transport pool below.",
+                    f"**{accepted_offer['ngo_name']}** does not operate its own pickup vehicle. Select an available, capacity-matched Mysuru volunteer driver below.",
                     kind="warn",
                 )
+
+            drv_statuses = get_volunteer_driver_statuses(
+                quantity=int(selected_listing["quantity"]),
+                exclude_listing_id=int(selected_listing["id"]),
+                db_path=DEFAULT_DB_PATH,
+            )
             volunteer_options = ["NGO Own Vehicle"] + [
-                f"{v['name']} — {v['vehicle']} ({v['area']})" for v in VOLUNTEER_DRIVERS
+                d["option_label"] for d in drv_statuses if d["eligible"]
             ]
-            default_idx = 1 if needs_volunteer else 0
-            chosen_driver = st.selectbox(
-                "Assigned Pickup Transport",
+            current_assigned = selected_listing.get("assigned_driver")
+            if current_assigned and current_assigned not in volunteer_options:
+                volunteer_options.insert(0, current_assigned)
+            default_idx = 0 if current_assigned else (1 if (needs_volunteer and len(volunteer_options) > 1) else 0)
+
+            tr_col, pin_col = st.columns([2, 1])
+            chosen_driver = tr_col.selectbox(
+                "Assigned Pickup Transport (Capacity & Availability Filtered)",
                 volunteer_options,
                 index=default_idx,
                 key=f"driver_select_{listing_key}",
             )
-            st.session_state["assigned_volunteers"][listing_key] = chosen_driver
+            admin_pin_in = pin_col.text_input(
+                "4-Digit Pickup Handover PIN",
+                max_chars=4,
+                placeholder="Enter batch PIN",
+                key=f"admin_pin_input_{listing_key}",
+            )
+            if selected_listing.get("handover_pin"):
+                st.caption(
+                    f"Active batch Handover PIN (held by {accepted_offer['ngo_name'] if accepted_offer else 'NGO'} / driver): "
+                    f"`{selected_listing['handover_pin']}`"
+                )
 
-            if st.button("Confirm Pickup & Mark Delivered", type="primary"):
-                mark_delivered(
-                    int(selected_listing["id"]),
-                    assigned_driver=chosen_driver,
-                    db_path=DEFAULT_DB_PATH,
-                )
-                st.session_state["last_feedback"] = (
-                    "success",
-                    f"Delivery confirmed ({chosen_driver}) and permanently recorded in Donations Log.",
-                )
-                st.rerun()
+            if st.button("Verify PIN & Confirm Delivered", type="primary"):
+                try:
+                    mark_delivered(
+                        int(selected_listing["id"]),
+                        assigned_driver=chosen_driver,
+                        handover_pin=admin_pin_in,
+                        require_pin=True,
+                        db_path=DEFAULT_DB_PATH,
+                    )
+                    st.session_state["last_feedback"] = (
+                        "success",
+                        f"Handover PIN verified! Delivery confirmed ({chosen_driver}) and permanently recorded in Donations Log.",
+                    )
+                    st.rerun()
+                except ValueError as exc:
+                    render_callout(str(exc), kind="danger", title="Handover PIN Mismatch")
 
             st.markdown("---")
             st.markdown(
@@ -1050,8 +1335,7 @@ elif current_section == "Match & Escalate":
             )
             render_callout(
                 f"Claimed batches have a **{PICKUP_WINDOW_MINUTES}-minute pickup limit** (capped at safe-until). "
-                "If the NGO cancels after accepting or fails to arrive in time, their ML reliability score is penalized and the batch automatically alerts the next ranked NGO. "
-                "Donors can also rescind before physical pickup with a reason without penalizing the NGO.",
+                "If the NGO cancels or fails to arrive in time, their old Handover PIN is invalidated, their ML reliability score is penalized, and the next ranked NGO is alerted automatically.",
                 kind="info",
             )
 
@@ -1154,7 +1438,6 @@ elif current_section == "Match & Escalate":
                         )
                         st.rerun()
 
-        # Donor rescind option also available while listing is still OPEN (priority or broadcast)
         if selected_listing["status"] == "open":
             open_key = str(selected_listing["id"])
             with st.expander("Donor Rescind Donation (Before NGO Claims)", expanded=False):
@@ -1202,6 +1485,7 @@ elif current_section == "Match & Escalate":
                         {
                             "Round": "Broadcast" if o["is_broadcast"] else f"Priority #{o['escalated_rank']}",
                             "NGO": o["ngo_name"],
+                            "Road km": o["distance_km"],
                             "Status": o["status"].replace("_", " ").title(),
                             "Reply (min)": f"{o['reply_minutes']:.1f}" if o["reply_minutes"] is not None else "Pending",
                             "Notes / Reason": o.get("cancel_reason") or "—",
@@ -1214,21 +1498,23 @@ elif current_section == "Match & Escalate":
 
 
 # =============================================================================
-# VIEW 4: DONATIONS LOG & GOVERNANCE (AUDIT LOG, ADMIN VERIFICATION, DRIVERS)
+# ADMIN PORTAL — VIEW 5: DONATIONS LOG & LIVE VOLUNTEER FLEET
 # =============================================================================
 elif current_section == "Donations Log":
     render_page_header(
         section="Donations Log",
-        title="Delivery Log, Safety Records & NGO Governance",
-        subtitle="Auditable donor delivery history with FSSAI safety confirmations, admin NGO registration review, and volunteer transport coverage.",
+        title="Delivery Audit Log & Live Mysuru Volunteer Fleet",
+        subtitle="Auditable donor delivery history with FSSAI safety confirmations and real-time volunteer driver capacity & availability tracking.",
         context_text=header_ctx,
+        breadcrumb_prefix="SurplusLink · Admin",
     )
 
     sub_view = st.radio(
         "Section",
-        options=["Delivery & Safety Log", f"Admin NGO Verification ({pending_ngo_count} Pending)", "Volunteer Transport Pool"],
+        options=["Delivery & Safety Log", "Live Volunteer Transport Pool"],
         horizontal=True,
         label_visibility="collapsed",
+        key="admin_donations_subview",
     )
 
     if sub_view == "Delivery & Safety Log":
@@ -1237,10 +1523,12 @@ elif current_section == "Donations Log":
         search_q = f_col1.text_input(
             "Search by donor, dish, NGO, or driver",
             placeholder="Filter delivery records...",
+            key="admin_log_search",
         ).strip().lower()
         status_filter = f_col2.selectbox(
             "Status Filter",
             options=["All", "Delivered", "Claimed", "Open", "Broadcast", "Cancelled", "Refused", "Expired"],
+            key="admin_log_status",
         )
 
         filtered_records = []
@@ -1273,6 +1561,7 @@ elif current_section == "Donations Log":
                     "Donor Kitchen": row["donor_name"],
                     "Food Item": row["food_item"],
                     "Meals": row["quantity"],
+                    "Diet": "Veg" if row["is_veg"] else "Non-Veg",
                     "FSSAI": "Confirmed" if row.get("fssai_confirmed") else "Refused",
                     "Claiming NGO": row.get("claimed_by_ngo") or "Unclaimed",
                     "Transport": row.get("assigned_driver") or "Pending",
@@ -1288,52 +1577,30 @@ elif current_section == "Donations Log":
             st.caption(f"Showing {len(filtered_records)} audited batch record(s).")
             st.dataframe(pd.DataFrame(filtered_records), use_container_width=True, hide_index=True)
 
-    elif sub_view.startswith("Admin NGO Verification"):
-        render_callout(
-            "Unverified or suspended NGOs are strictly blocked from receiving priority offers or claiming broadcast surplus. Approve registration documents below to admit an NGO into live matching.",
-            kind="info",
-        )
-        all_ngos = get_ngos(verified_only=False, db_path=DEFAULT_DB_PATH)
-        for ngo in all_ngos:
-            status = ngo.get("verification_status", "verified" if ngo["is_verified"] else "pending")
-            col_info, col_action = st.columns([3, 1])
-            with col_info:
-                vehicle_str = "Own vehicle" if ngo["has_vehicle"] else "Requires volunteer transport"
-                st.markdown(
-                    f"**{ngo['name']}** · {ngo['distance_km']:.1f} km · Capacity {ngo['capacity']} meals · {vehicle_str}"
-                )
-                st.caption(
-                    f"Status: {status.upper()} · Reg ID: {ngo.get('registration_id', 'N/A')} · {ngo.get('documents_note', '')}"
-                )
-            with col_action:
-                if status != "verified":
-                    if st.button("Approve NGO", key=f"approve_ngo_{ngo['id']}", type="primary", use_container_width=True):
-                        set_ngo_verification_status(int(ngo["id"]), "verified", db_path=DEFAULT_DB_PATH)
-                        st.rerun()
-                else:
-                    if st.button("Suspend", key=f"suspend_ngo_{ngo['id']}", use_container_width=True):
-                        set_ngo_verification_status(int(ngo["id"]), "suspended", db_path=DEFAULT_DB_PATH)
-                        st.rerun()
-            st.markdown("---")
-
     else:
-        st.caption("Active volunteer drivers dispatched automatically when a claiming NGO lacks its own pickup vehicle.")
+        st.caption(
+            "Mysuru volunteer drivers with live Busy/Available tracking and strict meal-capacity enforcement. "
+            "Drivers can sign into the Volunteer Driver Portal to accept matching pickups."
+        )
+        fleet = get_volunteer_driver_statuses(db_path=DEFAULT_DB_PATH)
         vol_df = pd.DataFrame(
             [
                 {
                     "Volunteer Driver": v["name"],
+                    "Login Handle": f"@{v['username']}",
                     "Vehicle Type": v["vehicle"],
-                    "Capacity (Meals)": v["capacity_meals"],
+                    "Max Capacity (Meals)": v["capacity_meals"],
                     "Coverage Corridor": v["area"],
+                    "Live Status": v["status_label"],
                 }
-                for v in VOLUNTEER_DRIVERS
+                for v in fleet
             ]
         )
         st.dataframe(vol_df, use_container_width=True, hide_index=True)
 
 
 # =============================================================================
-# VIEW 5: ANALYTICS & PROOF (EXPLAIN & PROVE)
+# ADMIN PORTAL — VIEW 6: ANALYTICS & PROOF (EXPLAIN & PROVE)
 # =============================================================================
 elif current_section == "Analytics & Proof":
     render_page_header(
@@ -1341,6 +1608,7 @@ elif current_section == "Analytics & Proof":
         title="Impact Evidence, Forecast Back-Test & 400-Donation Simulation",
         subtitle="Quantifying 30-day rescue impact, scikit-learn classifier accuracy, zero-bias weekday forecasting, and multi-seed simulation gains over proximity-only rules.",
         context_text=header_ctx,
+        breadcrumb_prefix="SurplusLink · Admin",
     )
 
     st.markdown('<div class="sl-section-title">Meals Delivered in the Last 30 Days</div>', unsafe_allow_html=True)

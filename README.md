@@ -1,28 +1,31 @@
-# SurplusLink — Byte Crew (Team ID: 26NGB20260)
+# SurplusLink Mysuru — Intelligent Surplus Food Redistribution
 
-Cooked surplus food redistribution platform for **Next Gen Buildathon (Chapter 2)**, built by **Byte Crew** as a **6-step closed-loop Intelligent System** (`Perceive → Predict → Decide → Act → Learn → Explain`) using Python 3.12 (3.11+ compatible), SQLite, scikit-learn, pandas, Altair, Google Gemini (`google-genai`), and Streamlit.
+**Byte Crew · Team ID `26NGB20260` · Next Gen Buildathon Chapter 2**
 
-## Prototype Highlights
-- **Role-Focused Mysuru Portals (Donor, NGO & Admin)**: Switch cleanly between **Donor Portal** (kitchen overview, surplus posting, live pickup tracking, no-show reporting, penalty-free rescind, and FSSAI log), **NGO Portal** (verification gate, real incoming Priority & Broadcast offers, 30-min claimed pickup commitments, and reliability scorecard), and **Admin / Operations** (full 5-section control tower) with live **Light** (Pure White + Charcoal + Emerald) and **Dark** (Deep Slate + Steel Blue + Warm Amber) modes.
-- **One-Tap Repeat Donation & Multimodal AI Intake**: Mysuru kitchens can re-post common surpluses in one click, or type/upload a photo for Google Gemini (`gemini-4-hydrogen`) extraction with an automatic offline smart fallback and mandatory human FSSAI safety attestation.
-- **Safe-Until Timer Gate & Two-Stage Auto-Escalation ("Next NGO, Then All")**: Refuses expired batches, batches with `<15 min` remaining, or unattested listings. Logistic Regression + smoothed reply-time penalty + distance demotes unreliable nearby **Hope Kitchen (1.0 km)** below dependable Mysuru NGOs. Unanswered offers escalate from Priority #1 to Priority #2, then automatically broadcast to all remaining verified NGOs in range.
-- **30-Minute Pickup Deadline, No-Show Auto-Reassignment & Bidirectional Rescind**: Claimed batches get a 30-minute collection deadline (capped at `safe_until`). If an NGO cancels after accepting or fails to arrive in time, their ML reliability score is penalized and the batch automatically alerts the next ranked NGO (or Broadcast Pool). Donors can rescind before physical pickup with a reason without penalizing NGOs.
-- **Delivery Audit Log, Admin Verification Queue & 400-Donation Proof**: Searchable FSSAI delivery & cancellation log, live approval queue for pending Mysuru NGO registrations, Mysuru volunteer driver dispatch, 6 live Slide-8 KPIs, 30-day meals chart, zero-bias weekday forecast back-test, and 400-donation multi-seed simulation.
+Pure Python 3.12 + Streamlit + SQLite + scikit-learn + Altair + Google Gemini application for rescuing cooked surplus food across Mysuru before spoilage.
 
-## Quickstart (Local — Python 3.12 / 3.11+)
+## Key Capabilities
 
-```bash
-pip install -r requirements.txt
+- **4-Role Authentication Menu**: Salted `scrypt`-hashed credentials for **Admin**, **Donor Kitchen**, **NGO Partner**, and **Volunteer Driver**, paired with 1-click Demo Autofill on the Sign-In screen (and optional `ADMIN_PASSCODE` override via `.streamlit/secrets.toml` or environment variables).
+- **Full-CRUD Admin NGO Management**: Dedicated Admin `NGO Management` page to add Mysuru NGOs (auto-provisioning their login and coordinates), edit capacity, Mysuru neighborhood, dietary policy (`Veg-Only` vs `Veg & Non-Veg`), vehicle availability, and approve/suspend partners live.
+- **Interactive OpenStreetMap Coverage**: Zero-API-key Leaflet + OpenStreetMap visual map (Light OSM tiles in Light Mode, Carto Dark Matter tiles in Dark Mode) showing Mysuru donor kitchens, verified vs. pending NGOs, live `Max Dispatch Radius (km)` coverage circle, and active Donor → NGO pickup routes.
+- **Operational Realism Safeguards**:
+  - Dynamic Donor ↔ NGO road-adjusted Haversine distances (`km * 1.25`) from real Mysuru neighborhood coordinates.
+  - Strict **Veg-Only NGO** dietary filtering on Non-Veg batches.
+  - **4-Digit Pickup Handover PIN** generated on NGO claim, verified at delivery, and cleared/rotated on cancel or no-show.
+  - **Volunteer Driver Fleet** capacity (`capacity_meals >= quantity`) and busy-status locking to prevent double-booking.
+  - Two-stage auto-escalation (`Priority #1 -> Priority #2 -> Broadcast Pool`) + 30-minute pickup deadline no-show auto-reassignment + penalty-free donor rescind.
+
+## Run Locally (Windows PowerShell)
+
+```powershell
+python -m pip install -r requirements.txt
 python seed.py
-pytest
 streamlit run app.py
 ```
 
-## Deploy on Streamlit Community Cloud
-1. Push this repository to GitHub.
-2. Open [share.streamlit.io](https://share.streamlit.io) and select **Create app**.
-3. Choose Python **3.12** under **Advanced settings**, point to main file `app.py`, and add your secret:
-   ```toml
-   GEMINI_API_KEY = "your-google-ai-studio-key"
-   ```
-4. Deploy — `surplus.db` auto-initializes and seeds cleanly on startup, and demo data can be reset anytime from the sidebar.
+## Run Automated Checks
+
+```powershell
+python tests/test_core.py
+```
