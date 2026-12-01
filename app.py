@@ -9,9 +9,20 @@ auto-reassignment, bidirectional rescind controls, FSSAI safety records, and liv
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import importlib
+import inspect
 
 import pandas as pd
 import streamlit as st
+
+import db as _db_mod
+import ui_theme as _ui_theme_mod
+
+# Guard against Streamlit Community Cloud keeping stale helper modules in sys.modules on hot-reload
+if not hasattr(_db_mod, "get_ngo_portal_data") or not hasattr(_db_mod, "get_donor_summary"):
+    _db_mod = importlib.reload(_db_mod)
+if "breadcrumb_prefix" not in inspect.signature(_ui_theme_mod.render_page_header).parameters:
+    _ui_theme_mod = importlib.reload(_ui_theme_mod)
 
 from db import (
     DEFAULT_DB_PATH,
