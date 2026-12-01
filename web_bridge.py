@@ -16,6 +16,7 @@ from db import (
     MYSURU_ZONES,
     NON_PERISHABLE_STORAGE_MODES,
     authenticate_user_detailed,
+    broadcast_to_remaining_drivers,
     create_and_dispatch_surplus,
     create_auth_session,
     create_priority_driver_offer,
@@ -40,8 +41,10 @@ from db import (
     get_volunteer_driver_statuses,
     handle_claimed_pickup_failure,
     mark_delivered,
+    opt_in_open_pickup_driver,
     rank_drivers_for_listing,
     rank_ngos_for_listing,
+    release_pickup_driver,
     rescind_listing_by_donor,
     respond_to_driver_offer,
     respond_to_offer,
@@ -49,7 +52,9 @@ from db import (
 from intake_ai import (
     HINDI_SAMPLE_NOTE,
     KANNADA_SAMPLE_NOTE,
+    estimate_portions_from_input,
     get_openrouter_status,
+    infer_allergens_from_food,
     list_openrouter_models,
     parse_surplus_intake,
     suggest_expiry_window,
@@ -257,7 +262,22 @@ def _handle(action: str, payload: dict[str, Any]) -> dict[str, Any]:
             is_veg=bool(parsed.get("is_veg", True)),
             offline_mode=offline_mode,
         )
-        return {"ok": True, "parsed": parsed, "validation": valid_res, "expiry": expiry_res}
+        portion_res = estimate_portions_from_input(
+            text=sentence,
+            image_bytes=image_bytes,
+            image_mime=image_mime,
+            offline_mode=offline_mode,
+        )
+        inferred_all = infer_allergens_from_food(str(parsed.get("food_name") or sentence))
+        if not parsed.get("allergens") and inferred_all:
+            parsed["allergens"] = inferred_all
+        return {
+            "ok": True,
+            "parsed": parsed,
+            "validation": valid_res,
+            "expiry": expiry_res,
+            "portion": portion_res,
+        }
 
     if action == "post_surplus":
         _ensure_ready()
@@ -323,6 +343,15 @@ def _handle(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         )
         return {"ok": True, "result": res}
 
+    if action == "broadcast_driver_offers":
+        _ensure_ready()
+        res = broadcast_to_remaining_drivers(
+            listing_id=int(payload["listing_id"]),
+            include_previously_declined=bool(payload.get("include_previously_declined", True)),
+            db_path=DEFAULT_DB_PATH,
+        )
+        return {"ok": True, "result": res}
+
     if action == "respond_driver_offer":
         _ensure_ready()
         res = respond_to_driver_offer(
@@ -340,6 +369,24 @@ def _handle(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         res = escalate_driver_offer(
             listing_id=int(payload["listing_id"]),
             timeout_minutes=float(payload.get("timeout_minutes", 15.0)),
+            db_path=DEFAULT_DB_PATH,
+        )
+        return {"ok": True, "result": res}
+
+    if action == "opt_in_driver_pickup":
+        _ensure_ready()
+        res = opt_in_open_pickup_driver(
+            listing_id=int(payload["listing_id"]),
+            driver_name=str(payload["driver_name"]),
+            db_path=DEFAULT_DB_PATH,
+        )
+        return {"ok": True, "result": res}
+
+    if action == "release_driver_pickup":
+        _ensure_ready()
+        res = release_pickup_driver(
+            listing_id=int(payload["listing_id"]),
+            driver_name=str(payload["driver_name"]),
             db_path=DEFAULT_DB_PATH,
         )
         return {"ok": True, "result": res}
@@ -449,7 +496,7 @@ def _build_preview_html() -> str:
     button:disabled { opacity: .6; cursor: not-allowed; }
     input, select { font: inherit; background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font-size: 14px; }
     .composer-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    .composer-bar input[type="text"] { flex: 1 1 320px; font-size: 15px; padding: 11px 13px; }
+    .composer-bar input[type="text"] { flex: 1 1 300px; font-size: 15px; padding: 11px 13px; }
     details { margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; background: var(--surface-2); }
     summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--ink); }
     .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-top: 12px; }
@@ -458,14 +505,19 @@ def _build_preview_html() -> str:
     .banner.ok { background: var(--accent-soft); border-color: var(--accent); }
     .banner.warn { background: var(--warn-soft); border-color: var(--warn); }
     .banner.err { background: var(--danger-soft); border-color: var(--danger); }
-    .list { display: grid; gap: 10px; }
-    .batch { border: 1px solid var(--border); background: var(--surface); border-radius: 12px; padding: 14px; }
+    .list { display: grid; gap: 12px; }
+    .batch { border: 1px solid var(--border); background: var(--surface); border-radius: 12px; padding: 16px; }
     .batch-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }
-    .batch-title { font-weight: 700; font-size: 15px; }
-    .batch-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .batch-title { font-weight: 700; font-size: 16px; }
+    .batch-meta { font-size: 13px; color: var(--muted); margin-top: 4px; }
+    .sub-box { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+    .sub-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: 8px; }
+    .review-card { margin-top: 14px; border: 2px solid var(--accent); border-radius: 12px; padding: 16px; background: var(--surface); }
     .pin { display: inline-block; font-family: ui-monospace, monospace; font-weight: 800; padding: 3px 9px; border-radius: 6px; border: 1px dashed var(--accent); background: var(--accent-soft); color: var(--accent); }
     .hidden { display: none !important; }
     .muted { color: var(--muted); font-size: 13px; }
+    .allergen-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
+    .allergen-row label { flex-direction: row; align-items: center; gap: 6px; font-weight: 500; color: var(--ink); }
   </style>
 </head>
 <body>
@@ -482,13 +534,11 @@ def _build_preview_html() -> str:
     <div id="feedback" class="banner hidden"></div>
 
     <div id="authView" class="card">
-      <div class="row" style="justify-content:space-between; margin-bottom:12px;">
-        <div>
-          <h2 style="margin:0 0 4px;">Cooked food has hours, not days.</h2>
-          <div class="muted">Sign in to post surplus food, claim priority offers, or coordinate Mysuru pickups.</div>
-        </div>
+      <div style="margin-bottom:12px;">
+        <h2 style="margin:0 0 4px;">Cooked food has hours, not days.</h2>
+        <div class="muted">Sign in to post surplus food, claim priority offers, or coordinate Mysuru pickups.</div>
       </div>
-      <div class="form-grid" style="max-width:680px;">
+      <div class="form-grid" style="max-width:720px;">
         <label>Role
           <select id="loginRole">
             <option value="admin">Admin</option>
@@ -502,10 +552,10 @@ def _build_preview_html() -> str:
       </div>
       <div class="row" style="margin-top:12px;">
         <button id="signInBtn" type="button" class="primary">Sign In</button>
-        <details style="margin:0; padding:6px 12px;">
-          <summary>Quick Demo Accounts</summary>
-          <div id="demoBtns" class="row" style="margin-top:8px;"></div>
-        </details>
+      </div>
+      <div class="sub-box" style="margin-top:14px;">
+        <div class="sub-title">Quick Demo Accounts (Click to Autofill)</div>
+        <div id="demoBtns" class="row"></div>
       </div>
     </div>
 
@@ -523,28 +573,78 @@ def _build_preview_html() -> str:
             <option value="hi-IN">HI</option>
           </select>
           <button id="micBtn" type="button">Speak</button>
-          <button id="submitBatchBtn" type="button" class="primary">Post Surplus Batch</button>
+          <button id="analyzeBtn" type="button" class="primary">Analyze &amp; Review</button>
+          <button id="manualBtn" type="button">Manual Entry</button>
         </div>
+
         <details>
-          <summary>Customize Details (Kitchen, Storage, Allergens, Expiry &amp; Split)</summary>
+          <summary>Options: Attach Dish Photo, Load Voice / Quick Templates, or Offline Parser</summary>
           <div class="form-grid">
-            <label>Donor Kitchen<select id="donorSelect"></select></label>
-            <label>Pickup Area<select id="locSelect"></select></label>
-            <label>Food Category
-              <select id="perishSelect">
+            <label>Quick Example / Voice Note
+              <select id="tplSelect">
+                <option value="50 plates vegetable pulao & kurma ready now, safe for 4 hours">Vegetable Pulao &amp; Kurma (50 meals)</option>
+                <option value="75 plates bisibelebath and curd rice hot held, safe 3.5 hours">Bisibelebath &amp; Curd Rice (75 meals)</option>
+                <option value="40 sealed rice and dal dry ration kits, safe for 48 hours">Dry Ration Kits (40 packs, Non-Perishable)</option>
+                <option value="kannada">Kannada Voice Sample (Mysuru Kitchen)</option>
+                <option value="hindi">Hindi Voice Sample (Mysuru Kitchen)</option>
+              </select>
+            </label>
+            <label>Dish / Vessel Photo (Optional for AI portion count)
+              <input id="photoInput" type="file" accept="image/png,image/jpeg,image/webp" />
+            </label>
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <button id="loadTplBtn" type="button">Load Selected Example into Input</button>
+            <label style="flex-direction:row; align-items:center; gap:6px;"><input id="offlineModeCheck" type="checkbox" /> Offline Parser Only (skip AI cloud call)</label>
+          </div>
+        </details>
+
+        <div id="reviewCard" class="review-card hidden">
+          <div class="batch-head">
+            <div class="batch-title">Step 2: Review &amp; Edit Before Posting</div>
+            <button id="discardReviewBtn" type="button">Discard Review</button>
+          </div>
+          <div class="muted" style="margin-top:4px;">Verify every extracted field, temperature/storage check, expiry window, and allergen notice before dispatching to Mysuru NGOs.</div>
+
+          <div class="form-grid">
+            <label>Dish / Food Item<input id="revFood" type="text" /></label>
+            <label>Portions (Meals)<input id="revQty" type="number" min="1" max="2000" value="50" /></label>
+            <label>Dietary Type
+              <select id="revDiet">
+                <option value="veg">Vegetarian</option>
+                <option value="nonveg">Non-Vegetarian</option>
+              </select>
+            </label>
+            <label>Perishability
+              <select id="revPerish">
                 <option value="perishable">Perishable (Cooked / Fresh)</option>
                 <option value="non_perishable">Non-Perishable (Packaged / Dry)</option>
               </select>
             </label>
-            <label>Storage Mode<select id="storageSelect"></select></label>
-            <label>Measured Temp °C (Optional)<input id="tempInput" type="text" placeholder="e.g. 68" /></label>
-            <label>Safe Window (hours)<input id="safeHoursInput" type="number" min="1" max="72" value="4" step="0.5" /></label>
+            <label>Donor Kitchen<select id="revDonor"></select></label>
+            <label>Pickup Area<select id="revLoc"></select></label>
+            <label>Storage Mode<select id="revStorage"></select></label>
+            <label>Measured Temp °C (Optional)<input id="revTemp" type="text" placeholder="e.g. 68 (hot) or 4 (chilled)" /></label>
+            <label>Safe Window (hours)<input id="revSafeHours" type="number" min="1" max="168" value="4" step="0.5" /></label>
           </div>
-          <div class="row" style="margin-top:10px;">
-            <label style="flex-direction:row; align-items:center; gap:6px;"><input id="fssaiCheck" type="checkbox" checked /> FSSAI hygienic preparation attested</label>
-            <label style="flex-direction:row; align-items:center; gap:6px;"><input id="splitCheck" type="checkbox" checked /> Auto-split large batches (&gt;120 meals)</label>
+
+          <div id="revPortionHint" class="banner ok hidden" style="margin-top:10px; margin-bottom:0;"></div>
+          <div id="revExpiryHint" class="banner warn hidden" style="margin-top:10px; margin-bottom:0;"></div>
+
+          <div class="sub-box">
+            <div class="sub-title">FSSAI Allergen &amp; Ingredient Advisories</div>
+            <div id="revAllergens" class="allergen-row"></div>
+            <label style="margin-top:8px;">Additional Allergen Notes<input id="revAllergenNote" type="text" placeholder="e.g., Contains cashews & ghee" /></label>
           </div>
-        </details>
+
+          <div class="row" style="margin-top:12px; justify-content:space-between;">
+            <div class="row">
+              <label style="flex-direction:row; align-items:center; gap:6px; color:var(--ink);"><input id="revFssai" type="checkbox" checked /> FSSAI hygienic preparation attested</label>
+              <label style="flex-direction:row; align-items:center; gap:6px; color:var(--ink);"><input id="revSplit" type="checkbox" checked /> Auto-split batches &gt; 120 meals</label>
+            </div>
+            <button id="confirmPostBtn" type="button" class="primary">Confirm &amp; Post Surplus Batch</button>
+          </div>
+        </div>
       </div>
 
       <div id="queueSection" class="list" style="margin-top:14px;"></div>
@@ -552,7 +652,14 @@ def _build_preview_html() -> str:
   </div>
 
   <script>
-    const state = { sid: localStorage.getItem("sl_sid") || "", data: null, tab: "post", theme: localStorage.getItem("sl_theme") || "light" };
+    const state = {
+      sid: localStorage.getItem("sl_sid") || "",
+      data: null,
+      tab: "post",
+      theme: localStorage.getItem("sl_theme") || "light",
+      photoB64: "",
+      photoMime: "image/jpeg"
+    };
     const $ = (id) => document.getElementById(id);
 
     function applyTheme() {
@@ -608,8 +715,24 @@ def _build_preview_html() -> str:
       }
     }
 
+    function syncStorageOptions(selectedVal) {
+      const d = state.data;
+      if (!d) return;
+      const stSel = $("revStorage");
+      const perish = $("revPerish").value;
+      const modes = perish === "non_perishable" ? (d.non_perishable_storage_modes || []) : (d.perishable_storage_modes || []);
+      clearEl(stSel);
+      for (const mode of modes) {
+        const opt = document.createElement("option");
+        opt.value = mode;
+        opt.textContent = mode;
+        stSel.appendChild(opt);
+      }
+      if (selectedVal && modes.includes(selectedVal)) stSel.value = selectedVal;
+    }
+
     function populateOptions(d) {
-      const donorSel = $("donorSelect");
+      const donorSel = $("revDonor");
       if (!donorSel.options.length) {
         for (const item of d.sample_donors || []) {
           const opt = document.createElement("option");
@@ -618,7 +741,12 @@ def _build_preview_html() -> str:
           donorSel.appendChild(opt);
         }
       }
-      const locSel = $("locSelect");
+      if (d.user && d.user.role === "donor") {
+        const ownName = d.user.entity_ref || d.user.display_name;
+        if ([...donorSel.options].some(o => o.value === ownName)) donorSel.value = ownName;
+      }
+
+      const locSel = $("revLoc");
       if (!locSel.options.length) {
         for (const loc of d.neighborhoods || []) {
           const opt = document.createElement("option");
@@ -627,15 +755,20 @@ def _build_preview_html() -> str:
           locSel.appendChild(opt);
         }
       }
-      const stSel = $("storageSelect");
-      if (!stSel.options.length) {
-        for (const mode of d.perishable_storage_modes || []) {
-          const opt = document.createElement("option");
-          opt.value = mode;
-          opt.textContent = mode;
-          stSel.appendChild(opt);
+      if (!$("revStorage").options.length) syncStorageOptions();
+
+      const allWrap = $("revAllergens");
+      if (!allWrap.childNodes.length) {
+        for (const alg of d.fssai_allergens || []) {
+          const lbl = document.createElement("label");
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.value = alg;
+          lbl.append(cb, document.createTextNode(alg));
+          allWrap.appendChild(lbl);
         }
       }
+
       const demos = $("demoBtns");
       clearEl(demos);
       const roleFilter = $("loginRole").value;
@@ -646,8 +779,421 @@ def _build_preview_html() -> str:
         b.addEventListener("click", () => {
           $("loginUser").value = acc.username;
           $("loginPass").value = acc.demo_passcode || "";
+          showFeedback("Autofilled " + acc.display_name + ". Click Sign In to continue.", "ok");
         });
         demos.appendChild(b);
+      }
+    }
+
+    function openReviewCard(data) {
+      $("revFood").value = data.food_item || "";
+      $("revQty").value = String(data.quantity || 50);
+      $("revDiet").value = data.is_veg === false ? "nonveg" : "veg";
+      $("revPerish").value = data.perishability_type === "non_perishable" ? "non_perishable" : "perishable";
+      syncStorageOptions(data.storage_mode || "");
+      $("revSafeHours").value = String(data.safe_hours || 4);
+      $("revAllergenNote").value = data.allergen_notes || "";
+      const chosen = new Set((data.allergens || []).map(x => String(x)));
+      for (const cb of $("revAllergens").querySelectorAll("input[type='checkbox']")) {
+        cb.checked = chosen.has(cb.value);
+      }
+      const ph = $("revPortionHint");
+      if (data.portion_hint) { ph.textContent = data.portion_hint; ph.classList.remove("hidden"); }
+      else ph.classList.add("hidden");
+      const eh = $("revExpiryHint");
+      if (data.expiry_hint) { eh.textContent = data.expiry_hint; eh.classList.remove("hidden"); }
+      else eh.classList.add("hidden");
+      $("reviewCard").classList.remove("hidden");
+      $("reviewCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    function makePinBadge(pin) {
+      const s = document.createElement("span");
+      s.className = "pin";
+      s.textContent = "PIN " + pin;
+      return s;
+    }
+
+    function appendHandoverBar(parentEl, listing, transportOptions) {
+      const box = document.createElement("div");
+      box.className = "sub-box";
+      const st = document.createElement("div");
+      st.className = "sub-title";
+      st.textContent = "Pickup Transport & PIN Handover";
+      box.appendChild(st);
+
+      const row = document.createElement("div");
+      row.className = "row";
+      const trSel = document.createElement("select");
+      for (const optVal of transportOptions) {
+        const o = document.createElement("option");
+        o.value = optVal;
+        o.textContent = optVal;
+        trSel.appendChild(o);
+      }
+      const pinIn = document.createElement("input");
+      pinIn.type = "text";
+      pinIn.maxLength = 4;
+      pinIn.placeholder = "4-digit PIN";
+      pinIn.style.width = "115px";
+      const delBtn = document.createElement("button");
+      delBtn.className = "primary";
+      delBtn.textContent = "Confirm Delivered";
+      delBtn.addEventListener("click", async () => {
+        const chosen = trSel.value;
+        if (chosen === "Awaiting Volunteer Driver Accept") {
+          showFeedback("No volunteer driver has accepted yet. Send/broadcast a driver offer or select NGO Own Vehicle.", "warn");
+          return;
+        }
+        try {
+          await api("/api/listings/deliver", "POST", {
+            listing_id: listing.id,
+            handover_pin: pinIn.value.trim(),
+            assigned_driver: chosen,
+            require_pin: true
+          });
+          showFeedback("Verified Handover PIN and marked batch #" + listing.id + " delivered!", "ok");
+          await loadBootstrap();
+        } catch (e) { showFeedback(e.message, "err"); }
+      });
+      row.append(trSel, pinIn, delBtn);
+      box.appendChild(row);
+      parentEl.appendChild(box);
+    }
+
+    function appendDriverDispatchPanel(parentEl, listing, drivers) {
+      const box = document.createElement("div");
+      box.className = "sub-box";
+      const st = document.createElement("div");
+      st.className = "sub-title";
+      st.textContent = "Transport & Volunteer Driver Dispatch";
+      box.appendChild(st);
+
+      const pendingDrv = (listing.driver_offers || []).find(o => o.status === "pending" && !o.is_broadcast);
+      const pendingBcast = (listing.driver_offers || []).filter(o => o.status === "pending" && o.is_broadcast);
+
+      if (listing.assigned_driver) {
+        const info = document.createElement("div");
+        info.className = "banner ok";
+        info.style.marginBottom = "0";
+        info.textContent = "Assigned Transport: " + listing.assigned_driver;
+        box.appendChild(info);
+      } else if (pendingDrv) {
+        const p = document.createElement("div");
+        p.className = "muted";
+        p.style.marginBottom = "8px";
+        p.textContent = "Priority Driver Offer #" + pendingDrv.escalated_rank + " sent to " + pendingDrv.driver_name + " (awaiting opt-in).";
+        box.appendChild(p);
+        const row = document.createElement("div");
+        row.className = "row";
+        const bBtn = document.createElement("button");
+        bBtn.className = "primary";
+        bBtn.textContent = "Broadcast to All Available Drivers Now";
+        bBtn.addEventListener("click", async () => {
+          try {
+            const res = await api("/api/driver-offers/broadcast", "POST", { listing_id: listing.id, include_previously_declined: true });
+            const names = (res.result && res.result.driver_names) || [];
+            showFeedback(names.length ? ("Broadcast sent to: " + names.join(", ")) : "No eligible drivers available.", names.length ? "ok" : "warn");
+            await loadBootstrap();
+          } catch (e) { showFeedback(e.message, "err"); }
+        });
+        row.appendChild(bBtn);
+        if (state.data && state.data.user && state.data.user.role === "admin") {
+          const simAcc = document.createElement("button");
+          simAcc.textContent = "Simulate Driver Accept";
+          simAcc.addEventListener("click", async () => {
+            try {
+              await api("/api/driver-offers/respond", "POST", { driver_offer_id: pendingDrv.id, accepted: true });
+              showFeedback("Driver " + pendingDrv.driver_name + " accepted batch #" + listing.id + ".", "ok");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          const simEsc = document.createElement("button");
+          simEsc.textContent = "Escalate Driver 15m";
+          simEsc.addEventListener("click", async () => {
+            try {
+              await api("/api/driver-offers/escalate", "POST", { listing_id: listing.id });
+              showFeedback("Escalated driver offer on batch #" + listing.id + ".", "warn");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          row.append(simAcc, simEsc);
+        }
+        box.appendChild(row);
+      } else if (pendingBcast.length) {
+        const p = document.createElement("div");
+        p.className = "muted";
+        p.textContent = "Broadcast Pool Active: " + pendingBcast.length + " volunteer driver(s) notified. First driver to accept attaches immediately.";
+        box.appendChild(p);
+      } else {
+        const eligible = (drivers || []).filter(dv => !dv.is_busy && dv.capacity_meals >= listing.quantity);
+        if (!eligible.length) {
+          const p = document.createElement("div");
+          p.className = "muted";
+          p.textContent = "No free Mysuru volunteer drivers with sufficient capacity right now — NGO Own Vehicle or Volunteer Pickup Alert can still be used.";
+          box.appendChild(p);
+        } else {
+          const row = document.createElement("div");
+          row.className = "row";
+          const drvSel = document.createElement("select");
+          const autoOpt = document.createElement("option");
+          autoOpt.value = "";
+          autoOpt.textContent = "Auto-Pick Closest Available Driver (" + eligible[0].name + ")";
+          drvSel.appendChild(autoOpt);
+          for (const dv of eligible) {
+            const o = document.createElement("option");
+            o.value = dv.username;
+            o.textContent = dv.name + " · " + dv.vehicle_type + " (Cap " + dv.capacity_meals + ")";
+            drvSel.appendChild(o);
+          }
+          const reqBtn = document.createElement("button");
+          reqBtn.className = "primary";
+          reqBtn.textContent = "Send Opt-In Driver Offer";
+          reqBtn.addEventListener("click", async () => {
+            try {
+              const r = await api("/api/driver-offers/create", "POST", { listing_id: listing.id, driver_username: drvSel.value || null });
+              const out = r.result || {};
+              showFeedback(out.created ? ("Sent Priority Driver Offer #" + out.escalated_rank + " to " + out.driver_name + ".") : (out.reason || "No driver available."), out.created ? "ok" : "warn");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          const bcastBtn = document.createElement("button");
+          bcastBtn.textContent = "Broadcast All Drivers";
+          bcastBtn.addEventListener("click", async () => {
+            try {
+              const r = await api("/api/driver-offers/broadcast", "POST", { listing_id: listing.id, include_previously_declined: true });
+              const names = (r.result && r.result.driver_names) || [];
+              showFeedback(names.length ? ("Broadcast sent to: " + names.join(", ")) : "No eligible drivers available.", names.length ? "ok" : "warn");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          row.append(drvSel, reqBtn, bcastBtn);
+          box.appendChild(row);
+        }
+      }
+      parentEl.appendChild(box);
+    }
+
+    function renderNgoView(d) {
+      const q = $("queueSection");
+      clearEl(q);
+      const rd = d.role_data || { priority_offers: [], broadcast_offers: [], claimed_pickups: [] };
+      const allListings = d.listings || [];
+      if (state.tab === "ngo_offers") {
+        const offers = [...(rd.priority_offers || []), ...(rd.broadcast_offers || [])];
+        if (!offers.length) {
+          const empty = document.createElement("div");
+          empty.className = "card muted";
+          empty.textContent = "No pending Priority or Broadcast offers for your NGO right now.";
+          q.appendChild(empty);
+          return;
+        }
+        for (const off of offers) {
+          const card = document.createElement("div");
+          card.className = "batch";
+          const title = document.createElement("div");
+          title.className = "batch-title";
+          title.textContent = (off.is_broadcast ? "[Broadcast] " : "[Priority #" + off.escalated_rank + "] ") + off.food_item + " (" + off.quantity + " " + (off.is_veg ? "Veg" : "Non-Veg") + ")";
+          const meta = document.createElement("div");
+          meta.className = "batch-meta";
+          meta.textContent = off.donor_name + " (" + off.location + ") · Safe until " + (off.safe_until || "").slice(11, 16);
+          const row = document.createElement("div");
+          row.className = "row";
+          row.style.marginTop = "10px";
+          const acc = document.createElement("button");
+          acc.className = "primary";
+          acc.textContent = "Accept & Claim Pickup";
+          acc.addEventListener("click", async () => {
+            try {
+              const r = await api("/api/offers/respond", "POST", { offer_id: off.id, accepted: true });
+              const pin = r.result && r.result.handover_pin ? " · Handover PIN: " + r.result.handover_pin : "";
+              showFeedback("Claimed batch #" + off.listing_id + pin, "ok");
+              state.tab = "ngo_pickups";
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          const dec = document.createElement("button");
+          dec.textContent = "Decline Offer";
+          dec.addEventListener("click", async () => {
+            try {
+              await api("/api/offers/respond", "POST", { offer_id: off.id, accepted: false, outcome: "declined" });
+              showFeedback("Declined offer; escalated to next Mysuru NGO.", "warn");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          row.append(acc, dec);
+          card.append(title, meta, row);
+          q.appendChild(card);
+        }
+      } else {
+        const pickups = rd.claimed_pickups || [];
+        if (!pickups.length) {
+          const empty = document.createElement("div");
+          empty.className = "card muted";
+          empty.textContent = "No active claimed pickups. Accept an offer under Incoming Offers to coordinate driver dispatch and handover here.";
+          q.appendChild(empty);
+          return;
+        }
+        for (const pk of pickups) {
+          const rich = allListings.find(l => Number(l.id) === Number(pk.listing_id)) || pk;
+          const card = document.createElement("div");
+          card.className = "batch";
+          const head = document.createElement("div");
+          head.className = "batch-head";
+          const title = document.createElement("div");
+          title.className = "batch-title";
+          title.textContent = "Pickup #" + pk.listing_id + " · " + pk.food_item + " (" + pk.quantity + " meals)";
+          const right = document.createElement("div");
+          right.className = "row";
+          if (pk.handover_pin) right.appendChild(makePinBadge(pk.handover_pin));
+          head.append(title, right);
+          const meta = document.createElement("div");
+          meta.className = "batch-meta";
+          meta.textContent = pk.donor_name + " (" + pk.location + ") · Pickup limit: " + (pk.pickup_deadline || "").slice(11, 16);
+          card.append(head, meta);
+
+          appendDriverDispatchPanel(card, { ...rich, id: pk.listing_id }, d.drivers || []);
+          const trOpts = pk.assigned_driver ? [pk.assigned_driver, "NGO Own Vehicle"] : ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"];
+          appendHandoverBar(card, { id: pk.listing_id }, trOpts);
+
+          const cancelRow = document.createElement("div");
+          cancelRow.className = "row";
+          cancelRow.style.marginTop = "10px";
+          const cBtn = document.createElement("button");
+          cBtn.textContent = "Cancel Pickup & Reassign";
+          cBtn.addEventListener("click", async () => {
+            try {
+              await api("/api/listings/ngo-cancel", "POST", { listing_id: pk.listing_id, reason: "NGO cancelled pickup from portal" });
+              showFeedback("Pickup cancelled and reassigned to next Mysuru NGO.", "warn");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          cancelRow.appendChild(cBtn);
+          card.appendChild(cancelRow);
+          q.appendChild(card);
+        }
+      }
+    }
+
+    function renderDriverView(d) {
+      const q = $("queueSection");
+      clearEl(q);
+      const rd = d.role_data || { priority_offers: [], broadcast_offers: [], open_unassigned_pickups: [], active_pickups: [] };
+      const drvName = (d.user && (d.user.entity_ref || d.user.display_name)) || "";
+      if (state.tab === "drv_active") {
+        const active = rd.active_pickups || [];
+        if (!active.length) {
+          const empty = document.createElement("div");
+          empty.className = "card muted";
+          empty.textContent = "No active pickup assigned. Check Available Pickups to accept an offer.";
+          q.appendChild(empty);
+          return;
+        }
+        for (const pk of active) {
+          const card = document.createElement("div");
+          card.className = "batch";
+          const head = document.createElement("div");
+          head.className = "batch-head";
+          const title = document.createElement("div");
+          title.className = "batch-title";
+          title.textContent = "Active Pickup #" + pk.id + " · " + pk.food_item + " (" + pk.quantity + " meals)";
+          const right = document.createElement("div");
+          if (pk.handover_pin) right.appendChild(makePinBadge(pk.handover_pin));
+          head.append(title, right);
+          const meta = document.createElement("div");
+          meta.className = "batch-meta";
+          meta.textContent = pk.donor_name + " (" + pk.location + ") → " + (pk.ngo_name || "NGO Partner");
+          card.append(head, meta);
+          appendHandoverBar(card, pk, [drvName || pk.assigned_driver || "Volunteer Driver"]);
+          const relRow = document.createElement("div");
+          relRow.className = "row";
+          relRow.style.marginTop = "10px";
+          const relBtn = document.createElement("button");
+          relBtn.textContent = "Release Pickup";
+          relBtn.addEventListener("click", async () => {
+            try {
+              await api("/api/driver-pickups/release", "POST", { listing_id: pk.id, driver_name: drvName });
+              showFeedback("Released pickup #" + pk.id + ".", "warn");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          relRow.appendChild(relBtn);
+          card.appendChild(relRow);
+          q.appendChild(card);
+        }
+      } else {
+        const offers = [...(rd.priority_offers || []), ...(rd.broadcast_offers || [])];
+        const openUn = rd.open_unassigned_pickups || [];
+        if (!offers.length && !openUn.length) {
+          const empty = document.createElement("div");
+          empty.className = "card muted";
+          empty.textContent = "No open driver pickup requests right now.";
+          q.appendChild(empty);
+          return;
+        }
+        for (const off of offers) {
+          const card = document.createElement("div");
+          card.className = "batch";
+          const title = document.createElement("div");
+          title.className = "batch-title";
+          title.textContent = (off.is_broadcast ? "[Driver Broadcast] " : "[Priority Driver Offer #" + off.escalated_rank + "] ") + off.food_item + " (" + off.quantity + " meals)";
+          const meta = document.createElement("div");
+          meta.className = "batch-meta";
+          meta.textContent = off.donor_name + " (" + off.location + ") → " + (off.ngo_name || "Claiming NGO");
+          const row = document.createElement("div");
+          row.className = "row";
+          row.style.marginTop = "10px";
+          const acc = document.createElement("button");
+          acc.className = "primary";
+          acc.textContent = "Accept Pickup";
+          acc.addEventListener("click", async () => {
+            try {
+              await api("/api/driver-offers/respond", "POST", { driver_offer_id: off.id, accepted: true });
+              showFeedback("Accepted pickup #" + off.listing_id + "!", "ok");
+              state.tab = "drv_active";
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          const dec = document.createElement("button");
+          dec.textContent = "Decline";
+          dec.addEventListener("click", async () => {
+            try {
+              await api("/api/driver-offers/respond", "POST", { driver_offer_id: off.id, accepted: false, outcome: "declined" });
+              showFeedback("Declined driver offer.", "warn");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          row.append(acc, dec);
+          card.append(title, meta, row);
+          q.appendChild(card);
+        }
+        for (const op of openUn) {
+          const card = document.createElement("div");
+          card.className = "batch";
+          const title = document.createElement("div");
+          title.className = "batch-title";
+          title.textContent = "[Open Pickup] #" + op.id + " · " + op.food_item + " (" + op.quantity + " meals)";
+          const meta = document.createElement("div");
+          meta.className = "batch-meta";
+          meta.textContent = op.donor_name + " (" + op.location + ") → " + (op.ngo_name || "Claiming NGO");
+          const row = document.createElement("div");
+          row.className = "row";
+          row.style.marginTop = "10px";
+          const optBtn = document.createElement("button");
+          optBtn.className = "primary";
+          optBtn.textContent = "Opt In & Claim Pickup";
+          optBtn.addEventListener("click", async () => {
+            try {
+              await api("/api/driver-pickups/opt-in", "POST", { listing_id: op.id, driver_name: drvName });
+              showFeedback("Opted in for pickup #" + op.id + "!", "ok");
+              state.tab = "drv_active";
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          row.appendChild(optBtn);
+          card.append(title, meta, row);
+          q.appendChild(card);
+        }
       }
     }
 
@@ -655,11 +1201,19 @@ def _build_preview_html() -> str:
       const q = $("queueSection");
       clearEl(q);
       const role = d.user ? d.user.role : "admin";
-      const rows = (d.listings || []).filter(l => l.status === "open" || l.status === "claimed").slice(0, 15);
+      if (role === "ngo") { renderNgoView(d); return; }
+      if (role === "driver") { renderDriverView(d); return; }
+
+      let rows = (d.listings || []).filter(l => l.status === "open" || l.status === "claimed");
+      if (role === "donor") {
+        const own = String(d.user.entity_ref || d.user.display_name || "").toLowerCase();
+        rows = rows.filter(l => String(l.donor_name || "").toLowerCase() === own);
+      }
+      rows = rows.slice(0, 20);
       if (!rows.length) {
         const empty = document.createElement("div");
         empty.className = "card muted";
-        empty.textContent = "No active open or claimed batches right now. Use the bar above to post a batch.";
+        empty.textContent = "No active open or claimed batches right now. Use Analyze & Review above to post a batch.";
         q.appendChild(empty);
         return;
       }
@@ -673,25 +1227,22 @@ def _build_preview_html() -> str:
         title.textContent = "#" + b.id + " · " + b.food_item + " (" + b.quantity + " " + (b.is_veg ? "Veg" : "Non-Veg") + ")";
         const right = document.createElement("div");
         right.className = "row";
-        if (b.handover_pin) {
-          const pin = document.createElement("span");
-          pin.className = "pin";
-          pin.textContent = "PIN " + b.handover_pin;
-          right.appendChild(pin);
-        }
+        if (b.handover_pin) right.appendChild(makePinBadge(b.handover_pin));
         head.append(title, right);
         const meta = document.createElement("div");
         meta.className = "batch-meta";
-        meta.textContent = b.donor_name + " (" + b.location + ") · Status: " + b.status.toUpperCase() + (b.assigned_driver ? " · Transport: " + b.assigned_driver : "");
+        const ngoTxt = b.accepted_offer ? (" · Claimed by: " + b.accepted_offer.ngo_name) : "";
+        const drvTxt = b.assigned_driver ? (" · Driver: " + b.assigned_driver) : "";
+        meta.textContent = b.donor_name + " (" + b.location + ") · Status: " + b.status.toUpperCase() + ngoTxt + drvTxt;
         card.append(head, meta);
 
         const actions = document.createElement("div");
         actions.className = "row";
         actions.style.marginTop = "10px";
-        if (b.status === "open" && b.pending_offer && (role === "admin" || role === "ngo")) {
+        if (b.status === "open" && b.pending_offer && role === "admin") {
           const accBtn = document.createElement("button");
           accBtn.className = "primary";
-          accBtn.textContent = "Accept Offer (" + b.pending_offer.ngo_name + ")";
+          accBtn.textContent = "Accept as " + b.pending_offer.ngo_name;
           accBtn.addEventListener("click", async () => {
             try {
               await api("/api/offers/respond", "POST", { offer_id: b.pending_offer.id, accepted: true });
@@ -699,44 +1250,36 @@ def _build_preview_html() -> str:
               await loadBootstrap();
             } catch (e) { showFeedback(e.message, "err"); }
           });
-          actions.appendChild(accBtn);
-          if (role === "admin") {
-            const escBtn = document.createElement("button");
-            escBtn.textContent = "Escalate 15m Timeout";
-            escBtn.addEventListener("click", async () => {
-              try {
-                await api("/api/offers/escalate", "POST", { listing_id: b.id });
-                showFeedback("Escalated batch #" + b.id + " to next NGO.", "warn");
-                await loadBootstrap();
-              } catch (e) { showFeedback(e.message, "err"); }
-            });
-            actions.appendChild(escBtn);
-          }
-        }
-        if (b.status === "claimed" && (role === "admin" || role === "donor" || role === "driver" || role === "ngo")) {
-          const pinIn = document.createElement("input");
-          pinIn.type = "text";
-          pinIn.maxLength = 4;
-          pinIn.placeholder = "4-digit PIN";
-          pinIn.style.width = "110px";
-          const delBtn = document.createElement("button");
-          delBtn.className = "primary";
-          delBtn.textContent = "Confirm Delivered";
-          delBtn.addEventListener("click", async () => {
+          const escBtn = document.createElement("button");
+          escBtn.textContent = "Escalate 15m Timeout";
+          escBtn.addEventListener("click", async () => {
             try {
-              await api("/api/listings/deliver", "POST", {
-                listing_id: b.id,
-                handover_pin: pinIn.value.trim(),
-                assigned_driver: b.assigned_driver || "NGO Own Vehicle",
-                require_pin: true
-              });
-              showFeedback("Verified Handover PIN and marked batch #" + b.id + " delivered!", "ok");
+              await api("/api/offers/escalate", "POST", { listing_id: b.id });
+              showFeedback("Escalated batch #" + b.id + " to next NGO.", "warn");
               await loadBootstrap();
             } catch (e) { showFeedback(e.message, "err"); }
           });
-          actions.append(pinIn, delBtn);
+          actions.append(accBtn, escBtn);
+        }
+        if (role === "admin" || role === "donor") {
+          const resBtn = document.createElement("button");
+          resBtn.textContent = "Rescind Batch";
+          resBtn.addEventListener("click", async () => {
+            try {
+              await api("/api/listings/rescind", "POST", { listing_id: b.id, reason: "Donor withdrew batch" });
+              showFeedback("Rescinded batch #" + b.id + ".", "warn");
+              await loadBootstrap();
+            } catch (e) { showFeedback(e.message, "err"); }
+          });
+          actions.appendChild(resBtn);
         }
         if (actions.childNodes.length) card.appendChild(actions);
+
+        if (b.status === "claimed") {
+          if (role === "admin") appendDriverDispatchPanel(card, b, d.drivers || []);
+          const trOpts = b.assigned_driver ? [b.assigned_driver, "NGO Own Vehicle"] : ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"];
+          appendHandoverBar(card, b, trOpts);
+        }
         q.appendChild(card);
       }
     }
@@ -756,9 +1299,20 @@ def _build_preview_html() -> str:
       const tabs = $("navTabs");
       clearEl(tabs);
       const role = d.user.role;
-      const tabDefs = role === "admin" || role === "donor"
-        ? [["post", "Post Surplus & Active Queue"], ["queue", "Active Dispatches"]]
-        : [["queue", "Active Offers & Pickups"]];
+      let tabDefs;
+      if (role === "admin" || role === "donor") {
+        tabDefs = [["post", "Post Surplus & Review"], ["queue", "Active Dispatches & Pickups"]];
+      } else if (role === "ngo") {
+        const rd = d.role_data || {};
+        const offN = (rd.priority_offers || []).length + (rd.broadcast_offers || []).length;
+        const pkN = (rd.claimed_pickups || []).length;
+        tabDefs = [["ngo_offers", "Incoming Offers (" + offN + ")"], ["ngo_pickups", "My Claimed Pickups (" + pkN + ")"]];
+      } else {
+        const rd = d.role_data || {};
+        const avN = (rd.priority_offers || []).length + (rd.broadcast_offers || []).length + (rd.open_unassigned_pickups || []).length;
+        const acN = (rd.active_pickups || []).length;
+        tabDefs = [["drv_open", "Available Pickups (" + avN + ")"], ["drv_active", "My Active Pickup (" + acN + ")"]];
+      }
       if (!tabDefs.some(t => t[0] === state.tab)) state.tab = tabDefs[0][0];
       for (const [id, label] of tabDefs) {
         const b = document.createElement("button");
@@ -784,6 +1338,7 @@ def _build_preview_html() -> str:
     }
 
     $("loginRole").addEventListener("change", () => state.data && populateOptions(state.data));
+    $("revPerish").addEventListener("change", () => syncStorageOptions());
     $("signInBtn").addEventListener("click", async () => {
       try {
         const data = await api("/api/login", "POST", {
@@ -800,55 +1355,140 @@ def _build_preview_html() -> str:
     });
 
     $("signOutBtn").addEventListener("click", async () => {
-      try {
-        await api("/api/logout", "POST", { sid: state.sid });
-      } catch {}
+      try { await api("/api/logout", "POST", { sid: state.sid }); } catch {}
       state.sid = "";
       localStorage.removeItem("sl_sid");
+      $("reviewCard").classList.add("hidden");
       showFeedback("Signed out.", "ok");
       await loadBootstrap();
     });
 
-    $("submitBatchBtn").addEventListener("click", async () => {
+    $("photoInput").addEventListener("change", (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) { state.photoB64 = ""; return; }
+      state.photoMime = file.type || "image/jpeg";
+      const reader = new FileReader();
+      reader.onload = () => {
+        const str = String(reader.result || "");
+        const comma = str.indexOf(",");
+        state.photoB64 = comma >= 0 ? str.slice(comma + 1) : str;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    $("loadTplBtn").addEventListener("click", () => {
+      const val = $("tplSelect").value;
+      const notes = (state.data && state.data.sample_notes) || {};
+      if (val === "kannada") $("surplusNote").value = notes.kannada || "50 plates bisibelebath ready";
+      else if (val === "hindi") $("surplusNote").value = notes.hindi || "60 plates rajma chawal ready";
+      else $("surplusNote").value = val;
+      showFeedback("Example loaded into the input bar. Click Analyze & Review to inspect before posting.", "ok");
+    });
+
+    $("manualBtn").addEventListener("click", () => {
+      openReviewCard({
+        food_item: $("surplusNote").value.trim() || "Vegetable Pulao & Kurma",
+        quantity: 50,
+        is_veg: true,
+        perishability_type: "perishable",
+        safe_hours: 4,
+        allergens: [],
+        allergen_notes: ""
+      });
+      showFeedback("Manual Review Card opened. Edit fields below and click Confirm & Post Surplus Batch.", "ok");
+    });
+
+    $("discardReviewBtn").addEventListener("click", () => {
+      $("reviewCard").classList.add("hidden");
+      showFeedback("Discarded draft review.", "warn");
+    });
+
+    $("analyzeBtn").addEventListener("click", async () => {
       const note = $("surplusNote").value.trim();
-      if (!note) { showFeedback("Type or speak surplus food details first.", "warn"); return; }
-      $("submitBatchBtn").disabled = true;
+      if (!note && !state.photoB64) { showFeedback("Type, speak, or attach a dish photo first.", "warn"); return; }
+      $("analyzeBtn").disabled = true;
       try {
-        const parsedRes = await api("/api/intake/parse", "POST", {
+        const res = await api("/api/intake/parse", "POST", {
           sentence: note,
-          storage_mode: $("storageSelect").value
+          image_b64: state.photoB64 || undefined,
+          image_mime: state.photoMime,
+          storage_mode: $("revStorage").value || "Hot Held (>60°C)",
+          offline_mode: $("offlineModeCheck").checked
         });
-        if (!parsedRes.validation.is_valid) {
-          showFeedback(parsedRes.validation.reason || "Please enter a valid dish name.", "err");
-          return;
+        const p = res.parsed || {};
+        const v = res.validation || { is_valid: true };
+        const exp = res.expiry || {};
+        const por = res.portion || {};
+        let portionMsg = "";
+        if (por && por.estimated_portions) {
+          portionMsg = "AI Portion Estimate: ~" + por.estimated_portions + " meals (" + (por.rationale || "vessel estimate") + ")";
         }
-        const p = parsedRes.parsed;
-        const postRes = await api("/api/surplus", "POST", {
-          donor_name: $("donorSelect").value,
-          location: $("locSelect").value,
-          food_item: p.food_name || note,
-          quantity: p.quantity || 50,
+        let expiryMsg = "";
+        if (exp && exp.suggested_safe_hours) {
+          expiryMsg = "AI Expiry Advice: " + exp.suggested_safe_hours + "h safe window (" + (exp.reason || "FSSAI window") + ")";
+        }
+        if (!v.is_valid) {
+          const sugg = (v.suggestions || []).slice(0, 3).join(", ");
+          showFeedback((v.reason || "Dish name needs review.") + (sugg ? " Suggestions: " + sugg : "") + " — Edit details in Step 2 below before posting.", "warn");
+        } else {
+          showFeedback("AI extracted batch details below. Review and edit any field, then click Confirm & Post Surplus Batch.", "ok");
+        }
+        openReviewCard({
+          food_item: p.food_name || (v.suggestions && v.suggestions[0]) || note,
+          quantity: p.quantity || (por && por.estimated_portions) || 50,
           is_veg: p.is_veg !== false,
-          safe_hours: Number($("safeHoursInput").value || p.safe_hours || 4),
-          perishability_type: p.perishability_type || $("perishSelect").value,
-          storage_mode: $("storageSelect").value,
-          temperature_c: $("tempInput").value.trim() || null,
-          fssai_confirmed: $("fssaiCheck").checked,
+          perishability_type: p.perishability_type || "perishable",
+          safe_hours: exp.suggested_safe_hours || p.safe_hours || 4,
           allergens: p.allergens || [],
           allergen_notes: p.allergen_notes || "",
-          auto_split: $("splitCheck").checked
+          portion_hint: portionMsg,
+          expiry_hint: expiryMsg
+        });
+      } catch (e) {
+        showFeedback(e.message, "err");
+      } finally {
+        $("analyzeBtn").disabled = false;
+      }
+    });
+
+    $("confirmPostBtn").addEventListener("click", async () => {
+      const foodItem = $("revFood").value.trim();
+      if (!foodItem) { showFeedback("Enter a valid dish or food item before posting.", "warn"); return; }
+      $("confirmPostBtn").disabled = true;
+      try {
+        const selectedAllergens = [];
+        for (const cb of $("revAllergens").querySelectorAll("input[type='checkbox']")) {
+          if (cb.checked) selectedAllergens.push(cb.value);
+        }
+        const postRes = await api("/api/surplus", "POST", {
+          donor_name: $("revDonor").value,
+          location: $("revLoc").value,
+          food_item: foodItem,
+          quantity: Number($("revQty").value || 50),
+          is_veg: $("revDiet").value !== "nonveg",
+          safe_hours: Number($("revSafeHours").value || 4),
+          perishability_type: $("revPerish").value,
+          storage_mode: $("revStorage").value,
+          temperature_c: $("revTemp").value.trim() || null,
+          fssai_confirmed: $("revFssai").checked,
+          allergens: selectedAllergens,
+          allergen_notes: $("revAllergenNote").value.trim(),
+          auto_split: $("revSplit").checked
         });
         if (!postRes.result.accepted) {
           showFeedback(postRes.result.reason || "Safety gate refused listing.", "err");
           return;
         }
         $("surplusNote").value = "";
+        $("reviewCard").classList.add("hidden");
+        state.photoB64 = "";
+        $("photoInput").value = "";
         showFeedback("Posted batch #" + postRes.result.primary_listing_id + " and dispatched priority match.", "ok");
         await loadBootstrap();
       } catch (e) {
         showFeedback(e.message, "err");
       } finally {
-        $("submitBatchBtn").disabled = false;
+        $("confirmPostBtn").disabled = false;
       }
     });
 

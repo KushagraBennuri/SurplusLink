@@ -810,38 +810,41 @@ def _render_login_screen() -> None:
             except ValueError as exc:
                 render_callout(str(exc), kind="danger", title="Registration Error")
 
-    # ---- Quick demo sign-in tucked neatly inside a popover/drawer ----
+    # ---- Quick demo sign-in visible directly below Sign In card ----
     if auth_mode == "Sign In":
         demo_accounts = get_demo_accounts(role=selected_role, db_path=DEFAULT_DB_PATH)
-        with _admin_action_panel(f"Quick Demo Accounts ({role_display[selected_role]})"):
-            st.caption(
-                f"Pick a {role_display[selected_role]} demo account to fill username and passcode, then press Sign In."
-            )
-            if not demo_accounts:
-                st.caption("No demo accounts for this role. Use Reset Demo Data in the sidebar.")
-            else:
-                demo_cols = st.columns(2)
-                for acc_idx, acc in enumerate(demo_accounts[:6]):
-                    tag = ""
-                    if acc["role"] == "ngo":
-                        v_status = str(acc.get("verification_status", "verified")).title()
-                        tag = f" · {v_status}"
-                    elif acc["role"] == "driver":
-                        drv_info = next(
-                            (d for d in get_volunteer_driver_statuses(db_path=DEFAULT_DB_PATH) if d["name"] == acc["entity_ref"]),
-                            None,
-                        )
-                        if drv_info:
-                            tag = f" · Cap {drv_info['capacity_meals']} ({'Busy' if drv_info['is_busy'] else 'Available'})"
-
-                    btn_text = f"Autofill: {acc['display_name']} (@{acc['username']}){tag}"
-                    demo_cols[acc_idx % 2].button(
-                        btn_text,
-                        key=f"autofill_{acc['role']}_{acc['username']}",
-                        use_container_width=True,
-                        on_click=_autofill_demo_account,
-                        args=(acc["role"], acc["username"], acc["display_name"]),
+        st.markdown(
+            f'<div class="sl-section-title">Quick Demo Accounts ({html.escape(role_display[selected_role])})</div>',
+            unsafe_allow_html=True,
+        )
+        st.caption(
+            f"Pick any {role_display[selected_role]} demo account to autofill username and passcode, then click Sign In above."
+        )
+        if not demo_accounts:
+            st.caption("No demo accounts for this role. Use Reset Demo Data in the sidebar.")
+        else:
+            demo_cols = st.columns(2)
+            for acc_idx, acc in enumerate(demo_accounts[:6]):
+                tag = ""
+                if acc["role"] == "ngo":
+                    v_status = str(acc.get("verification_status", "verified")).title()
+                    tag = f" · {v_status}"
+                elif acc["role"] == "driver":
+                    drv_info = next(
+                        (d for d in get_volunteer_driver_statuses(db_path=DEFAULT_DB_PATH) if d["name"] == acc["entity_ref"]),
+                        None,
                     )
+                    if drv_info:
+                        tag = f" · Cap {drv_info['capacity_meals']} ({'Busy' if drv_info['is_busy'] else 'Available'})"
+
+                btn_text = f"{acc['display_name']} (@{acc['username']}){tag}"
+                demo_cols[acc_idx % 2].button(
+                    btn_text,
+                    key=f"autofill_{acc['role']}_{acc['username']}",
+                    use_container_width=True,
+                    on_click=_autofill_demo_account,
+                    args=(acc["role"], acc["username"], acc["display_name"]),
+                )
 
     st.markdown("---")
     impact = get_impact_summary(db_path=DEFAULT_DB_PATH)
@@ -897,35 +900,20 @@ with st.sidebar:
     st.markdown("---")
 
     if user_role == "donor":
-        st.radio(
-            "Donor Workspace",
-            options=list(DONOR_NAV_SECTIONS),
-            key="donor_nav_section",
-            label_visibility="collapsed",
-        )
+        donor_label = str(auth_user.get("entity_ref") or auth_user["display_name"])
+        st.caption(f"Donor Kitchen: {donor_label}. Switch sections from the top bar.")
     elif user_role == "ngo":
-        st.radio(
-            "NGO Workspace",
-            options=list(NGO_NAV_SECTIONS),
-            key="ngo_nav_section",
-            label_visibility="collapsed",
-        )
         try:
             ngo_badge = get_ngo_portal_data(int(auth_user["entity_ref"]), db_path=DEFAULT_DB_PATH)
             inbox_cnt = len(ngo_badge["priority_offers"]) + len(ngo_badge["broadcast_offers"])
             pk_cnt = len(ngo_badge["claimed_pickups"])
             st.caption(f"Inbox: {inbox_cnt} pending offer(s) · {pk_cnt} active pickup(s)")
         except Exception:
-            pass
+            st.caption("NGO Partner workspace ready.")
     elif user_role == "driver":
-        st.radio(
-            "Driver Workspace",
-            options=list(DRIVER_NAV_SECTIONS),
-            key="driver_nav_section",
-            label_visibility="collapsed",
-        )
+        drv_label = str(auth_user.get("entity_ref") or auth_user["display_name"])
+        st.caption(f"Volunteer Driver: {drv_label}. Check Open Pickups & Active Route in the top bar.")
     else:
-        # Admin navigation now lives in the top bar of the main area (same radio, same key).
         if pending_ngo_count > 0 or pending_signup_count > 0:
             st.caption(
                 f"Admin queue: {pending_ngo_count} NGO(s) · {pending_signup_count} signup(s) awaiting approval in NGO Management."
@@ -986,25 +974,30 @@ with st.sidebar:
             st.rerun()
 
 
-# ---- Admin top bar: brand, account, and section pills (key "nav_section" unchanged) ----
-if user_role == "admin":
-    topbar_l, topbar_r = st.columns([1, 1], gap="large")
-    topbar_l.markdown('<div class="sl-topbar-brand">SurplusLink</div>', unsafe_allow_html=True)
-    topbar_r.markdown(
-        '<div class="sl-topbar-user">'
-        f'{html.escape(ROLE_LABELS.get(user_role, user_role.title()).split(" / ")[0])}'
-        f'<strong>{html.escape(str(auth_user["display_name"]))}</strong>'
-        "</div>",
-        unsafe_allow_html=True,
-    )
-    st.markdown('<div class="sl-pills"></div>', unsafe_allow_html=True)
-    st.radio(
-        "Admin Workspace",
-        options=list(ADMIN_NAV_SECTIONS),
-        key="nav_section",
-        horizontal=True,
-        label_visibility="collapsed",
-    )
+# ---- Unified Top Bar for all 4 roles: brand, account, and horizontal section pills ----
+topbar_l, topbar_r = st.columns([1, 1], gap="large")
+topbar_l.markdown('<div class="sl-topbar-brand">SurplusLink</div>', unsafe_allow_html=True)
+topbar_r.markdown(
+    '<div class="sl-topbar-user">'
+    f'{html.escape(ROLE_LABELS.get(user_role, user_role.title()).split(" / ")[0])}'
+    f'<strong>{html.escape(str(auth_user["display_name"]))}</strong>'
+    "</div>",
+    unsafe_allow_html=True,
+)
+st.markdown('<div class="sl-pills"></div>', unsafe_allow_html=True)
+role_nav_options = {
+    "admin": list(ADMIN_NAV_SECTIONS),
+    "donor": list(DONOR_NAV_SECTIONS),
+    "ngo": list(NGO_NAV_SECTIONS),
+    "driver": list(DRIVER_NAV_SECTIONS),
+}.get(user_role, list(ADMIN_NAV_SECTIONS))
+st.radio(
+    f"{ROLE_LABELS.get(user_role, user_role.title())} Workspace",
+    options=role_nav_options,
+    key=_nav_key_for_role(user_role),
+    horizontal=True,
+    label_visibility="collapsed",
+)
 
 current_section = st.session_state["nav_section"]
 current_mode = st.session_state["theme_label"].lower()
@@ -1477,65 +1470,14 @@ elif current_section == "Match & Escalate":
         else "perishable"
     )
 
-    tab_ngo, tab_driver, tab_handover = st.tabs(
-        ["NGO Matching & Escalation", "Volunteer Driver Opt-In", "Handover, Map & Overrides"]
+    tab_ngo, tab_handover = st.tabs(
+        ["NGO Matching, Route Map & Escalation", "Volunteer Driver Opt-In & PIN Handover"]
     )
 
+    current_alpha = get_cold_start_alpha(db_path=DEFAULT_DB_PATH)
+    chosen_alpha = float(current_alpha)
+
     with tab_ngo:
-        ucb_col1, ucb_col2 = st.columns([2.2, 1])
-        current_alpha = get_cold_start_alpha(db_path=DEFAULT_DB_PATH)
-        chosen_alpha = ucb_col1.slider(
-            "UCB Cold-Start Exploration Weight (alpha for newly verified NGOs with < 3 decided offers)",
-            min_value=0.0,
-            max_value=0.25,
-            value=float(current_alpha),
-            step=0.01,
-            key="admin_ucb_alpha_slider",
-        )
-        if abs(float(chosen_alpha) - float(current_alpha)) >= 0.005:
-            set_cold_start_alpha(float(chosen_alpha), db_path=DEFAULT_DB_PATH)
-        ucb_col2.caption(
-            "Deterministic 4-tier tie-breaker activates automatically when top scores are within 0.02."
-        )
-
-        ml_result = rank_ngos_with_ml(
-            quantity=preview_qty,
-            weekday=selected_listing["weekday"] if selected_listing else None,
-            hour_of_day=cooked_dt.hour,
-            max_distance_km=current_radius,
-            is_veg=preview_is_veg,
-            donor_lat=preview_lat,
-            donor_lng=preview_lng,
-            perishability_type=preview_perish,
-            cold_start_alpha=float(chosen_alpha),
-            db_path=DEFAULT_DB_PATH,
-        )
-
-        render_callout(ml_result["why_summary"], kind="info", title="ML Ranking, UCB Fairness & Tie-Breaker Rationale")
-
-        ranked_rows = ml_result["ranked_ngos"]
-        if ranked_rows:
-            display_df = pd.DataFrame(
-                [
-                    {
-                        "Rank": idx + 1,
-                        "NGO Name": r["name"],
-                        "Road Distance (km)": r["distance_km"],
-                        "Capacity": r["capacity"],
-                        "24h Load / Cap": r.get("daily_load_label", f"{r.get('daily_load_meals', 0)} / {r.get('daily_cap_meals', 120)}"),
-                        "Dietary Policy": r["dietary_policy"],
-                        "Transport": r["vehicle_label"],
-                        "Predicted Acceptance (%)": r["predicted_acceptance_pct"],
-                        "Typical Reply (min)": r["smoothed_wait_minutes"],
-                        "UCB / Fairness": r.get("fairness_note", "Standard"),
-                        "Tie-Breaker": r.get("tie_break_reason") or "—",
-                        "Score": r["score"],
-                    }
-                    for idx, r in enumerate(ranked_rows)
-                ]
-            )
-            render_styled_table(display_df)
-
         if selected_listing is not None:
             if selected_listing["status"] == "open" and pending_priority is not None:
                 st.markdown(
@@ -1674,6 +1616,121 @@ elif current_section == "Match & Escalate":
                         )
                         st.rerun()
 
+            if selected_listing["status"] == "open":
+                open_key = str(selected_listing["id"])
+                with _admin_action_panel("Donor Rescind Open Batch (No NGO Penalty)"):
+                    open_rescind_choice = st.selectbox(
+                        "Reason for withdrawing donation",
+                        options=list(DONOR_RESCIND_REASONS),
+                        key=f"donor_rescind_open_{open_key}",
+                    )
+                    open_custom = ""
+                    if open_rescind_choice.startswith("Other"):
+                        open_custom = st.text_input(
+                            "Specify reason",
+                            key=f"donor_rescind_open_custom_{open_key}",
+                            placeholder="Why is this donation being withdrawn?",
+                        )
+                    resolved_open_reason = (
+                        open_custom.strip()
+                        if open_rescind_choice.startswith("Other")
+                        else open_rescind_choice
+                    )
+                    if st.button("Rescind Open Donation", key=f"btn_donor_rescind_open_{open_key}", use_container_width=True):
+                        if not resolved_open_reason:
+                            render_callout("Please provide a reason before rescinding.", kind="warn")
+                        else:
+                            rescind_res = rescind_listing_by_donor(
+                                listing_id=int(selected_listing["id"]),
+                                reason=resolved_open_reason,
+                                db_path=DEFAULT_DB_PATH,
+                            )
+                            notified = ", ".join(rescind_res["notified_ngos"]) or "pending queue"
+                            st.session_state["last_feedback"] = (
+                                "info",
+                                f"Donor rescinded Listing #{selected_listing['id']} ({resolved_open_reason}). "
+                                f"Closed pending alerts for **{notified}** with zero NGO penalty.",
+                            )
+                            st.rerun()
+
+        ucb_col1, ucb_col2 = st.columns([2.2, 1])
+        chosen_alpha = ucb_col1.slider(
+            "UCB Cold-Start Exploration Weight (alpha for newly verified NGOs with < 3 decided offers)",
+            min_value=0.0,
+            max_value=0.25,
+            value=float(current_alpha),
+            step=0.01,
+            key="admin_ucb_alpha_slider",
+        )
+        if abs(float(chosen_alpha) - float(current_alpha)) >= 0.005:
+            set_cold_start_alpha(float(chosen_alpha), db_path=DEFAULT_DB_PATH)
+        ucb_col2.caption(
+            "Deterministic 4-tier tie-breaker activates automatically when top scores are within 0.02."
+        )
+
+        ml_result = rank_ngos_with_ml(
+            quantity=preview_qty,
+            weekday=selected_listing["weekday"] if selected_listing else None,
+            hour_of_day=cooked_dt.hour,
+            max_distance_km=current_radius,
+            is_veg=preview_is_veg,
+            donor_lat=preview_lat,
+            donor_lng=preview_lng,
+            perishability_type=preview_perish,
+            cold_start_alpha=float(chosen_alpha),
+            db_path=DEFAULT_DB_PATH,
+        )
+
+        render_callout(ml_result["why_summary"], kind="info", title="ML Ranking, UCB Fairness & Tie-Breaker Rationale")
+
+        ranked_rows = ml_result["ranked_ngos"]
+        if ranked_rows:
+            display_df = pd.DataFrame(
+                [
+                    {
+                        "Rank": idx + 1,
+                        "NGO Name": r["name"],
+                        "Road Distance (km)": r["distance_km"],
+                        "Capacity": r["capacity"],
+                        "24h Load / Cap": r.get("daily_load_label", f"{r.get('daily_load_meals', 0)} / {r.get('daily_cap_meals', 120)}"),
+                        "Dietary Policy": r["dietary_policy"],
+                        "Transport": r["vehicle_label"],
+                        "Predicted Acceptance (%)": r["predicted_acceptance_pct"],
+                        "Typical Reply (min)": r["smoothed_wait_minutes"],
+                        "UCB / Fairness": r.get("fairness_note", "Standard"),
+                        "Tie-Breaker": r.get("tie_break_reason") or "—",
+                        "Score": r["score"],
+                    }
+                    for idx, r in enumerate(ranked_rows)
+                ]
+            )
+            render_styled_table(display_df)
+
+        if selected_listing is not None:
+            overlay = get_map_overlay_data(db_path=DEFAULT_DB_PATH)
+            listing_routes = [r for r in overlay["active_routes"] if r["listing_id"] == int(selected_listing["id"])]
+            st.markdown('<div class="sl-section-title">Live Mysuru Dispatch Route Map</div>', unsafe_allow_html=True)
+            render_mysuru_osm_map(
+                center_lat=preview_lat,
+                center_lng=preview_lng,
+                radius_km=current_radius,
+                ngos=overlay["ngos"],
+                kitchens=[
+                    {
+                        "name": selected_listing["donor_name"],
+                        "location": selected_listing["location"],
+                        "latitude": preview_lat,
+                        "longitude": preview_lng,
+                        "active_count": 1,
+                        "delivered_meals": 0,
+                    }
+                ],
+                routes=listing_routes,
+                theme_mode=current_mode,
+                height_px=300,
+                focus_label=f"{selected_listing['donor_name']} ({selected_listing['location']})",
+            )
+
             if offers_for_listing:
                 with st.expander("Offer Learning & Escalation Trail", expanded=False):
                     trail_df = pd.DataFrame(
@@ -1694,15 +1751,198 @@ elif current_section == "Match & Escalate":
                     )
                     render_styled_table(trail_df)
 
-    with tab_driver:
+    with tab_handover:
         if selected_listing is None or selected_listing["status"] != "claimed":
             render_callout(
-                "Volunteer driver opt-in dispatch activates once an NGO claims the selected batch under **NGO Matching & Escalation**.",
+                "Volunteer driver opt-in and PIN handover controls activate once an NGO claims the selected batch under **NGO Matching, Route Map & Escalation**.",
                 kind="info",
             )
         else:
-            needs_volunteer = accepted_offer is not None and not bool(accepted_offer["has_vehicle"])
             listing_key = str(selected_listing["id"])
+            needs_volunteer = accepted_offer is not None and not bool(accepted_offer["has_vehicle"])
+            current_assigned = selected_listing.get("assigned_driver")
+            if current_assigned:
+                volunteer_options = [current_assigned, "NGO Own Vehicle"]
+            elif needs_volunteer:
+                volunteer_options = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
+            else:
+                volunteer_options = ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"]
+
+            st.markdown('<div class="sl-section-title">PIN Handover, Photo Proof & Overrides</div>', unsafe_allow_html=True)
+            if selected_listing.get("handover_pin"):
+                st.caption(
+                    f"Active Handover PIN (held by {accepted_offer['ngo_name'] if accepted_offer else 'NGO'} / driver): "
+                    f"`{selected_listing['handover_pin']}`"
+                )
+
+            tr_col, pin_col, photo_col = st.columns([1.2, 0.9, 1.3])
+            chosen_driver = tr_col.selectbox(
+                "Pickup Transport Status",
+                volunteer_options,
+                index=0,
+                key=f"driver_select_{listing_key}",
+            )
+            admin_pin_in = pin_col.text_input(
+                "4-Digit Pickup Handover PIN",
+                max_chars=4,
+                placeholder="Enter batch PIN",
+                key=f"admin_pin_input_{listing_key}",
+            )
+            admin_proof_photo = photo_col.file_uploader(
+                "Doorstep Photo Proof (Optional, max 2 MB)",
+                type=["jpg", "jpeg", "png", "webp"],
+                key=f"admin_deliv_photo_{listing_key}",
+            )
+
+            act_c1, act_c2, act_c3 = st.columns([1.1, 1.1, 1.1])
+            confirm_deliv_btn = act_c1.button(
+                "Confirm Delivered",
+                type="primary",
+                use_container_width=True,
+                key=f"adm_confirm_deliv_{listing_key}",
+            )
+            with act_c2:
+                if accepted_offer is not None:
+                    wa_admin_claimed = build_whatsapp_dispatch_url(
+                        recipient_phone=str(accepted_offer.get("ngo_contact_phone") or ""),
+                        listing_id=int(selected_listing["id"]),
+                        donor_name=selected_listing["donor_name"],
+                        donor_location=selected_listing["location"],
+                        food_item=selected_listing["food_item"],
+                        quantity=int(selected_listing["quantity"]),
+                        is_veg=bool(selected_listing["is_veg"]),
+                        perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
+                        allergens=selected_listing.get("allergens"),
+                        allergen_notes=selected_listing.get("allergen_notes"),
+                        ngo_name=accepted_offer["ngo_name"],
+                        handover_pin=selected_listing.get("handover_pin"),
+                        pickup_deadline=selected_listing.get("pickup_deadline") or _format_pickup_deadline(selected_listing.get("pickup_deadline"), now)[1],
+                        donor_lat=selected_listing.get("latitude"),
+                        donor_lng=selected_listing.get("longitude"),
+                        stage="Claimed Pickup",
+                    )
+                    render_whatsapp_link_button(
+                        wa_admin_claimed,
+                        label=f"WhatsApp {accepted_offer['ngo_name']}",
+                    )
+            with act_c3:
+                with _admin_action_panel("No-Show / Cancel / Rescind"):
+                    st.caption("NGO Side — Cancel or 30-Min No-Show")
+                    ngo_cancel_choice = st.selectbox(
+                        "NGO cancellation reason",
+                        options=list(NGO_CANCEL_REASONS),
+                        key=f"ngo_cancel_reason_{listing_key}",
+                    )
+                    ngo_custom_reason = ""
+                    if ngo_cancel_choice.startswith("Other"):
+                        ngo_custom_reason = st.text_input(
+                            "Specify NGO cancellation reason",
+                            key=f"ngo_cancel_custom_{listing_key}",
+                            placeholder="Brief reason for backing out...",
+                        )
+                    resolved_ngo_reason = (
+                        ngo_custom_reason.strip()
+                        if ngo_cancel_choice.startswith("Other")
+                        else ngo_cancel_choice
+                    )
+                    n_btn1, n_btn2 = st.columns(2)
+                    if n_btn1.button("NGO Cancel & Reassign", key=f"btn_ngo_cancel_{listing_key}", use_container_width=True):
+                        if not resolved_ngo_reason:
+                            render_callout("Enter a cancellation reason before cancelling.", kind="warn")
+                        else:
+                            res = handle_claimed_pickup_failure(
+                                listing_id=int(selected_listing["id"]),
+                                outcome="ngo_cancelled",
+                                reason=resolved_ngo_reason,
+                                max_distance_km=current_radius,
+                                db_path=DEFAULT_DB_PATH,
+                            )
+                            st.session_state["last_feedback"] = _format_reassignment_feedback(
+                                res, f"cancelled accepted pickup ({resolved_ngo_reason})"
+                            )
+                            st.rerun()
+                    if n_btn2.button("Report 30-Min No-Show", key=f"btn_no_show_{listing_key}", use_container_width=True):
+                        res = handle_claimed_pickup_failure(
+                            listing_id=int(selected_listing["id"]),
+                            outcome="no_show",
+                            reason="NGO did not arrive within the 30-minute pickup collection limit.",
+                            max_distance_km=current_radius,
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        st.session_state["last_feedback"] = _format_reassignment_feedback(
+                            res, "missed the 30-min pickup deadline (No-Show)"
+                        )
+                        st.rerun()
+
+                    st.markdown("---")
+                    st.caption("Donor Side — Rescind Without NGO Penalty")
+                    donor_rescind_choice = st.selectbox(
+                        "Donor rescind reason",
+                        options=list(DONOR_RESCIND_REASONS),
+                        key=f"donor_rescind_claimed_{listing_key}",
+                    )
+                    donor_custom_reason = ""
+                    if donor_rescind_choice.startswith("Other"):
+                        donor_custom_reason = st.text_input(
+                            "Specify donor rescind reason",
+                            key=f"donor_rescind_custom_{listing_key}",
+                            placeholder="Why is this batch being withdrawn?",
+                        )
+                    resolved_donor_reason = (
+                        donor_custom_reason.strip()
+                        if donor_rescind_choice.startswith("Other")
+                        else donor_rescind_choice
+                    )
+                    if st.button("Donor Rescind Offer", key=f"btn_donor_rescind_claimed_{listing_key}", use_container_width=True):
+                        if not resolved_donor_reason:
+                            render_callout("Please provide a reason before rescinding this donation.", kind="warn")
+                        else:
+                            rescind_res = rescind_listing_by_donor(
+                                listing_id=int(selected_listing["id"]),
+                                reason=resolved_donor_reason,
+                                db_path=DEFAULT_DB_PATH,
+                            )
+                            notified = ", ".join(rescind_res["notified_ngos"]) or "active queue"
+                            st.session_state["last_feedback"] = (
+                                "info",
+                                f"Donor rescinded Listing #{selected_listing['id']} ({resolved_donor_reason}). "
+                                f"Notified **{notified}** with zero reliability penalty.",
+                            )
+                            st.rerun()
+
+            if confirm_deliv_btn:
+                if chosen_driver == "Awaiting Volunteer Driver Accept":
+                    render_callout(
+                        "No volunteer driver has accepted yet. Dispatch/accept a driver offer below, or switch Pickup Transport Status to 'NGO Own Vehicle'.",
+                        kind="warn",
+                        title="Awaiting Volunteer Driver Opt-In",
+                    )
+                else:
+                    try:
+                        p_bytes = admin_proof_photo.getvalue() if admin_proof_photo is not None else None
+                        p_name = admin_proof_photo.name if admin_proof_photo is not None else None
+                        p_mime = admin_proof_photo.type if admin_proof_photo is not None else None
+                        mark_delivered(
+                            int(selected_listing["id"]),
+                            assigned_driver=chosen_driver,
+                            handover_pin=admin_pin_in,
+                            require_pin=True,
+                            delivery_photo_bytes=p_bytes,
+                            delivery_photo_name=p_name,
+                            delivery_photo_mime=p_mime,
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        photo_note = " with verified doorstep photo proof" if p_bytes else ""
+                        st.session_state["last_feedback"] = (
+                            "success",
+                            f"Handover PIN verified! Delivery confirmed ({chosen_driver}){photo_note} and permanently recorded in Donations Log.",
+                        )
+                        st.rerun()
+                    except ValueError as exc:
+                        render_callout(str(exc), kind="danger", title="Handover Verification Error")
+
+            st.markdown("---")
+            st.markdown('<div class="sl-section-title">Volunteer Driver Opt-In Dispatch</div>', unsafe_allow_html=True)
             with get_connection(DEFAULT_DB_PATH) as conn:
                 driver_offers_for_listing = [
                     dict(r)
@@ -1719,7 +1959,6 @@ elif current_section == "Match & Escalate":
                 d for d in driver_offers_for_listing if d["status"] == "pending" and d["is_broadcast"]
             ]
 
-            current_assigned = selected_listing.get("assigned_driver")
             if current_assigned:
                 render_callout(
                     f"Volunteer transport confirmed: **{current_assigned}** is assigned to Batch #{listing_key}.",
@@ -1753,25 +1992,6 @@ elif current_section == "Match & Escalate":
                         kind="info",
                         title="Optional Volunteer Driver Opt-In Dispatch",
                     )
-
-                if drv_rank_res["ranked_drivers"]:
-                    drv_df = pd.DataFrame(
-                        [
-                            {
-                                "Rank": idx + 1,
-                                "Driver Name": d["name"],
-                                "Vehicle": d["vehicle"],
-                                "Capacity": d["capacity_meals"],
-                                "Distance (km)": d["distance_km"],
-                                "Predicted Acceptance (%)": d["predicted_acceptance_pct"],
-                                "Reply Speed (min)": d["smoothed_wait_minutes"],
-                                "Score": d["score"],
-                                "Reason": d["explanation"],
-                            }
-                            for idx, d in enumerate(drv_rank_res["ranked_drivers"])
-                        ]
-                    )
-                    render_styled_table(drv_df)
 
                 if pending_drv_priority is not None:
                     drv_win = _format_priority_window(pending_drv_priority["created_at"], now)
@@ -1904,6 +2124,25 @@ elif current_section == "Match & Escalate":
                         )
                         st.rerun()
 
+                if drv_rank_res["ranked_drivers"]:
+                    drv_df = pd.DataFrame(
+                        [
+                            {
+                                "Rank": idx + 1,
+                                "Driver Name": d["name"],
+                                "Vehicle": d["vehicle"],
+                                "Capacity": d["capacity_meals"],
+                                "Distance (km)": d["distance_km"],
+                                "Predicted Acceptance (%)": d["predicted_acceptance_pct"],
+                                "Reply Speed (min)": d["smoothed_wait_minutes"],
+                                "Score": d["score"],
+                                "Reason": d["explanation"],
+                            }
+                            for idx, d in enumerate(drv_rank_res["ranked_drivers"])
+                        ]
+                    )
+                    render_styled_table(drv_df)
+
             if driver_offers_for_listing:
                 with st.expander("Volunteer Driver Offer & Escalation Trail", expanded=False):
                     drv_trail_df = pd.DataFrame(
@@ -1920,257 +2159,6 @@ elif current_section == "Match & Escalate":
                         ]
                     )
                     render_styled_table(drv_trail_df)
-
-    with tab_handover:
-        if selected_listing is None:
-            render_callout("Select or create a batch to inspect its live OpenStreetMap route and handover PIN controls.", kind="info")
-        else:
-            overlay = get_map_overlay_data(db_path=DEFAULT_DB_PATH)
-            listing_routes = [r for r in overlay["active_routes"] if r["listing_id"] == int(selected_listing["id"])]
-            render_mysuru_osm_map(
-                center_lat=preview_lat,
-                center_lng=preview_lng,
-                radius_km=current_radius,
-                ngos=overlay["ngos"],
-                kitchens=[
-                    {
-                        "name": selected_listing["donor_name"],
-                        "location": selected_listing["location"],
-                        "latitude": preview_lat,
-                        "longitude": preview_lng,
-                        "active_count": 1,
-                        "delivered_meals": 0,
-                    }
-                ],
-                routes=listing_routes,
-                theme_mode=current_mode,
-                height_px=340,
-                focus_label=f"{selected_listing['donor_name']} ({selected_listing['location']})",
-            )
-
-            listing_key = str(selected_listing["id"])
-            if selected_listing["status"] == "claimed":
-                needs_volunteer = accepted_offer is not None and not bool(accepted_offer["has_vehicle"])
-                current_assigned = selected_listing.get("assigned_driver")
-                if current_assigned:
-                    volunteer_options = [current_assigned, "NGO Own Vehicle"]
-                elif needs_volunteer:
-                    volunteer_options = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
-                else:
-                    volunteer_options = ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"]
-
-                if selected_listing.get("handover_pin"):
-                    st.caption(
-                        f"Active Handover PIN (held by {accepted_offer['ngo_name'] if accepted_offer else 'NGO'} / driver): "
-                        f"`{selected_listing['handover_pin']}`"
-                    )
-
-                tr_col, pin_col, btn_col = st.columns([1.4, 1, 1])
-                chosen_driver = tr_col.selectbox(
-                    "Pickup Transport Status",
-                    volunteer_options,
-                    index=0,
-                    key=f"driver_select_{listing_key}",
-                )
-                admin_pin_in = pin_col.text_input(
-                    "4-Digit Pickup Handover PIN",
-                    max_chars=4,
-                    placeholder="Enter batch PIN",
-                    key=f"admin_pin_input_{listing_key}",
-                )
-                with btn_col:
-                    st.markdown("<div style='height: 1.7rem'></div>", unsafe_allow_html=True)
-                    confirm_deliv_btn = st.button(
-                        "Confirm Delivered",
-                        type="primary",
-                        use_container_width=True,
-                        key=f"adm_confirm_deliv_{listing_key}",
-                    )
-
-                ex_photo_col, ex_wa_col, ex_ov_col = st.columns(3)
-                with ex_photo_col:
-                    with _admin_action_panel("Attach Photo Proof"):
-                        admin_proof_photo = st.file_uploader(
-                            "Doorstep Delivery Photo (JPEG/PNG/WebP, max 2 MB)",
-                            type=["jpg", "jpeg", "png", "webp"],
-                            key=f"admin_deliv_photo_{listing_key}",
-                        )
-                with ex_wa_col:
-                    if accepted_offer is not None:
-                        wa_admin_claimed = build_whatsapp_dispatch_url(
-                            recipient_phone=str(accepted_offer.get("ngo_contact_phone") or ""),
-                            listing_id=int(selected_listing["id"]),
-                            donor_name=selected_listing["donor_name"],
-                            donor_location=selected_listing["location"],
-                            food_item=selected_listing["food_item"],
-                            quantity=int(selected_listing["quantity"]),
-                            is_veg=bool(selected_listing["is_veg"]),
-                            perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
-                            allergens=selected_listing.get("allergens"),
-                            allergen_notes=selected_listing.get("allergen_notes"),
-                            ngo_name=accepted_offer["ngo_name"],
-                            handover_pin=selected_listing.get("handover_pin"),
-                            pickup_deadline=selected_listing.get("pickup_deadline") or _format_pickup_deadline(selected_listing.get("pickup_deadline"), now)[1],
-                            donor_lat=selected_listing.get("latitude"),
-                            donor_lng=selected_listing.get("longitude"),
-                            stage="Claimed Pickup",
-                        )
-                        render_whatsapp_link_button(
-                            wa_admin_claimed,
-                            label=f"WhatsApp {accepted_offer['ngo_name']}",
-                        )
-                with ex_ov_col:
-                    with _admin_action_panel("No-Show / Cancel / Rescind"):
-                        st.caption("NGO Side — Cancel or 30-Min No-Show")
-                        ngo_cancel_choice = st.selectbox(
-                            "NGO cancellation reason",
-                            options=list(NGO_CANCEL_REASONS),
-                            key=f"ngo_cancel_reason_{listing_key}",
-                        )
-                        ngo_custom_reason = ""
-                        if ngo_cancel_choice.startswith("Other"):
-                            ngo_custom_reason = st.text_input(
-                                "Specify NGO cancellation reason",
-                                key=f"ngo_cancel_custom_{listing_key}",
-                                placeholder="Brief reason for backing out...",
-                            )
-                        resolved_ngo_reason = (
-                            ngo_custom_reason.strip()
-                            if ngo_cancel_choice.startswith("Other")
-                            else ngo_cancel_choice
-                        )
-                        n_btn1, n_btn2 = st.columns(2)
-                        if n_btn1.button("NGO Cancel & Reassign", key=f"btn_ngo_cancel_{listing_key}", use_container_width=True):
-                            if not resolved_ngo_reason:
-                                render_callout("Enter a cancellation reason before cancelling.", kind="warn")
-                            else:
-                                res = handle_claimed_pickup_failure(
-                                    listing_id=int(selected_listing["id"]),
-                                    outcome="ngo_cancelled",
-                                    reason=resolved_ngo_reason,
-                                    max_distance_km=current_radius,
-                                    db_path=DEFAULT_DB_PATH,
-                                )
-                                st.session_state["last_feedback"] = _format_reassignment_feedback(
-                                    res, f"cancelled accepted pickup ({resolved_ngo_reason})"
-                                )
-                                st.rerun()
-                        if n_btn2.button("Report 30-Min No-Show", key=f"btn_no_show_{listing_key}", use_container_width=True):
-                            res = handle_claimed_pickup_failure(
-                                listing_id=int(selected_listing["id"]),
-                                outcome="no_show",
-                                reason="NGO did not arrive within the 30-minute pickup collection limit.",
-                                max_distance_km=current_radius,
-                                db_path=DEFAULT_DB_PATH,
-                            )
-                            st.session_state["last_feedback"] = _format_reassignment_feedback(
-                                res, "missed the 30-min pickup deadline (No-Show)"
-                            )
-                            st.rerun()
-
-                        st.markdown("---")
-                        st.caption("Donor Side — Rescind Without NGO Penalty")
-                        donor_rescind_choice = st.selectbox(
-                            "Donor rescind reason",
-                            options=list(DONOR_RESCIND_REASONS),
-                            key=f"donor_rescind_claimed_{listing_key}",
-                        )
-                        donor_custom_reason = ""
-                        if donor_rescind_choice.startswith("Other"):
-                            donor_custom_reason = st.text_input(
-                                "Specify donor rescind reason",
-                                key=f"donor_rescind_custom_{listing_key}",
-                                placeholder="Why is this batch being withdrawn?",
-                            )
-                        resolved_donor_reason = (
-                            donor_custom_reason.strip()
-                            if donor_rescind_choice.startswith("Other")
-                            else donor_rescind_choice
-                        )
-                        if st.button("Donor Rescind Offer", key=f"btn_donor_rescind_claimed_{listing_key}", use_container_width=True):
-                            if not resolved_donor_reason:
-                                render_callout("Please provide a reason before rescinding this donation.", kind="warn")
-                            else:
-                                rescind_res = rescind_listing_by_donor(
-                                    listing_id=int(selected_listing["id"]),
-                                    reason=resolved_donor_reason,
-                                    db_path=DEFAULT_DB_PATH,
-                                )
-                                notified = ", ".join(rescind_res["notified_ngos"]) or "active queue"
-                                st.session_state["last_feedback"] = (
-                                    "info",
-                                    f"Donor rescinded Listing #{selected_listing['id']} ({resolved_donor_reason}). "
-                                    f"Notified **{notified}** with zero reliability penalty.",
-                                )
-                                st.rerun()
-
-                if confirm_deliv_btn:
-                    if chosen_driver == "Awaiting Volunteer Driver Accept":
-                        render_callout(
-                            "No volunteer driver has accepted yet. Accept/simulate a driver offer under Volunteer Driver Opt-In, or switch Pickup Transport Status to 'NGO Own Vehicle'.",
-                            kind="warn",
-                            title="Awaiting Volunteer Driver Opt-In",
-                        )
-                    else:
-                        try:
-                            p_bytes = admin_proof_photo.getvalue() if admin_proof_photo is not None else None
-                            p_name = admin_proof_photo.name if admin_proof_photo is not None else None
-                            p_mime = admin_proof_photo.type if admin_proof_photo is not None else None
-                            mark_delivered(
-                                int(selected_listing["id"]),
-                                assigned_driver=chosen_driver,
-                                handover_pin=admin_pin_in,
-                                require_pin=True,
-                                delivery_photo_bytes=p_bytes,
-                                delivery_photo_name=p_name,
-                                delivery_photo_mime=p_mime,
-                                db_path=DEFAULT_DB_PATH,
-                            )
-                            photo_note = " with verified doorstep photo proof" if p_bytes else ""
-                            st.session_state["last_feedback"] = (
-                                "success",
-                                f"Handover PIN verified! Delivery confirmed ({chosen_driver}){photo_note} and permanently recorded in Donations Log.",
-                            )
-                            st.rerun()
-                        except ValueError as exc:
-                            render_callout(str(exc), kind="danger", title="Handover Verification Error")
-
-            elif selected_listing["status"] == "open":
-                open_key = str(selected_listing["id"])
-                with _admin_action_panel("Donor Rescind Open Batch (No NGO Penalty)"):
-                    open_rescind_choice = st.selectbox(
-                        "Reason for withdrawing donation",
-                        options=list(DONOR_RESCIND_REASONS),
-                        key=f"donor_rescind_open_{open_key}",
-                    )
-                    open_custom = ""
-                    if open_rescind_choice.startswith("Other"):
-                        open_custom = st.text_input(
-                            "Specify reason",
-                            key=f"donor_rescind_open_custom_{open_key}",
-                            placeholder="Why is this donation being withdrawn?",
-                        )
-                    resolved_open_reason = (
-                        open_custom.strip()
-                        if open_rescind_choice.startswith("Other")
-                        else open_rescind_choice
-                    )
-                    if st.button("Rescind Open Donation", key=f"btn_donor_rescind_open_{open_key}", use_container_width=True):
-                        if not resolved_open_reason:
-                            render_callout("Please provide a reason before rescinding.", kind="warn")
-                        else:
-                            rescind_res = rescind_listing_by_donor(
-                                listing_id=int(selected_listing["id"]),
-                                reason=resolved_open_reason,
-                                db_path=DEFAULT_DB_PATH,
-                            )
-                            notified = ", ".join(rescind_res["notified_ngos"]) or "pending queue"
-                            st.session_state["last_feedback"] = (
-                                "info",
-                                f"Donor rescinded Listing #{selected_listing['id']} ({resolved_open_reason}). "
-                                f"Closed pending alerts for **{notified}** with zero NGO penalty.",
-                            )
-                            st.rerun()
 
 
 # =============================================================================

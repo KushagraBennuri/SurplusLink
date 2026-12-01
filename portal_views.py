@@ -207,12 +207,13 @@ def render_surplus_composer(
     quick_templates: list[dict[str, Any]] | None = None,
     extra_admin_tests_fn: Callable[[], None] | None = None,
 ) -> None:
-    """Unified single-input-bar (text + speech) & single-submit surplus composer.
+    """Unified single-input-bar (text + speech) with 2-step AI Review Before Posting.
 
-    Preserves all capabilities (English/Kannada/Hindi voice & text, photo & vessel
-    portion estimation, gibberish blocker, perishability & temperature safety gate,
-    FSSAI allergens, AI expiry advice, multi-NGO split overrides, and quick examples)
-    behind a clean unified bar and collapsible customization drawer.
+    Step 1: One unified text + speech input bar with photo/vessel & example popovers and
+    a single 'Analyze & Review Batch' CTA (plus an optional manual-entry toggle).
+    Step 2: Editable AI Review Card displaying extracted dish, portions, dietary policy,
+    storage temp check, AI expiry recommendation, detected allergens, multi-NGO split
+    plan, and FSSAI attestation before the single 'Confirm & Post Surplus Batch' button.
     """
     k_note = f"{prefix}_note"
     k_parsed_note = f"{prefix}_last_parsed_note"
@@ -233,6 +234,10 @@ def render_surplus_composer(
     k_allergen_notes = f"{prefix}_allergen_notes"
     k_offline = f"{prefix}_offline_mode"
     k_blocked = f"{prefix}_blocked_validation"
+    k_review_active = f"{prefix}_review_active"
+    k_expiry_ai_h = f"{prefix}_expiry_ai_hours"
+    k_expiry_reason = f"{prefix}_expiry_reason"
+    k_ai_summary = f"{prefix}_ai_summary"
 
     defaults: dict[str, Any] = {
         k_note: "",
@@ -254,6 +259,10 @@ def render_surplus_composer(
         k_allergen_notes: "",
         k_offline: False,
         k_blocked: None,
+        k_review_active: False,
+        k_expiry_ai_h: 4.0,
+        k_expiry_reason: "",
+        k_ai_summary: "",
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -287,15 +296,45 @@ def render_surplus_composer(
             ]
         if "allergen_notes" in queued:
             st.session_state[k_allergen_notes] = str(queued.get("allergen_notes") or "")
+        if "review_active" in queued:
+            st.session_state[k_review_active] = bool(queued["review_active"])
+        if "pmin" in queued:
+            st.session_state[k_pmin] = queued["pmin"]
+        if "pmax" in queued:
+            st.session_state[k_pmax] = queued["pmax"]
+        if "pnote" in queued:
+            st.session_state[k_pnote] = str(queued.get("pnote") or "")
+        if "expiry_ai_h" in queued:
+            st.session_state[k_expiry_ai_h] = float(queued["expiry_ai_h"])
+        if "expiry_reason" in queued:
+            st.session_state[k_expiry_reason] = str(queued.get("expiry_reason") or "")
+        if "ai_summary" in queued:
+            st.session_state[k_ai_summary] = str(queued.get("ai_summary") or "")
         st.session_state[pending_apply_key] = None
 
     pending_food_key = f"{prefix}_pending_food_fix"
     if st.session_state.get(pending_food_key):
         fix_name = str(st.session_state[pending_food_key])
+        fix_qty = int(st.session_state.get(k_qty, 50))
+        fix_perish = str(st.session_state.get(k_perish, "perishable"))
+        fix_veg = bool(st.session_state.get(k_veg, True))
+        fix_exp = suggest_expiry_window(
+            food_name=fix_name,
+            perishability_type=fix_perish,
+            storage_mode=list(NON_PERISHABLE_STORAGE_MODES)[0] if fix_perish == "non_perishable" else list(FSSAI_STORAGE_MODES)[0],
+            is_veg=fix_veg,
+            offline_mode=bool(st.session_state.get(k_offline, False)),
+        )
+        rec_h = float(fix_exp.get("recommended_hours", 4.0))
         st.session_state[k_food] = fix_name
-        st.session_state[k_note] = f"{st.session_state[k_qty]} portions of {fix_name}"
+        st.session_state[k_note] = f"{fix_qty} portions of {fix_name}"
         st.session_state[k_parsed_note] = st.session_state[k_note]
-        st.session_state[k_allergens] = infer_allergens_from_food(fix_name)[0]
+        st.session_state[k_allergens] = [a for a in infer_allergens_from_food(fix_name)[0] if a in FSSAI_ALLERGENS]
+        st.session_state[k_safe] = rec_h
+        st.session_state[k_expiry_ai_h] = rec_h
+        st.session_state[k_expiry_reason] = str(fix_exp.get("reason") or "")
+        st.session_state[k_ai_summary] = f"Loaded suggestion **{fix_name}** ({fix_qty} portions). Review details below before posting."
+        st.session_state[k_review_active] = True
         st.session_state[k_blocked] = None
         st.session_state[pending_food_key] = None
 
@@ -341,181 +380,67 @@ def render_surplus_composer(
                 )
         with tb2:
             with _action_panel("Examples & Templates"):
-                st.caption("Fill the bar with a sample or dispatch a repeat batch.")
+                st.caption("Fill the bar with a sample or load a preset into Review.")
                 if st.button("Kannada Sample (ಕನ್ನಡ)", use_container_width=True, key=f"{prefix}_load_kn"):
-                    st.session_state[pending_apply_key] = {"note": KANNADA_SAMPLE_NOTE}
+                    st.session_state[pending_apply_key] = {"note": KANNADA_SAMPLE_NOTE, "review_active": False}
                     st.rerun()
                 if st.button("Hindi Sample (हिन्दी)", use_container_width=True, key=f"{prefix}_load_hi"):
-                    st.session_state[pending_apply_key] = {"note": HINDI_SAMPLE_NOTE}
+                    st.session_state[pending_apply_key] = {"note": HINDI_SAMPLE_NOTE, "review_active": False}
                     st.rerun()
                 if st.button("300-Meal Multi-NGO Split", use_container_width=True, key=f"{prefix}_load_split"):
                     st.session_state[pending_apply_key] = {
-                        "note": "300 portions of wedding veg pulao and mysore pak ready now, hot held, safe for 4 hours"
+                        "note": "300 portions of wedding veg pulao and mysore pak ready now, hot held, safe for 4 hours",
+                        "review_active": False,
                     }
                     st.rerun()
                 if st.button("Dry Ration Packs (48h)", use_container_width=True, key=f"{prefix}_load_dry"):
                     st.session_state[pending_apply_key] = {
-                        "note": "120 meal packs of sealed basmati rice, toor dal, and dry biscuits in unopened cartons, safe 48 hours"
+                        "note": "120 meal packs of sealed basmati rice, toor dal, and dry biscuits in unopened cartons, safe 48 hours",
+                        "review_active": False,
                     }
                     st.rerun()
                 if quick_templates:
                     st.markdown("---")
-                    st.caption("One-tap repeat batches:")
+                    st.caption("Load preset into Review:")
                     for t_idx, tmpl in enumerate(quick_templates):
                         if st.button(tmpl["label"], use_container_width=True, key=f"{prefix}_qtmpl_{t_idx}"):
-                            ok, msg, lid = post_and_match_fn(**tmpl["kwargs"])
-                            st.session_state[k_status] = ("success" if ok else "danger", msg)
-                            if ok and lid is not None and redirect_nav_key and redirect_section:
-                                st.session_state["last_feedback"] = ("success", msg)
-                                _queue_nav(redirect_nav_key, redirect_section)
+                            kw = tmpl["kwargs"]
+                            t_food = str(kw.get("food_item") or "")
+                            t_qty = int(kw.get("quantity") or 50)
+                            t_veg = bool(kw.get("is_veg", True))
+                            t_safe = float(kw.get("safe_hours") or 4.0)
+                            t_perish = str(kw.get("perishability_type") or "perishable")
+                            t_all = list(kw.get("allergens") or [])
+                            st.session_state[pending_apply_key] = {
+                                "note": f"{t_qty} portions of {t_food}, {'veg' if t_veg else 'non-veg'}, safe {t_safe:.0f} hours",
+                                "food": t_food,
+                                "qty": t_qty,
+                                "is_veg": t_veg,
+                                "perish": t_perish,
+                                "safe_hours": t_safe,
+                                "allergens": t_all,
+                                "allergen_notes": str(kw.get("allergen_notes") or ""),
+                                "expiry_ai_h": t_safe,
+                                "expiry_reason": f"Preset recommendation for {t_food} ({t_safe:.1f}h).",
+                                "ai_summary": f"Loaded template **{t_food}** ({t_qty} portions). Verify details below before posting.",
+                                "review_active": True,
+                            }
                             st.rerun()
                 if extra_admin_tests_fn is not None:
                     st.markdown("---")
                     extra_admin_tests_fn()
 
         with tb3:
+            offline_mode = st.toggle(
+                "Offline Parser Only",
+                key=k_offline,
+            )
             engine_lbl = (
                 "Offline Local Parser"
-                if st.session_state.get(k_offline)
+                if offline_mode
                 else (f"OpenRouter ({or_status['model']})" if or_status["configured"] else "Instant Local Parser")
             )
             st.caption(f"Engine: {engine_lbl}")
-
-    # ---- COLLAPSIBLE DETAILS & OVERRIDES DRAWER (PRESERVES ALL CONTROLS) ----
-    with st.expander("Customize Details (Kitchen, Storage, Allergens, Expiry & Multi-NGO Split)", expanded=False):
-        offline_mode = st.toggle(
-            "Offline / Local Mode (Zero Cloud API Calls)",
-            key=k_offline,
-        )
-        perish_choice = st.radio(
-            "Food Category",
-            options=["perishable", "non_perishable"],
-            format_func=lambda v: (
-                "Perishable (Cooked / Fresh — Urgent)"
-                if v == "perishable"
-                else "Non-Perishable (Packaged / Dry — 24h–72h)"
-            ),
-            horizontal=True,
-            key=k_perish,
-        )
-        is_non_perish = perish_choice == "non_perishable"
-
-        if donor_options is not None:
-            dc1, dc2 = st.columns(2)
-            resolved_donor_name = dc1.selectbox("Donor Kitchen", options=donor_options, key=f"{prefix}_donor_sel")
-            pickup_area = dc2.text_input("Pickup Area (Mysuru)", key=k_donor_loc)
-        else:
-            resolved_donor_name = default_donor_name
-            pickup_area = st.text_input("Pickup Area (Mysuru)", key=k_donor_loc)
-
-        fc1, fc2, fc3 = st.columns([2, 1, 1])
-        food_item_override = fc1.text_input(
-            "Dish Override (leave blank to auto-extract from bar)",
-            key=k_food,
-            placeholder="Auto-extracted on submit",
-        )
-        quantity_override = int(
-            fc2.number_input("Portions", min_value=5, max_value=600, step=5, key=k_qty)
-        )
-        diet_label = fc3.selectbox("Diet Type", options=["Vegetarian", "Non-Vegetarian"], key=k_diet_sel)
-        is_veg_override = diet_label == "Vegetarian"
-        st.session_state[k_veg] = is_veg_override
-
-        if is_non_perish:
-            storage_mode_val = st.selectbox(
-                "Packaged / Dry Storage Condition",
-                options=list(NON_PERISHABLE_STORAGE_MODES),
-                key=f"{prefix}_storage_dry",
-            )
-            parsed_temp_val: float | None = None
-            temp_valid = True
-            temp_err = ""
-            hours_since_cooked_val = 0.0
-        else:
-            sc1, sc2, sc3 = st.columns([1.4, 1, 1])
-            storage_mode_val = sc1.selectbox(
-                "FSSAI Storage Mode",
-                options=list(FSSAI_STORAGE_MODES),
-                key=f"{prefix}_storage_fresh",
-            )
-            temp_raw = sc2.text_input(
-                "Measured Temp °C (Optional)",
-                placeholder="e.g. 68 or 4",
-                key=f"{prefix}_temp_in",
-            )
-            hours_since_cooked_val = float(
-                sc3.slider("Hours Since Cooked", 0.0, 6.0, 0.5, 0.5, key=f"{prefix}_hrs_cooked")
-            )
-            temp_valid, parsed_temp_val, temp_err = _parse_optional_temp(temp_raw)
-
-        al1, al2 = st.columns([1.4, 1])
-        selected_allergens = al1.multiselect(
-            "Allergens (auto-detected if left empty)",
-            options=list(FSSAI_ALLERGENS),
-            key=k_allergens,
-        )
-        allergen_notes_val = al2.text_input(
-            "Allergen / Cross-Contact Notes",
-            key=k_allergen_notes,
-            placeholder="Optional notes...",
-        )
-
-        min_h = 12.0 if is_non_perish else 1.0
-        max_h = 72.0 if is_non_perish else 8.0
-        step_h = 6.0 if is_non_perish else 0.5
-        if float(st.session_state[k_safe]) < min_h or float(st.session_state[k_safe]) > max_h:
-            st.session_state[k_safe] = 24.0 if is_non_perish else 4.0
-        safe_hours_override = float(
-            st.slider("Safe Collection Window (hours)", min_h, max_h, step=step_h, key=k_safe)
-        )
-
-        d_lat, d_lng = resolve_mysuru_coords(pickup_area.strip() or default_location)
-        use_multi_split = st.checkbox(
-            f"Split across multiple Mysuru NGOs (auto-enabled above {LARGE_ORDER_SPLIT_THRESHOLD} meals)",
-            key=k_enable_split,
-        )
-        custom_splits_payload: list[dict[str, int]] | None = None
-        split_sum_valid = True
-        if use_multi_split:
-            forced_plan = plan_multi_ngo_split(
-                quantity=quantity_override,
-                is_veg=is_veg_override,
-                donor_lat=d_lat,
-                donor_lng=d_lng,
-                max_distance_km=current_radius,
-                perishability_type=perish_choice,
-                force_split=True,
-                db_path=DEFAULT_DB_PATH,
-            )
-            allocs = forced_plan.get("allocations", [])
-            if len(allocs) >= 2:
-                edited_splits: list[dict[str, int]] = []
-                sp_cols = st.columns(min(3, len(allocs)))
-                for idx, alloc in enumerate(allocs):
-                    val_q = int(
-                        sp_cols[idx % len(sp_cols)].number_input(
-                            f"{alloc['ngo_name']} (~{alloc['distance_km']:.1f} km)",
-                            min_value=0,
-                            max_value=quantity_override,
-                            value=int(alloc["quantity"]),
-                            step=5,
-                            key=f"{prefix}_split_qty_{alloc['ngo_id']}_{quantity_override}_{len(allocs)}",
-                        )
-                    )
-                    if val_q > 0:
-                        edited_splits.append({"ngo_id": int(alloc["ngo_id"]), "quantity": val_q})
-                if sum(s["quantity"] for s in edited_splits) != quantity_override:
-                    split_sum_valid = False
-                    render_callout("Split quantities must sum to total portions.", kind="warn")
-                elif len(edited_splits) >= 2:
-                    custom_splits_payload = edited_splits
-
-        fssai_label = (
-            "Safety Attestation: Packaged items are sealed, undamaged, and within best-before date."
-            if is_non_perish
-            else "FSSAI Attestation: Food was prepared hygienically today, kept covered, and is safe to eat."
-        )
-        fssai_ok = st.checkbox(fssai_label, value=True, key=f"{prefix}_fssai_chk")
 
     # ---- FEEDBACK & GIBBERISH SUGGESTIONS (ONLY WHEN NEEDED) ----
     if st.session_state.get(k_status):
@@ -542,150 +467,367 @@ def render_surplus_composer(
                     st.session_state[pending_food_key] = suggestion
                     st.rerun()
 
-    # ---- SINGLE PRIMARY SUBMIT BUTTON ----
-    if st.button(
-        "Post Surplus Batch",
-        type="primary",
+    # ---- STEP 1 BUTTON: ANALYZE & REVIEW BEFORE POSTING ----
+    review_active = bool(st.session_state.get(k_review_active))
+    analyze_btn_label = "Re-Analyze Input" if review_active else "Analyze & Review Batch"
+    analyze_btn_type = "secondary" if review_active else "primary"
+
+    c_an, c_man = st.columns([2.2, 1]) if not review_active else (st.columns([1])[0], None)
+    analyze_clicked = c_an.button(
+        analyze_btn_label,
+        type=analyze_btn_type,
         use_container_width=True,
-        key=f"{prefix}_submit_dispatch",
-    ):
+        key=f"{prefix}_analyze_btn",
+    )
+    manual_clicked = False
+    if not review_active and c_man is not None:
+        manual_clicked = c_man.button(
+            "Manual Entry Form",
+            use_container_width=True,
+            key=f"{prefix}_manual_open",
+        )
+
+    if manual_clicked:
+        st.session_state[pending_apply_key] = {
+            "food": str(st.session_state.get(k_food) or "Vegetable Pulao & Kurma"),
+            "ai_summary": "Manual entry mode — review and edit all fields below before posting.",
+            "review_active": True,
+        }
+        st.rerun()
+
+    if analyze_clicked:
         clean_note = (note_val or "").strip()
-        clean_override = (food_item_override or "").strip()
         img_bytes = uploaded_photo.getvalue() if uploaded_photo is not None else None
         img_mime = (uploaded_photo.type if uploaded_photo is not None else "image/jpeg") or "image/jpeg"
 
-        if not clean_note and not clean_override and img_bytes is None:
+        if not clean_note and img_bytes is None and container_choice.startswith("Auto-detect"):
             render_callout(
-                "Type or speak your surplus food details in the bar above (e.g., '50 veg pulao ready now, safe 4 hours').",
+                "Type or speak your surplus food details in the bar above (e.g., '50 veg pulao ready now, safe 4 hours'), or attach a vessel photo.",
                 kind="warn",
             )
             return
 
-        if not temp_valid:
-            render_callout(temp_err, kind="danger", title="Invalid Temperature")
-            return
-        if not split_sum_valid:
-            render_callout("Multi-NGO split quantities must match the total portion count.", kind="warn")
-            return
-
-        # Automatic parse + portion estimate + allergen inference + expiry advice in one shot
-        parsed = None
-        if clean_note or img_bytes is not None:
-            with st.spinner("Analyzing surplus details & FSSAI safety..."):
-                parsed = parse_surplus_intake(
-                    text=clean_note,
-                    image_bytes=img_bytes,
-                    image_mime=img_mime,
-                    offline_mode=bool(offline_mode),
-                )
-
-        final_food = clean_override or (str(parsed.get("food_name") or "").strip() if parsed else "") or clean_note
-        final_perish = (
-            str(parsed.get("perishability_type") or perish_choice)
-            if (parsed and clean_note and not clean_override)
-            else perish_choice
-        )
-        final_is_veg = (
-            bool(parsed.get("is_veg", True))
-            if (parsed and clean_note and not clean_override)
-            else is_veg_override
-        )
-        final_qty = (
-            max(5, min(600, int(parsed.get("quantity", quantity_override))))
-            if (parsed and clean_note and not clean_override)
-            else quantity_override
-        )
-
-        # Apply container/photo portion estimate if user specified a container preset or photo
-        p_min = st.session_state.get(k_pmin)
-        p_max = st.session_state.get(k_pmax)
-        p_note = st.session_state.get(k_pnote) or None
-        if img_bytes is not None or not container_choice.startswith("Auto-detect"):
-            hint_str = "" if container_choice.startswith("Auto-detect") else f"{int(vessel_count)} x {container_choice}"
-            est = estimate_portions_from_input(
-                text=clean_note or final_food,
-                container_hint=hint_str,
+        with st.spinner("Analyzing surplus food, portion estimate, allergens & FSSAI safety..."):
+            parsed = parse_surplus_intake(
+                text=clean_note,
                 image_bytes=img_bytes,
                 image_mime=img_mime,
-                perishability_type=final_perish,
                 offline_mode=bool(offline_mode),
             )
-            p_min = int(est["min_portions"])
-            p_max = int(est["max_portions"])
-            p_note = f"Est. {est['estimated_portions']} portions ({p_min}–{p_max}) · {est['vessel_summary']}"
-            if not clean_override and not parsed:
-                final_qty = max(5, min(600, int(est["estimated_portions"])))
+            ext_food = str(parsed.get("food_name") or "").strip() or clean_note
+            ext_perish = "non_perishable" if str(parsed.get("perishability_type")) == "non_perishable" else "perishable"
+            ext_veg = bool(parsed.get("is_veg", True))
+            ext_qty = max(5, min(600, int(parsed.get("quantity") or 50)))
 
-        val_res = validate_food_name_and_suggest(
-            final_food,
-            perishability_type=final_perish,
-            offline_mode=bool(offline_mode),
-        )
-        if not val_res.get("is_valid"):
-            st.session_state[k_blocked] = val_res
+            p_min, p_max, p_note = None, None, ""
+            if img_bytes is not None or not container_choice.startswith("Auto-detect"):
+                hint_str = "" if container_choice.startswith("Auto-detect") else f"{int(vessel_count)} x {container_choice}"
+                est = estimate_portions_from_input(
+                    text=clean_note or ext_food,
+                    container_hint=hint_str,
+                    image_bytes=img_bytes,
+                    image_mime=img_mime,
+                    perishability_type=ext_perish,
+                    offline_mode=bool(offline_mode),
+                )
+                p_min = int(est["min_portions"])
+                p_max = int(est["max_portions"])
+                p_note = f"Est. {est['estimated_portions']} portions ({p_min}–{p_max}) · {est['vessel_summary']}"
+                if not parsed.get("quantity_explicit", False) and int(est["estimated_portions"]) > 0:
+                    ext_qty = max(5, min(600, int(est["estimated_portions"])))
+
+            val_res = validate_food_name_and_suggest(
+                ext_food,
+                perishability_type=ext_perish,
+                offline_mode=bool(offline_mode),
+            )
+            if not val_res.get("is_valid"):
+                st.session_state[k_blocked] = val_res
+                st.session_state[k_qty] = ext_qty
+                st.session_state[k_veg] = ext_veg
+                st.session_state[k_perish] = ext_perish
+                st.session_state[k_review_active] = False
+                st.rerun()
+                return
+
+            st.session_state[k_blocked] = None
+            default_storage = (
+                list(NON_PERISHABLE_STORAGE_MODES)[0]
+                if ext_perish == "non_perishable"
+                else list(FSSAI_STORAGE_MODES)[0]
+            )
+            expiry_advice = suggest_expiry_window(
+                food_name=ext_food,
+                perishability_type=ext_perish,
+                storage_mode=default_storage,
+                is_veg=ext_veg,
+                offline_mode=bool(offline_mode),
+            )
+            rec_hours = float(expiry_advice.get("recommended_hours", expiry_advice.get("suggested_hours", 4.0)))
+            safe_val = float(parsed.get("safe_hours") or rec_hours)
+            if ext_perish == "non_perishable" and safe_val < 12.0:
+                safe_val = max(24.0, rec_hours)
+
+            inferred_all, _ = infer_allergens_from_food(ext_food, clean_note)
+            parsed_all = list(parsed.get("allergens") or [])
+            merged_all = sorted(set(inferred_all + parsed_all))
+            all_notes = str(parsed.get("allergen_notes") or "").strip()
+
+            summary_parts = [
+                f"**{ext_food}**",
+                f"**{ext_qty} meals**",
+                "Veg" if ext_veg else "Non-Veg",
+                "Non-Perishable" if ext_perish == "non_perishable" else "Perishable",
+                f"Safe {safe_val:.1f}h",
+            ]
+            if p_note:
+                summary_parts.append(p_note)
+            if merged_all:
+                summary_parts.append(f"Allergens: {', '.join(merged_all)}")
+
+            st.session_state[pending_apply_key] = {
+                "food": ext_food,
+                "qty": ext_qty,
+                "is_veg": ext_veg,
+                "perish": ext_perish,
+                "safe_hours": safe_val,
+                "allergens": merged_all,
+                "allergen_notes": all_notes,
+                "pmin": p_min,
+                "pmax": p_max,
+                "pnote": p_note,
+                "expiry_ai_h": rec_hours,
+                "expiry_reason": str(expiry_advice.get("reason") or ""),
+                "ai_summary": "AI extracted: " + " · ".join(summary_parts) + ". Check and adjust any field below before posting.",
+                "review_active": True,
+            }
             st.rerun()
-            return
 
-        st.session_state[k_blocked] = None
+    # ---- STEP 2: EDITABLE AI REVIEW CARD BEFORE POSTING ----
+    if st.session_state.get(k_review_active):
+        st.markdown('<div class="sl-section-title">Step 2 · Review &amp; Confirm Before Posting</div>', unsafe_allow_html=True)
+        with st.container(border=True):
+            if st.session_state.get(k_ai_summary):
+                render_callout(str(st.session_state[k_ai_summary]), kind="info", title="AI Intake Check")
 
-        final_storage = (
-            list(NON_PERISHABLE_STORAGE_MODES)[0]
-            if final_perish == "non_perishable" and storage_mode_val in FSSAI_STORAGE_MODES
-            else storage_mode_val
-        )
-        expiry_advice = suggest_expiry_window(
-            food_name=final_food,
-            perishability_type=final_perish,
-            storage_mode=final_storage,
-            is_veg=final_is_veg,
-            offline_mode=bool(offline_mode),
-        )
-        rec_hours = float(expiry_advice.get("recommended_hours", expiry_advice.get("suggested_hours", 4.0)))
-        final_safe_hours = (
-            float(parsed.get("safe_hours", rec_hours))
-            if (parsed and clean_note and not clean_override)
-            else safe_hours_override
-        )
-        if final_perish == "non_perishable" and final_safe_hours < 12.0:
-            final_safe_hours = max(24.0, rec_hours)
+            perish_choice = st.radio(
+                "Food Category",
+                options=["perishable", "non_perishable"],
+                format_func=lambda v: (
+                    "Perishable (Cooked / Fresh — Urgent)"
+                    if v == "perishable"
+                    else "Non-Perishable (Packaged / Dry — 24h–72h)"
+                ),
+                horizontal=True,
+                key=k_perish,
+            )
+            is_non_perish = perish_choice == "non_perishable"
 
-        inferred_all, _ = infer_allergens_from_food(final_food, clean_note)
-        parsed_all = list(parsed.get("allergens") or []) if parsed else []
-        final_allergens = selected_allergens or parsed_all or inferred_all
-        final_all_notes = allergen_notes_val.strip() or (str(parsed.get("allergen_notes") or "").strip() if parsed else "")
+            if donor_options is not None:
+                dc1, dc2 = st.columns(2)
+                resolved_donor_name = dc1.selectbox("Donor Kitchen", options=donor_options, key=f"{prefix}_donor_sel")
+                pickup_area = dc2.text_input("Pickup Area (Mysuru)", key=k_donor_loc)
+            else:
+                resolved_donor_name = default_donor_name
+                pickup_area = st.text_input("Pickup Area (Mysuru)", key=k_donor_loc)
 
-        auto_split_flag = bool(use_multi_split or final_qty > LARGE_ORDER_SPLIT_THRESHOLD)
+            fc1, fc2, fc3 = st.columns([2, 1, 1])
+            final_food_in = fc1.text_input(
+                "Dish / Food Item",
+                key=k_food,
+                placeholder="Verified dish name",
+            )
+            quantity_override = int(
+                fc2.number_input("Portions", min_value=5, max_value=600, step=5, key=k_qty)
+            )
+            diet_label = fc3.selectbox("Diet Type", options=["Vegetarian", "Non-Vegetarian"], key=k_diet_sel)
+            is_veg_override = diet_label == "Vegetarian"
+            st.session_state[k_veg] = is_veg_override
 
-        ok, msg, lid = post_and_match_fn(
-            donor_name=resolved_donor_name,
-            location=pickup_area.strip() or default_location,
-            food_item=final_food,
-            quantity=final_qty,
-            is_veg=final_is_veg,
-            safe_hours=final_safe_hours,
-            hours_since_cooked=0.0 if final_perish == "non_perishable" else hours_since_cooked_val,
-            fssai_confirmed=bool(fssai_ok),
-            storage_mode=final_storage,
-            temperature_c=parsed_temp_val,
-            perishability_type=final_perish,
-            ai_suggested_expiry_hours=rec_hours,
-            expiry_approved=True,
-            portion_estimate_min=p_min,
-            portion_estimate_max=p_max,
-            portion_estimate_note=p_note,
-            allergens=final_allergens,
-            allergen_notes=final_all_notes or None,
-            auto_split=auto_split_flag,
-            custom_splits=custom_splits_payload,
-        )
-        if ok and lid is not None:
-            st.session_state["last_feedback"] = ("success", msg)
-            st.session_state[pending_apply_key] = {"note": "", "food": "", "allergens": [], "allergen_notes": ""}
-            if redirect_nav_key and redirect_section:
-                _queue_nav(redirect_nav_key, redirect_section)
-            st.rerun()
-        else:
-            render_callout(msg, kind="danger", title="Safety Gate Refused Listing")
+            if st.session_state.get(k_pnote):
+                st.caption(f"Portion estimate: {st.session_state[k_pnote]}")
+
+            if is_non_perish:
+                storage_mode_val = st.selectbox(
+                    "Packaged / Dry Storage Condition",
+                    options=list(NON_PERISHABLE_STORAGE_MODES),
+                    key=f"{prefix}_storage_dry",
+                )
+                parsed_temp_val: float | None = None
+                temp_valid = True
+                temp_err = ""
+                hours_since_cooked_val = 0.0
+            else:
+                sc1, sc2, sc3 = st.columns([1.4, 1, 1])
+                storage_mode_val = sc1.selectbox(
+                    "FSSAI Storage Mode",
+                    options=list(FSSAI_STORAGE_MODES),
+                    key=f"{prefix}_storage_fresh",
+                )
+                temp_raw = sc2.text_input(
+                    "Measured Temp °C (Optional)",
+                    placeholder="e.g. 68 or 4",
+                    key=f"{prefix}_temp_in",
+                )
+                hours_since_cooked_val = float(
+                    sc3.slider("Hours Since Cooked", 0.0, 6.0, 0.5, 0.5, key=f"{prefix}_hrs_cooked")
+                )
+                temp_valid, parsed_temp_val, temp_err = _parse_optional_temp(temp_raw)
+
+            al1, al2 = st.columns([1.4, 1])
+            selected_allergens = al1.multiselect(
+                "Allergens (Informational Warning to NGOs)",
+                options=list(FSSAI_ALLERGENS),
+                key=k_allergens,
+            )
+            allergen_notes_val = al2.text_input(
+                "Allergen / Cross-Contact Notes",
+                key=k_allergen_notes,
+                placeholder="Optional notes...",
+            )
+
+            min_h = 12.0 if is_non_perish else 1.0
+            max_h = 72.0 if is_non_perish else 8.0
+            step_h = 6.0 if is_non_perish else 0.5
+            if float(st.session_state[k_safe]) < min_h or float(st.session_state[k_safe]) > max_h:
+                st.session_state[k_safe] = 24.0 if is_non_perish else 4.0
+            safe_hours_override = float(
+                st.slider("Safe Collection Window (hours)", min_h, max_h, step=step_h, key=k_safe)
+            )
+            ai_rec_h = float(st.session_state.get(k_expiry_ai_h) or (24.0 if is_non_perish else 4.0))
+            if st.session_state.get(k_expiry_reason):
+                st.caption(f"AI Expiry Guidance ({ai_rec_h:.1f}h suggested): {st.session_state[k_expiry_reason]}")
+
+            expiry_approved_flag = True
+            if not is_non_perish and safe_hours_override > max(ai_rec_h + 0.5, 4.5):
+                expiry_approved_flag = st.checkbox(
+                    f"Approve extended window ({safe_hours_override:.1f}h exceeds AI-suggested {ai_rec_h:.1f}h)",
+                    value=True,
+                    key=k_expiry_ok,
+                )
+
+            d_lat, d_lng = resolve_mysuru_coords(pickup_area.strip() or default_location)
+            use_multi_split = st.checkbox(
+                f"Split across multiple Mysuru NGOs (auto-enabled above {LARGE_ORDER_SPLIT_THRESHOLD} meals)",
+                key=k_enable_split,
+            )
+            custom_splits_payload: list[dict[str, int]] | None = None
+            split_sum_valid = True
+            if use_multi_split:
+                forced_plan = plan_multi_ngo_split(
+                    quantity=quantity_override,
+                    is_veg=is_veg_override,
+                    donor_lat=d_lat,
+                    donor_lng=d_lng,
+                    max_distance_km=current_radius,
+                    perishability_type=perish_choice,
+                    force_split=True,
+                    db_path=DEFAULT_DB_PATH,
+                )
+                allocs = forced_plan.get("allocations", [])
+                if len(allocs) >= 2:
+                    edited_splits: list[dict[str, int]] = []
+                    sp_cols = st.columns(min(3, len(allocs)))
+                    for idx, alloc in enumerate(allocs):
+                        val_q = int(
+                            sp_cols[idx % len(sp_cols)].number_input(
+                                f"{alloc['ngo_name']} (~{alloc['distance_km']:.1f} km)",
+                                min_value=0,
+                                max_value=quantity_override,
+                                value=int(alloc["quantity"]),
+                                step=5,
+                                key=f"{prefix}_split_qty_{alloc['ngo_id']}_{quantity_override}_{len(allocs)}",
+                            )
+                        )
+                        if val_q > 0:
+                            edited_splits.append({"ngo_id": int(alloc["ngo_id"]), "quantity": val_q})
+                    if sum(s["quantity"] for s in edited_splits) != quantity_override:
+                        split_sum_valid = False
+                        render_callout("Split quantities must sum to total portions.", kind="warn")
+                    elif len(edited_splits) >= 2:
+                        custom_splits_payload = edited_splits
+
+            fssai_label = (
+                "Safety Attestation: Packaged items are sealed, undamaged, and within best-before date."
+                if is_non_perish
+                else "FSSAI Attestation: Food was prepared hygienically today, kept covered, and is safe to eat."
+            )
+            fssai_ok = st.checkbox(fssai_label, value=True, key=f"{prefix}_fssai_chk")
+
+            post_col, cancel_col = st.columns([2.2, 1])
+            confirm_post_clicked = post_col.button(
+                "Confirm & Post Surplus Batch",
+                type="primary",
+                use_container_width=True,
+                key=f"{prefix}_submit_dispatch",
+            )
+            if cancel_col.button("Discard Review", use_container_width=True, key=f"{prefix}_discard_review"):
+                st.session_state[k_review_active] = False
+                st.rerun()
+
+            if confirm_post_clicked:
+                clean_food = (final_food_in or "").strip()
+                if not clean_food:
+                    render_callout("Enter a dish name before posting.", kind="warn")
+                    return
+                if not temp_valid:
+                    render_callout(temp_err, kind="danger", title="Invalid Temperature")
+                    return
+                if not split_sum_valid:
+                    render_callout("Multi-NGO split quantities must match the total portion count.", kind="warn")
+                    return
+
+                val_post = validate_food_name_and_suggest(
+                    clean_food,
+                    perishability_type=perish_choice,
+                    offline_mode=bool(offline_mode),
+                )
+                if not val_post.get("is_valid"):
+                    st.session_state[k_blocked] = val_post
+                    st.rerun()
+                    return
+
+                auto_split_flag = bool(use_multi_split or quantity_override > LARGE_ORDER_SPLIT_THRESHOLD)
+                ok, msg, lid = post_and_match_fn(
+                    donor_name=resolved_donor_name,
+                    location=pickup_area.strip() or default_location,
+                    food_item=clean_food,
+                    quantity=quantity_override,
+                    is_veg=is_veg_override,
+                    safe_hours=safe_hours_override,
+                    hours_since_cooked=0.0 if is_non_perish else hours_since_cooked_val,
+                    fssai_confirmed=bool(fssai_ok),
+                    storage_mode=storage_mode_val,
+                    temperature_c=parsed_temp_val,
+                    perishability_type=perish_choice,
+                    ai_suggested_expiry_hours=ai_rec_h,
+                    expiry_approved=bool(expiry_approved_flag),
+                    portion_estimate_min=st.session_state.get(k_pmin),
+                    portion_estimate_max=st.session_state.get(k_pmax),
+                    portion_estimate_note=st.session_state.get(k_pnote) or None,
+                    allergens=selected_allergens,
+                    allergen_notes=allergen_notes_val.strip() or None,
+                    auto_split=auto_split_flag,
+                    custom_splits=custom_splits_payload,
+                )
+                if ok and lid is not None:
+                    st.session_state["last_feedback"] = ("success", msg)
+                    st.session_state[pending_apply_key] = {
+                        "note": "",
+                        "food": "",
+                        "allergens": [],
+                        "allergen_notes": "",
+                        "pmin": None,
+                        "pmax": None,
+                        "pnote": "",
+                        "ai_summary": "",
+                        "review_active": False,
+                    }
+                    if redirect_nav_key and redirect_section:
+                        _queue_nav(redirect_nav_key, redirect_section)
+                    st.rerun()
+                else:
+                    render_callout(msg, kind="danger", title="Safety Gate Refused Listing")
 
 
 # =============================================================================
@@ -924,52 +1066,54 @@ def render_donor_portal(
                 else:
                     vol_opts = ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"]
 
-                pin_c, btn_c, more_c = st.columns([1.2, 1.3, 1.1])
-                entered_pin = pin_c.text_input(
-                    "Handover PIN",
+                d_tr, d_pin, d_photo = st.columns([1.3, 0.9, 1.3])
+                chosen_driver = d_tr.selectbox(
+                    "Transport Status",
+                    options=vol_opts,
+                    index=0,
+                    key=f"donor_drv_{lid}",
+                )
+                entered_pin = d_pin.text_input(
+                    "4-Digit PIN",
                     max_chars=4,
-                    label_visibility="collapsed",
-                    placeholder="4-digit PIN",
+                    placeholder="Enter PIN",
                     key=f"donor_pin_{lid}",
                 )
-                confirm_clicked = btn_c.button(
+                donor_proof_photo = d_photo.file_uploader(
+                    "Optional Handover Photo",
+                    type=["jpg", "jpeg", "png", "webp"],
+                    key=f"donor_deliv_photo_{lid}",
+                )
+
+                act_confirm, act_wa, act_more = st.columns([1.4, 1.2, 1])
+                confirm_clicked = act_confirm.button(
                     "Confirm Delivered",
                     key=f"donor_deliver_{lid}",
                     type="primary",
                     use_container_width=True,
                 )
-                with more_c:
-                    with _action_panel("More Actions"):
-                        chosen_driver = st.selectbox(
-                            "Transport Status",
-                            options=vol_opts,
-                            index=0,
-                            key=f"donor_drv_{lid}",
-                        )
-                        donor_proof_photo = st.file_uploader(
-                            "Optional Handover Photo",
-                            type=["jpg", "jpeg", "png", "webp"],
-                            key=f"donor_deliv_photo_{lid}",
-                        )
-                        wa_claimed_url = build_whatsapp_dispatch_url(
-                            recipient_phone=str(accepted.get("ngo_contact_phone") or ""),
-                            listing_id=lid,
-                            donor_name=donor_name,
-                            donor_location=item["location"],
-                            food_item=item["food_item"],
-                            quantity=int(item["quantity"]),
-                            is_veg=bool(item["is_veg"]),
-                            perishability_type=str(item.get("perishability_type") or "perishable"),
-                            allergens=item.get("allergens"),
-                            allergen_notes=item.get("allergen_notes"),
-                            ngo_name=accepted["ngo_name"],
-                            handover_pin=item.get("handover_pin"),
-                            pickup_deadline=item.get("pickup_deadline") or p_label,
-                            donor_lat=item.get("latitude"),
-                            donor_lng=item.get("longitude"),
-                            stage="Claimed Pickup",
-                        )
-                        render_whatsapp_link_button(wa_claimed_url, label=f"WhatsApp {accepted['ngo_name']}")
+                with act_wa:
+                    wa_claimed_url = build_whatsapp_dispatch_url(
+                        recipient_phone=str(accepted.get("ngo_contact_phone") or ""),
+                        listing_id=lid,
+                        donor_name=donor_name,
+                        donor_location=item["location"],
+                        food_item=item["food_item"],
+                        quantity=int(item["quantity"]),
+                        is_veg=bool(item["is_veg"]),
+                        perishability_type=str(item.get("perishability_type") or "perishable"),
+                        allergens=item.get("allergens"),
+                        allergen_notes=item.get("allergen_notes"),
+                        ngo_name=accepted["ngo_name"],
+                        handover_pin=item.get("handover_pin"),
+                        pickup_deadline=item.get("pickup_deadline") or p_label,
+                        donor_lat=item.get("latitude"),
+                        donor_lng=item.get("longitude"),
+                        stage="Claimed Pickup",
+                    )
+                    render_whatsapp_link_button(wa_claimed_url, label=f"WhatsApp {accepted['ngo_name']}")
+                with act_more:
+                    with _action_panel("No-Show / Rescind"):
                         if st.button("Report NGO No-Show", key=f"donor_noshow_{lid}", use_container_width=True):
                             res = handle_claimed_pickup_failure(
                                 listing_id=lid,
@@ -1009,7 +1153,7 @@ def render_donor_portal(
                 if confirm_clicked:
                     if chosen_driver == "Awaiting Volunteer Driver Accept":
                         render_callout(
-                            "Wait for a volunteer driver to accept, or select 'NGO Own Vehicle' under More Actions.",
+                            "Wait for a volunteer driver to accept, or switch Transport Status above to 'NGO Own Vehicle'.",
                             kind="warn",
                         )
                     else:
@@ -1247,7 +1391,7 @@ def render_ngo_portal(
                         ],
                         right_label=f"Priority #{offer['escalated_rank']}",
                     )
-                    a_col, d_col = st.columns(2)
+                    a_col, d_col, w_col = st.columns([1.2, 1, 1])
                     if a_col.button("Accept & Get PIN", key=f"ngo_acc_{oid}", type="primary", use_container_width=True):
                         elapsed = max(1.0, min(15.0, (now - datetime.fromisoformat(offer["offer_created_at"])).total_seconds() / 60.0))
                         acc_res = respond_to_offer(
@@ -1265,6 +1409,24 @@ def render_ngo_portal(
                         )
                         st.session_state["last_feedback"] = ("warn", f"Declined Batch #{lid} and escalated.")
                         st.rerun()
+                    with w_col:
+                        wa_off_url = build_whatsapp_dispatch_url(
+                            recipient_phone=str(ngo.get("contact_phone") or ""),
+                            listing_id=lid,
+                            donor_name=offer["donor_name"],
+                            donor_location=offer["donor_location"],
+                            food_item=offer["food_item"],
+                            quantity=int(offer["quantity"]),
+                            is_veg=bool(offer["is_veg"]),
+                            perishability_type=str(offer.get("perishability_type") or "perishable"),
+                            allergens=offer.get("allergens"),
+                            allergen_notes=offer.get("allergen_notes"),
+                            ngo_name=ngo["name"],
+                            donor_lat=offer.get("donor_lat"),
+                            donor_lng=offer.get("donor_lng"),
+                            stage="Priority Offer",
+                        )
+                        render_whatsapp_link_button(wa_off_url, label="Share Offer Alert")
 
         with tab_bcast:
             if not data["broadcast_offers"]:
@@ -1298,8 +1460,8 @@ def render_ngo_portal(
     elif section == "My Claimed Pickups":
         render_page_header(
             section="Claimed Pickups",
-            title=f"{ngo['name']} — Active Pickups",
-            subtitle=f"Present your 4-digit Handover PIN within {PICKUP_WINDOW_MINUTES} minutes.",
+            title=f"{ngo['name']} — Pickup Coordination & Handover",
+            subtitle=f"Coordinate NGO vehicle or Mysuru volunteer driver opt-in, upload proof, and verify the 4-digit PIN within {PICKUP_WINDOW_MINUTES} minutes.",
             context_text=header_ctx,
             breadcrumb_prefix=breadcrumb_prefix,
         )
@@ -1311,6 +1473,12 @@ def render_ngo_portal(
         pickups = data["claimed_pickups"]
         if not pickups:
             render_callout("No active claimed pickups. Check **Incoming Offers**.", kind="info")
+            st.button(
+                "View Incoming Offers",
+                type="primary",
+                on_click=_queue_nav,
+                args=("ngo_nav_section", "Incoming Offers"),
+            )
             return
 
         for pk in pickups:
@@ -1326,82 +1494,121 @@ def render_ngo_portal(
             drv_summary = (
                 pk["assigned_driver"]
                 if pk.get("assigned_driver")
-                else ("Driver offer pending" if (pending_drv or pending_drv_b) else ("Volunteer needed" if needs_vol else "NGO Own Vehicle"))
+                else ("Driver offer pending" if (pending_drv or pending_drv_b) else ("Volunteer driver needed" if needs_vol else "NGO Own Vehicle"))
             )
-            render_batch_card_header(
-                title=f"Batch #{lid} · {pk['food_item']} ({pk['quantity']} meals)",
-                meta_lines=[
-                    f"Pickup: {pk['donor_name']} ({pk['donor_location']} · ~{pk['distance_km']:.1f} km) · Transport: {drv_summary}",
-                    f"Deadline: {p_label} · Safe: {safe_label} · Allergens: {all_str}",
-                ],
-                pin_code=str(pk.get("handover_pin") or "----"),
-            )
+            with st.container(border=True):
+                render_batch_card_header(
+                    title=f"Batch #{lid} · {pk['food_item']} ({pk['quantity']} meals)",
+                    meta_lines=[
+                        f"Pickup: {pk['donor_name']} ({pk['donor_location']} · ~{pk['distance_km']:.1f} km) · Transport: {drv_summary}",
+                        f"Deadline: {p_label} · Safe: {safe_label} · Allergens: {all_str}",
+                    ],
+                    pin_code=str(pk.get("handover_pin") or "----"),
+                )
 
-            if pk.get("assigned_driver"):
-                vol_opts = [pk["assigned_driver"], "NGO Own Vehicle"]
-            elif needs_vol:
-                vol_opts = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
-            else:
-                vol_opts = ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"]
+                # ---- INLINE TRANSPORT & VOLUNTEER DRIVER COORDINATION ----
+                if pk.get("assigned_driver"):
+                    vol_opts = [pk["assigned_driver"], "NGO Own Vehicle"]
+                elif needs_vol:
+                    vol_opts = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
+                else:
+                    vol_opts = ["NGO Own Vehicle", "Awaiting Volunteer Driver Accept"]
 
-            c_done, c_opts = st.columns([1.4, 1])
-            done_clicked = c_done.button(
-                "Mark Collected & Delivered",
-                key=f"ngo_done_{lid}",
-                type="primary",
-                use_container_width=True,
-            )
-            with c_opts:
-                with _action_panel("Pickup Options"):
-                    chosen_driver = st.selectbox("Transport Status", options=vol_opts, key=f"ngo_pk_drv_{lid}")
-                    ngo_proof_photo = st.file_uploader(
-                        "Optional Photo Proof",
-                        type=["jpg", "jpeg", "png", "webp"],
-                        key=f"ngo_deliv_photo_{lid}",
+                st.markdown("**Transport & Volunteer Driver Dispatch**")
+                if pk.get("assigned_driver"):
+                    render_callout(
+                        f"Volunteer driver confirmed: **{pk['assigned_driver']}** will present PIN `{pk.get('handover_pin') or '----'}` at **{pk['donor_name']}**.",
+                        kind="success",
                     )
-                    if not pk.get("assigned_driver") and not pending_drv and not pending_drv_b:
-                        drv_rank_res = rank_drivers_with_ml(
-                            quantity=int(pk["quantity"]),
-                            donor_lat=float(pk["donor_lat"]),
-                            donor_lng=float(pk["donor_lng"]),
-                            exclude_listing_id=lid,
-                            perishability_type=str(pk.get("perishability_type") or "perishable"),
-                            db_path=DEFAULT_DB_PATH,
+                elif pending_drv:
+                    d_win_dt = datetime.fromisoformat(pending_drv["created_at"]) + timedelta(minutes=15)
+                    _, d_win_lbl = _format_window_countdown(d_win_dt, now, "Auto-escalating")
+                    render_callout(
+                        f"Awaiting reply from Priority Driver #{pending_drv['escalated_rank']}: **{pending_drv['driver_name']}** ({d_win_lbl}).",
+                        kind="info",
+                    )
+                    if st.button("Broadcast to All Available Drivers Now", key=f"ngo_bcast_escalate_{lid}"):
+                        b_res = broadcast_to_remaining_drivers(lid, include_previously_declined=True, db_path=DEFAULT_DB_PATH)
+                        st.session_state["last_feedback"] = (
+                            ("success", f"Broadcast opt-in alert to: {', '.join(b_res['driver_names'])}.")
+                            if b_res.get("broadcasted")
+                            else ("warn", b_res.get("reason", "No other eligible drivers."))
                         )
-                        if drv_rank_res["ranked_drivers"]:
-                            st.markdown("---")
-                            ngo_drv_opts = ["auto"] + [str(d["username"]) for d in drv_rank_res["ranked_drivers"]]
-                            ngo_drv_labels = {"auto": f"Top Ranked (#1: {drv_rank_res['ranked_drivers'][0]['name']})"}
-                            for d in drv_rank_res["ranked_drivers"]:
-                                ngo_drv_labels[str(d["username"])] = f"{d['name']} · {d['vehicle']} (~{d['distance_km']:.1f} km)"
-                            sel_ngo_drv = st.selectbox(
-                                "Request Volunteer Driver",
-                                options=ngo_drv_opts,
-                                format_func=lambda u: ngo_drv_labels.get(u, u),
-                                key=f"ngo_drv_pick_{lid}",
+                        st.rerun()
+                elif pending_drv_b:
+                    names_list = ", ".join(str(b["driver_name"]) for b in pending_drv_b)
+                    render_callout(
+                        f"Driver Broadcast Pool active ({len(pending_drv_b)} driver(s) notified: {names_list}). First driver to opt in gets the pickup.",
+                        kind="warn",
+                    )
+                else:
+                    if needs_vol:
+                        render_callout(
+                            f"**{ngo['name']}** does not operate its own vehicle — request an ML-ranked Mysuru volunteer driver below.",
+                            kind="warn",
+                        )
+                    drv_rank_res = rank_drivers_with_ml(
+                        quantity=int(pk["quantity"]),
+                        donor_lat=float(pk["donor_lat"]),
+                        donor_lng=float(pk["donor_lng"]),
+                        exclude_listing_id=lid,
+                        perishability_type=str(pk.get("perishability_type") or "perishable"),
+                        db_path=DEFAULT_DB_PATH,
+                    )
+                    if drv_rank_res["ranked_drivers"]:
+                        ngo_drv_opts = ["auto"] + [str(d["username"]) for d in drv_rank_res["ranked_drivers"]]
+                        ngo_drv_labels = {"auto": f"Auto-Pick #1 Ranked: {drv_rank_res['ranked_drivers'][0]['name']} (~{drv_rank_res['ranked_drivers'][0]['distance_km']:.1f} km)"}
+                        for d in drv_rank_res["ranked_drivers"]:
+                            ngo_drv_labels[str(d["username"])] = f"{d['name']} · {d['vehicle']} (Cap {d['capacity_meals']} · ~{d['distance_km']:.1f} km)"
+                        dsel_c, db1_c, db2_c = st.columns([1.8, 1.1, 1.1])
+                        sel_ngo_drv = dsel_c.selectbox(
+                            "Request Volunteer Driver",
+                            options=ngo_drv_opts,
+                            format_func=lambda u: ngo_drv_labels.get(u, u),
+                            label_visibility="collapsed",
+                            key=f"ngo_drv_pick_{lid}",
+                        )
+                        if db1_c.button("Send Opt-In Offer", key=f"ngo_offer_drv_{lid}", use_container_width=True):
+                            d_off = create_priority_driver_offer(
+                                lid,
+                                driver_username=None if sel_ngo_drv == "auto" else sel_ngo_drv,
+                                db_path=DEFAULT_DB_PATH,
                             )
-                            d1, d2 = st.columns(2)
-                            if d1.button("Send Opt-In Offer", key=f"ngo_offer_drv_{lid}", use_container_width=True):
-                                d_off = create_priority_driver_offer(
-                                    lid,
-                                    driver_username=None if sel_ngo_drv == "auto" else sel_ngo_drv,
-                                    db_path=DEFAULT_DB_PATH,
-                                )
-                                st.session_state["last_feedback"] = (
-                                    ("success", f"Sent driver offer to **{d_off['driver_name']}**.")
-                                    if d_off.get("created")
-                                    else ("warn", d_off.get("reason", "No eligible driver."))
-                                )
-                                st.rerun()
-                            if d2.button("Broadcast Drivers", key=f"ngo_bcast_drv_{lid}", use_container_width=True):
-                                b_res = broadcast_to_remaining_drivers(lid, include_previously_declined=True, db_path=DEFAULT_DB_PATH)
-                                st.session_state["last_feedback"] = (
-                                    ("success", f"Broadcast to: {', '.join(b_res['driver_names'])}.")
-                                    if b_res.get("broadcasted")
-                                    else ("warn", b_res.get("reason", "No eligible drivers."))
-                                )
-                                st.rerun()
+                            st.session_state["last_feedback"] = (
+                                ("success", f"Sent driver offer to **{d_off['driver_name']}**.")
+                                if d_off.get("created")
+                                else ("warn", d_off.get("reason", "No eligible driver."))
+                            )
+                            st.rerun()
+                        if db2_c.button("Broadcast All Drivers", key=f"ngo_bcast_drv_{lid}", use_container_width=True):
+                            b_res = broadcast_to_remaining_drivers(lid, include_previously_declined=True, db_path=DEFAULT_DB_PATH)
+                            st.session_state["last_feedback"] = (
+                                ("success", f"Broadcast to: {', '.join(b_res['driver_names'])}.")
+                                if b_res.get("broadcasted")
+                                else ("warn", b_res.get("reason", "No eligible drivers."))
+                            )
+                            st.rerun()
+                    else:
+                        st.caption("No spare volunteer drivers within capacity right now — use NGO Own Vehicle or wait for a driver to clear.")
 
+                # ---- INLINE HANDOVER CONFIRMATION, PHOTO PROOF & WHATSAPP ----
+                st.markdown("---")
+                h_tr, h_ph = st.columns([1.1, 1.4])
+                chosen_driver = h_tr.selectbox("Pickup Transport Mode", options=vol_opts, key=f"ngo_pk_drv_{lid}")
+                ngo_proof_photo = h_ph.file_uploader(
+                    "Doorstep Delivery Photo Proof (Optional)",
+                    type=["jpg", "jpeg", "png", "webp"],
+                    key=f"ngo_deliv_photo_{lid}",
+                )
+
+                c_done, c_wa, c_cancel = st.columns([1.5, 1.2, 1])
+                done_clicked = c_done.button(
+                    "Mark Collected & Delivered",
+                    key=f"ngo_done_{lid}",
+                    type="primary",
+                    use_container_width=True,
+                )
+                with c_wa:
                     ngo_wa_url = build_whatsapp_dispatch_url(
                         recipient_phone="",
                         listing_id=lid,
@@ -1420,49 +1627,50 @@ def render_ngo_portal(
                         donor_lng=pk.get("donor_lng"),
                         stage="Claimed Pickup",
                     )
-                    render_whatsapp_link_button(ngo_wa_url, label="Share PIN on WhatsApp")
-                    st.markdown("---")
-                    c_choice = st.selectbox("Cancel Reason", options=list(NGO_CANCEL_REASONS), key=f"ngo_portal_cancel_sel_{lid}")
-                    c_custom = st.text_input("Specify reason", key=f"ngo_portal_cancel_txt_{lid}") if c_choice.startswith("Other") else ""
-                    final_reason = c_custom.strip() if c_choice.startswith("Other") else c_choice
-                    if st.button("Cancel Pickup", key=f"ngo_portal_cancel_btn_{lid}", use_container_width=True):
-                        if not final_reason:
-                            render_callout("Enter a cancellation reason.", kind="warn")
-                        else:
-                            res = handle_claimed_pickup_failure(
-                                listing_id=lid,
-                                outcome="ngo_cancelled",
-                                reason=final_reason,
-                                max_distance_km=current_radius,
+                    render_whatsapp_link_button(ngo_wa_url, label="WhatsApp PIN & Route")
+                with c_cancel:
+                    with _action_panel("Cancel Pickup"):
+                        c_choice = st.selectbox("Cancel Reason", options=list(NGO_CANCEL_REASONS), key=f"ngo_portal_cancel_sel_{lid}")
+                        c_custom = st.text_input("Specify reason", key=f"ngo_portal_cancel_txt_{lid}") if c_choice.startswith("Other") else ""
+                        final_reason = c_custom.strip() if c_choice.startswith("Other") else c_choice
+                        if st.button("Confirm Cancel & Reassign", key=f"ngo_portal_cancel_btn_{lid}", use_container_width=True):
+                            if not final_reason:
+                                render_callout("Enter a cancellation reason.", kind="warn")
+                            else:
+                                res = handle_claimed_pickup_failure(
+                                    listing_id=lid,
+                                    outcome="ngo_cancelled",
+                                    reason=final_reason,
+                                    max_distance_km=current_radius,
+                                    db_path=DEFAULT_DB_PATH,
+                                )
+                                st.session_state["last_feedback"] = _format_reassignment_message(
+                                    res, f"cancelled accepted pickup ({final_reason})"
+                                )
+                                st.rerun()
+
+                if done_clicked:
+                    if chosen_driver == "Awaiting Volunteer Driver Accept":
+                        render_callout("Wait for a volunteer driver to accept above, or switch Pickup Transport Mode to 'NGO Own Vehicle'.", kind="warn")
+                    else:
+                        try:
+                            p_bytes = ngo_proof_photo.getvalue() if ngo_proof_photo is not None else None
+                            p_name = ngo_proof_photo.name if ngo_proof_photo is not None else None
+                            p_mime = ngo_proof_photo.type if ngo_proof_photo is not None else None
+                            mark_delivered(
+                                lid,
+                                assigned_driver=chosen_driver,
+                                handover_pin=pk.get("handover_pin"),
+                                require_pin=True,
+                                delivery_photo_bytes=p_bytes,
+                                delivery_photo_name=p_name,
+                                delivery_photo_mime=p_mime,
                                 db_path=DEFAULT_DB_PATH,
                             )
-                            st.session_state["last_feedback"] = _format_reassignment_message(
-                                res, f"cancelled accepted pickup ({final_reason})"
-                            )
+                            st.session_state["last_feedback"] = ("success", f"Batch #{lid} delivered ({chosen_driver}).")
                             st.rerun()
-
-            if done_clicked:
-                if chosen_driver == "Awaiting Volunteer Driver Accept":
-                    render_callout("Wait for a volunteer driver or choose 'NGO Own Vehicle' in Pickup Options.", kind="warn")
-                else:
-                    try:
-                        p_bytes = ngo_proof_photo.getvalue() if ngo_proof_photo is not None else None
-                        p_name = ngo_proof_photo.name if ngo_proof_photo is not None else None
-                        p_mime = ngo_proof_photo.type if ngo_proof_photo is not None else None
-                        mark_delivered(
-                            lid,
-                            assigned_driver=chosen_driver,
-                            handover_pin=pk.get("handover_pin"),
-                            require_pin=True,
-                            delivery_photo_bytes=p_bytes,
-                            delivery_photo_name=p_name,
-                            delivery_photo_mime=p_mime,
-                            db_path=DEFAULT_DB_PATH,
-                        )
-                        st.session_state["last_feedback"] = ("success", f"Batch #{lid} delivered ({chosen_driver}).")
-                        st.rerun()
-                    except ValueError as exc:
-                        render_callout(str(exc), kind="danger", title="Delivery Proof Error")
+                        except ValueError as exc:
+                            render_callout(str(exc), kind="danger", title="Delivery Proof Error")
 
         # Single shared route map instead of N repeated maps
         st.markdown('<div class="sl-section-title">Pickup Route Map</div>', unsafe_allow_html=True)
@@ -1741,48 +1949,51 @@ def render_driver_portal(
             show_radius_circle=False,
         )
 
-        pin_col, btn_col, opt_col = st.columns([1.1, 1.4, 1])
+        pin_col, photo_col = st.columns([1, 1.6])
         pin_in = pin_col.text_input(
-            "Handover PIN",
+            "4-Digit Handover PIN",
             max_chars=4,
             value=str(active.get("handover_pin") or ""),
-            label_visibility="collapsed",
             placeholder="4-digit PIN",
             key=f"drv_pin_confirm_{lid}",
         )
+        drv_proof_photo = photo_col.file_uploader(
+            "Doorstep Delivery Photo Proof (Optional)",
+            type=["jpg", "jpeg", "png", "webp"],
+            key=f"drv_deliv_photo_{lid}",
+        )
+
+        btn_col, wa_col, rel_col = st.columns([1.4, 1.2, 1])
         complete_clicked = btn_col.button(
             "Confirm Delivery",
             type="primary",
             use_container_width=True,
             key=f"drv_complete_{lid}",
         )
-        with opt_col:
-            with _action_panel("Trip Options"):
-                drv_proof_photo = st.file_uploader(
-                    "Optional Delivery Photo",
-                    type=["jpg", "jpeg", "png", "webp"],
-                    key=f"drv_deliv_photo_{lid}",
-                )
-                drv_wa_url = build_whatsapp_dispatch_url(
-                    recipient_phone=str(active.get("ngo_contact_phone") or ""),
-                    listing_id=lid,
-                    donor_name=active["donor_name"],
-                    donor_location=active["donor_location"],
-                    food_item=active["food_item"],
-                    quantity=int(active["quantity"]),
-                    is_veg=bool(active["is_veg"]),
-                    perishability_type=str(active.get("perishability_type") or "perishable"),
-                    allergens=active.get("allergens"),
-                    allergen_notes=active.get("allergen_notes"),
-                    ngo_name=active["ngo_name"],
-                    handover_pin=active.get("handover_pin"),
-                    pickup_deadline=active.get("pickup_deadline") or p_label,
-                    donor_lat=active.get("donor_lat"),
-                    donor_lng=active.get("donor_lng"),
-                    stage="Driver En Route",
-                )
-                render_whatsapp_link_button(drv_wa_url, label=f"WhatsApp {active['ngo_name']}")
-                if st.button("Release Pickup Back to Fleet", use_container_width=True, key=f"drv_release_{lid}"):
+        with wa_col:
+            drv_wa_url = build_whatsapp_dispatch_url(
+                recipient_phone=str(active.get("ngo_contact_phone") or ""),
+                listing_id=lid,
+                donor_name=active["donor_name"],
+                donor_location=active["donor_location"],
+                food_item=active["food_item"],
+                quantity=int(active["quantity"]),
+                is_veg=bool(active["is_veg"]),
+                perishability_type=str(active.get("perishability_type") or "perishable"),
+                allergens=active.get("allergens"),
+                allergen_notes=active.get("allergen_notes"),
+                ngo_name=active["ngo_name"],
+                handover_pin=active.get("handover_pin"),
+                pickup_deadline=active.get("pickup_deadline") or p_label,
+                donor_lat=active.get("donor_lat"),
+                donor_lng=active.get("donor_lng"),
+                stage="Driver En Route",
+            )
+            render_whatsapp_link_button(drv_wa_url, label=f"WhatsApp {active['ngo_name']}")
+        with rel_col:
+            with _action_panel("Release Pickup"):
+                st.caption("Free this batch back to the Mysuru volunteer pool if you cannot reach pickup.")
+                if st.button("Confirm Release to Fleet", use_container_width=True, key=f"drv_release_{lid}"):
                     release_pickup_driver(lid, driver["name"], db_path=DEFAULT_DB_PATH)
                     st.session_state["last_feedback"] = ("warn", f"Released Batch #{lid} back to fleet.")
                     _queue_nav("driver_nav_section", "Available Pickups")
