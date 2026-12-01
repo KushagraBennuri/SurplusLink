@@ -1,4 +1,11 @@
-"""ML acceptance classifier (scikit-learn Logistic Regression) and transparent NGO ranking engine."""
+"""ML acceptance classifier (scikit-learn Logistic Regression) and fair, transparent NGO ranking engine.
+
+Incorporates:
+- Dynamic Donor <-> Mysuru NGO road distances (Haversine x 1.25)
+- Veg-Only NGO dietary policy filtering
+- 24-hour NGO Daily Load Cap & saturation penalty (prevents overloading one partner)
+- Cold-Start Exploration Bonus for newly verified NGOs (< 3 decided offers)
+"""
 
 from __future__ import annotations
 
@@ -14,7 +21,14 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from db import WEEKDAYS, compute_mysuru_distance_km, get_ngo_stats, get_offer_history
+from db import (
+    COLD_START_EXPLORATION_BONUS,
+    COLD_START_MIN_OFFERS,
+    WEEKDAYS,
+    compute_mysuru_distance_km,
+    get_ngo_stats,
+    get_offer_history,
+)
 
 FEATURE_COLUMNS = ["ngo_name", "distance_km", "hour_of_day", "weekday", "quantity"]
 
@@ -136,10 +150,11 @@ def rank_ngos_with_ml(
     is_veg: bool = True,
     donor_lat: float | None = None,
     donor_lng: float | None = None,
+    enforce_daily_cap: bool = True,
     model_bundle: dict[str, Any] | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Rank eligible NGOs by ML predicted acceptance, smoothed wait, dietary match, and dynamic Mysuru distance."""
+    """Rank eligible NGOs by ML acceptance, wait time, road distance, 24h daily load cap, and cold-start fairness."""
     now = datetime.now()
     resolved_weekday = weekday or now.strftime("%A")
     resolved_hour = int(hour_of_day if hour_of_day is not None else now.hour)
@@ -150,6 +165,7 @@ def rank_ngos_with_ml(
 
     ranked: list[dict[str, Any]] = []
     excluded_veg_only: list[str] = []
+    excluded_daily_cap: list[str] = []
 
     for ngo in ngo_stats:
         if ngo["ngo_id"] in excluded:
@@ -160,6 +176,15 @@ def rank_ngos_with_ml(
             continue
         if (not is_veg) and bool(ngo.get("veg_only")):
             excluded_veg_only.append(str(ngo["name"]))
+            continue
+
+        remaining_daily = int(ngo.get("remaining_daily_cap", int(ngo["capacity"]) * 2))
+        daily_load = int(ngo.get("daily_load_meals", 0))
+        daily_cap = int(ngo.get("daily_cap_meals", max(120, int(ngo["capacity"]) * 2)))
+        daily_load_pct = float(ngo.get("daily_load_pct", 0.0))
+
+        if enforce_daily_cap and remaining_daily < int(quantity):
+            excluded_daily_cap.append(f"{ngo['name']} ({daily_load}/{daily_cap} meals today)")
             continue
 
         if (
@@ -192,14 +217,33 @@ def rank_ngos_with_ml(
         distance_penalty = (eff_dist / 10.0) * 0.15
         vehicle_bonus = 0.05 if ngo["has_vehicle"] else -0.05
 
-        score = blended_acceptance + vehicle_bonus - waiting_penalty - distance_penalty
+        # Cold-start exploration fairness for newly verified NGOs with < 3 decided offers
+        cold_start_bonus = (
+            round(COLD_START_EXPLORATION_BONUS * ((COLD_START_MIN_OFFERS - decided) / float(COLD_START_MIN_OFFERS)), 4)
+            if decided < COLD_START_MIN_OFFERS
+            else 0.0
+        )
+        # Daily load saturation pressure above 60% of 24h cap
+        load_ratio = (daily_load / float(daily_cap)) if daily_cap > 0 else 0.0
+        load_penalty = round(max(0.0, (load_ratio - 0.60) / 0.40) * 0.12, 4) if load_ratio > 0.60 else 0.0
+
+        score = blended_acceptance + vehicle_bonus + cold_start_bonus - waiting_penalty - distance_penalty - load_penalty
         vehicle_label = "Own vehicle" if ngo["has_vehicle"] else "Volunteer driver needed"
         dietary_policy = "Veg Only" if ngo.get("veg_only") else "Veg & Non-Veg"
+
+        fairness_parts: list[str] = []
+        if cold_start_bonus > 0:
+            fairness_parts.append(f"+{cold_start_bonus:.2f} cold-start boost")
+        if load_penalty > 0:
+            fairness_parts.append(f"-{load_penalty:.2f} high daily load")
+        fairness_note = ", ".join(fairness_parts) if fairness_parts else "Standard"
+        daily_load_label = f"{daily_load}/{daily_cap} ({daily_load_pct:.0f}%)"
 
         explanation = (
             f"{ngo['name']} ({eff_dist:.1f} km): "
             f"{blended_acceptance * 100:.0f}% predicted acceptance, "
-            f"{smoothed_wait:.1f} min typical reply, {vehicle_label.lower()}, {dietary_policy}."
+            f"{smoothed_wait:.1f} min typical reply, 24h load {daily_load_label}, "
+            f"{vehicle_label.lower()}, {dietary_policy}."
         )
 
         ranked.append(
@@ -212,6 +256,10 @@ def rank_ngos_with_ml(
                 "smoothed_wait_minutes": round(smoothed_wait, 1),
                 "waiting_penalty": round(waiting_penalty, 4),
                 "distance_penalty": round(distance_penalty, 4),
+                "cold_start_bonus": cold_start_bonus,
+                "load_penalty": load_penalty,
+                "daily_load_label": daily_load_label,
+                "fairness_note": fairness_note,
                 "score": round(score, 4),
                 "vehicle_label": vehicle_label,
                 "dietary_policy": dietary_policy,
@@ -226,10 +274,12 @@ def rank_ngos_with_ml(
         max_distance_km=max_distance_km,
         is_veg=is_veg,
         excluded_veg_only=excluded_veg_only,
+        excluded_daily_cap=excluded_daily_cap,
     )
     return {
         "ranked_ngos": ranked,
         "excluded_veg_only": excluded_veg_only,
+        "excluded_daily_cap": excluded_daily_cap,
         "why_summary": why_summary,
         "model_metrics": {
             "trained": bundle.get("trained", False),
@@ -245,17 +295,23 @@ def _build_plain_english_summary(
     max_distance_km: float | None = None,
     is_veg: bool = True,
     excluded_veg_only: list[str] | None = None,
+    excluded_daily_cap: list[str] | None = None,
 ) -> str:
     """Create a plain-English summary explaining why NGOs are ordered this way."""
     if not ranked:
         radius_note = f" within {max_distance_km:.0f} km" if max_distance_km is not None else ""
         diet_note = " accepting Non-Veg food" if not is_veg else ""
-        return f"No verified NGOs{diet_note} currently have enough capacity{radius_note} for this quantity."
+        cap_note = f" Daily cap reached for: {', '.join(excluded_daily_cap)}." if excluded_daily_cap else ""
+        return (
+            f"No single verified NGO{diet_note} currently has enough remaining capacity{radius_note} for this full batch."
+            f"{cap_note} Enable Large-Event Auto-Split to divide this donation across multiple verified NGOs."
+        )
 
     top = ranked[0]
     lines = [
         f"**{top['name']}** is ranked #1 ({top['predicted_acceptance_pct']:.0f}% predicted acceptance, "
-        f"~{top['smoothed_wait_minutes']:.1f} min typical reply, {top['distance_km']:.1f} km road distance)."
+        f"~{top['smoothed_wait_minutes']:.1f} min typical reply, {top['distance_km']:.1f} km road distance, "
+        f"24h load {top['daily_load_label']})."
     ]
 
     demoted_nearby = [
@@ -271,11 +327,18 @@ def _build_plain_english_summary(
         )
     else:
         lines.append(
-            "Rankings weigh predicted acceptance likelihood, smoothed reply speed, vehicle readiness, and live Mysuru road distance."
+            "Rankings weigh predicted acceptance likelihood, reply speed, 24-hour daily load balance, cold-start fairness, and Mysuru road distance."
         )
+
+    boosted = [n["name"] for n in ranked if float(n.get("cold_start_bonus", 0.0)) > 0]
+    if boosted:
+        lines.append(f"Cold-start exploration boost active for new partner(s): **{', '.join(boosted)}**.")
 
     if (not is_veg) and excluded_veg_only:
         skipped = ", ".join(excluded_veg_only)
         lines.append(f"Dietary filter automatically excluded Veg-Only NGO(s): **{skipped}**.")
+
+    if excluded_daily_cap:
+        lines.append(f"24h daily load cap protected saturated NGO(s): **{', '.join(excluded_daily_cap)}**.")
 
     return " ".join(lines)

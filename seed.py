@@ -22,6 +22,7 @@ from db import (
     create_or_update_user,
     get_connection,
     init_db,
+    register_pending_account,
     resolve_mysuru_coords,
 )
 
@@ -213,9 +214,35 @@ def seed_database(
             display_name=drv["name"],
             passcode=DEMO_PASSCODES["driver"],
             entity_ref=drv["name"],
+            applicant_location=drv["area"],
+            vehicle_type=drv["vehicle"],
+            vehicle_capacity=drv["capacity_meals"],
             db_path=target,
         )
         users_count += 1
+
+    # Seed 2 realistic pending self-service signups awaiting Admin approval
+    register_pending_account(
+        username="chamundi_caterers",
+        role="donor",
+        display_name="Chamundi Hills Event Caterers",
+        passcode=DEMO_PASSCODES["donor"],
+        location="Yadavagiri, Mysuru",
+        notes="FSSAI Catering License #21226090001842 · Daily wedding & banquet surplus",
+        db_path=target,
+    )
+    register_pending_account(
+        username="deepak_driver",
+        role="driver",
+        display_name="Deepak Rao",
+        passcode=DEMO_PASSCODES["driver"],
+        location="Jayalakshmipuram, Mysuru",
+        notes="Evening volunteer (6 PM–11 PM) · Insulated cargo crate verified",
+        vehicle_type="Insulated E-Auto Carrier",
+        vehicle_capacity=120,
+        db_path=target,
+    )
+    users_count += 2
 
     ngo_ids: dict[str, int] = {}
     ngo_coords: dict[str, tuple[float, float]] = {}
@@ -337,13 +364,19 @@ def seed_database(
                 safe_dt = cooked_dt + timedelta(hours=safe_hours)
 
                 base_qty = rng.randint(45, 95) if is_weekend else rng.randint(25, 65)
+                if "Curd" in food_item:
+                    s_mode, s_temp = "Chilled (<5°C)", round(rng.uniform(2.5, 4.5), 1)
+                else:
+                    s_mode, s_temp = "Hot Held (>60°C)", round(rng.uniform(63.0, 74.0), 1)
+
                 cursor = conn.execute(
                     """
                     INSERT INTO listings (
                         donor_name, location, latitude, longitude, food_item, quantity, is_veg,
-                        weekday, cooked_at, safe_until, status, fssai_confirmed, broadcast_mode
+                        weekday, cooked_at, safe_until, status, fssai_confirmed,
+                        storage_mode, temperature_c, broadcast_mode
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, 0)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, 0)
                     """,
                     (
                         donor_name,
@@ -356,6 +389,8 @@ def seed_database(
                         weekday,
                         cooked_dt.isoformat(timespec="seconds"),
                         safe_dt.isoformat(timespec="seconds"),
+                        s_mode,
+                        s_temp,
                     ),
                 )
                 listing_id = int(cursor.lastrowid)
@@ -412,9 +447,10 @@ def seed_database(
                             fit_drivers = [v for v in VOLUNTEER_DRIVERS if v["capacity_meals"] >= base_qty]
                             chosen_v = rng.choice(fit_drivers or VOLUNTEER_DRIVERS)
                             driver_label = f"{chosen_v['name']} — {chosen_v['vehicle']} ({chosen_v['area']})"
+                        deliv_time = (offer_time + timedelta(minutes=reply_min + 18.0)).isoformat(timespec="seconds")
                         conn.execute(
-                            "UPDATE listings SET status = 'delivered', assigned_driver = ?, broadcast_mode = ? WHERE id = ?",
-                            (driver_label, is_bcast, listing_id),
+                            "UPDATE listings SET status = 'delivered', assigned_driver = ?, broadcast_mode = ?, delivered_at = ? WHERE id = ?",
+                            (driver_label, is_bcast, deliv_time, listing_id),
                         )
                         offers_count += 1
                         claimed = True

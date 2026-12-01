@@ -9,16 +9,21 @@ import streamlit as st
 
 from db import (
     DEFAULT_DB_PATH,
+    FSSAI_STORAGE_MODES,
     MYSURU_NEIGHBORHOOD_OPTIONS,
     PICKUP_WINDOW_MINUTES,
     assign_pickup_driver,
+    build_audit_csv,
+    build_fssai_handover_certificate_html,
     create_ngo_with_account,
     escalate_offer,
     get_donor_summary,
     get_driver_portal_data,
+    get_impact_leaderboards,
     get_map_overlay_data,
     get_ngo_portal_data,
     get_ngo_stats,
+    get_pending_signups,
     get_volunteer_driver_statuses,
     handle_claimed_pickup_failure,
     mark_delivered,
@@ -26,10 +31,11 @@ from db import (
     rescind_listing_by_donor,
     resolve_mysuru_coords,
     respond_to_offer,
+    review_pending_signup,
     set_ngo_verification_status,
     update_ngo_profile,
 )
-from intake_ai import parse_surplus_intake
+from intake_ai import KANNADA_SAMPLE_NOTE, parse_surplus_intake
 from osm_map import render_mysuru_osm_map
 from ui_theme import render_callout, render_kpi_grid, render_page_header, render_styled_table
 
@@ -125,6 +131,26 @@ def _build_transport_options(quantity: int, listing_id: int, current_assigned: s
     if current_assigned and current_assigned not in options:
         options.insert(0, current_assigned)
     return options, driver_statuses
+
+
+def _format_storage_temp(storage_mode: str | None, temperature_c: float | None) -> str:
+    mode = storage_mode or "Hot Held (>60°C)"
+    if temperature_c is not None:
+        return f"{mode} · {float(temperature_c):.1f}°C"
+    return mode
+
+
+def _parse_optional_temp(raw_temp: str) -> tuple[bool, float | None, str]:
+    cleaned = (raw_temp or "").strip()
+    if not cleaned:
+        return True, None, ""
+    try:
+        val = float(cleaned)
+        if val < -20.0 or val > 150.0:
+            return False, None, "Measured temperature must be between -20°C and 150°C."
+        return True, val, ""
+    except ValueError:
+        return False, None, "Enter a numeric temperature in °C (for example 68 or 4), or leave blank."
 
 
 # =============================================================================
@@ -238,16 +264,24 @@ def render_donor_portal(
                     pickup_str = "—"
                 rows.append(
                     {
-                        "ID": f"#{item['id']}",
+                        "ID": f"#{item['id']}" + (f" ({item['split_label']})" if item.get("split_label") else ""),
                         "Food Item": item["food_item"],
                         "Portions": item["quantity"],
                         "Diet": "Veg" if item["is_veg"] else "Non-Veg",
-                        "Status": stage,
+                        "Storage & Temp": _format_storage_temp(item.get("storage_mode"), item.get("temperature_c")),
+                        "Status": ("URGENT · " if item.get("urgency_broadcast") else "") + stage,
                         "Pickup Limit": pickup_str,
                         "Safe Window": safe_label,
                     }
                 )
             render_styled_table(rows)
+
+        st.markdown('<div class="sl-section-title">Mysuru Top Donor Kitchens Leaderboard</div>', unsafe_allow_html=True)
+        leaderboards = get_impact_leaderboards(db_path=DEFAULT_DB_PATH)
+        if leaderboards["top_donors"]:
+            render_styled_table(leaderboards["top_donors"])
+        else:
+            st.caption("Complete a food rescue delivery to appear on the Mysuru Donor Impact Leaderboard.")
 
     elif section == "Post Surplus":
         render_page_header(
@@ -275,13 +309,21 @@ def render_donor_portal(
             render_callout(quick_res[1], kind="success" if quick_res[0] else "danger")
 
         st.markdown("---")
-        st.markdown('<div class="sl-section-title">AI Quick Intake (Sentence or Food Photo)</div>', unsafe_allow_html=True)
+        st.markdown('<div class="sl-section-title">AI Quick Intake (English, Kannada / ಕನ್ನಡ, or Food Photo)</div>', unsafe_allow_html=True)
+        k1, k2 = st.columns(2)
+        if k1.button("Load Kannada Sample (ಕನ್ನಡ)", use_container_width=True, key="donor_load_kn"):
+            st.session_state["donor_intake_sentence"] = KANNADA_SAMPLE_NOTE
+        if k2.button("Load 300-Meal Wedding Auto-Split Sample", use_container_width=True, key="donor_load_split"):
+            st.session_state["donor_intake_sentence"] = (
+                "300 portions of wedding veg pulao and mysore pak ready now, hot held, safe for 4 hours"
+            )
+
         in_col, ph_col = st.columns([2, 1])
         with in_col:
             donor_note = st.text_area(
-                "Describe your surplus in plain English",
+                "Describe your surplus in English, Kannada (ಕನ್ನಡ), or Kanglish",
                 key="donor_intake_sentence",
-                placeholder="Example: 35 boxes of veg pulao ready now, safe for 4 hours",
+                placeholder="Example: 35 boxes of veg pulao ready now, safe for 4 hours (or type in Kannada)",
                 height=92,
             )
         with ph_col:
@@ -310,18 +352,39 @@ def render_donor_portal(
         if st.session_state.get("ai_status_msg"):
             render_callout(st.session_state["ai_status_msg"], kind=st.session_state["ai_status_kind"])
 
-        st.markdown('<div class="sl-section-title">Confirm Details & FSSAI Safety Attestation</div>', unsafe_allow_html=True)
+        st.markdown('<div class="sl-section-title">Confirm Details & FSSAI Temperature Safety Attestation</div>', unsafe_allow_html=True)
         with st.form("donor_portal_post_form"):
             c1, c2, c3 = st.columns([2, 1, 1])
             food_item = c1.text_input("Food Item", value=st.session_state["ai_food_name"])
-            quantity = c2.number_input("Portions (Meals)", min_value=5, max_value=500, value=int(st.session_state["ai_quantity"]), step=5)
+            quantity = c2.number_input(
+                "Portions (Meals)",
+                min_value=5,
+                max_value=600,
+                value=min(600, int(st.session_state["ai_quantity"])),
+                step=5,
+            )
             diet = c3.selectbox("Diet Type", ["Vegetarian", "Non-Vegetarian"], index=0 if st.session_state["ai_is_veg"] else 1)
 
             c4, c5 = st.columns(2)
             hours_ago = c4.slider("Hours since cooked", min_value=0.0, max_value=6.0, value=0.5, step=0.5)
             safe_hours = c5.slider("Safe-to-eat duration from cooking (hours)", min_value=1.0, max_value=8.0, value=float(st.session_state["ai_safe_hours"]), step=0.5)
 
+            s_col, t_col = st.columns([1.6, 1])
+            storage_mode = s_col.selectbox(
+                "FSSAI Storage / Holding Mode",
+                options=list(FSSAI_STORAGE_MODES),
+                index=0,
+            )
+            temp_input = t_col.text_input(
+                "Measured Temp °C (Optional)",
+                placeholder="e.g. 68 Hot / 4 Chilled",
+            )
+
             pickup_area = st.text_input("Pickup Address / Area (Mysuru)", value=donor_location)
+            auto_split = st.checkbox(
+                "Auto-split large batches across multiple verified Mysuru NGOs if portions exceed any single NGO's capacity",
+                value=True,
+            )
             fssai_ok = st.checkbox(
                 "FSSAI Safety Attestation: Food was prepared hygienically, kept covered at safe temperature, and is fit for consumption.",
                 value=True,
@@ -329,8 +392,11 @@ def render_donor_portal(
             submit_btn = st.form_submit_button("Verify Safety & Dispatch to Verified Mysuru NGO", type="primary")
 
         if submit_btn:
+            temp_valid, parsed_temp, temp_err = _parse_optional_temp(temp_input)
             if not food_item.strip():
                 render_callout("Enter a food item name before posting.", kind="danger")
+            elif not temp_valid:
+                render_callout(temp_err, kind="danger", title="Invalid Temperature Reading")
             else:
                 ok, msg, lid = post_and_match_fn(
                     donor_name=donor_name,
@@ -341,6 +407,9 @@ def render_donor_portal(
                     safe_hours=float(safe_hours),
                     hours_since_cooked=float(hours_ago),
                     fssai_confirmed=bool(fssai_ok),
+                    storage_mode=storage_mode,
+                    temperature_c=parsed_temp,
+                    auto_split=bool(auto_split),
                 )
                 if ok and lid is not None:
                     st.session_state["last_feedback"] = ("success", msg)
@@ -384,8 +453,11 @@ def render_donor_portal(
             pending_p = item["pending_priority"]
             pending_b = item["pending_broadcasts"]
 
+            split_suffix = f" · {item['split_label']}" if item.get("split_label") else ""
+            urgent_suffix = " · URGENT AUTO-BROADCAST" if item.get("urgency_broadcast") else ""
+            temp_sub = _format_storage_temp(item.get("storage_mode"), item.get("temperature_c"))
             st.markdown(
-                f'<div class="sl-section-title">Batch #{lid} · {item["food_item"]} ({item["quantity"]} meals · {"Veg" if item["is_veg"] else "Non-Veg"})</div>',
+                f'<div class="sl-section-title">Batch #{lid}{split_suffix} · {item["food_item"]} ({item["quantity"]} meals · {"Veg" if item["is_veg"] else "Non-Veg"}){urgent_suffix}</div>',
                 unsafe_allow_html=True,
             )
 
@@ -396,7 +468,7 @@ def render_donor_portal(
                     [
                         {"label": "Claimed By NGO", "value": accepted["ngo_name"], "sub": f"~{accepted['distance_km']:.1f} km road distance"},
                         {"label": "Pickup Deadline", "value": p_label, "sub": f"{PICKUP_WINDOW_MINUTES}-min collection limit", "tone": "warn" if p_mins <= 10 else "positive"},
-                        {"label": "Safe-Until Window", "value": safe_label, "sub": "FSSAI confirmed", "tone": "warn" if mins_left <= 60 else "positive"},
+                        {"label": "Safe-Until Window", "value": safe_label, "sub": temp_sub, "tone": "warn" if mins_left <= 60 else "positive"},
                         {"label": "Assigned Transport", "value": "Assigned" if item.get("assigned_driver") else "Awaiting", "sub": item.get("assigned_driver") or ("Own vehicle" if accepted["has_vehicle"] else "Volunteer needed")},
                     ]
                 )
@@ -422,6 +494,11 @@ def render_donor_portal(
                     placeholder="Ask arriving NGO/driver",
                     key=f"donor_pin_{lid}",
                 )
+                donor_proof_photo = st.file_uploader(
+                    "Optional Doorstep Handover Photo Proof (JPEG/PNG/WebP, max 2 MB)",
+                    type=["jpg", "jpeg", "png", "webp"],
+                    key=f"donor_deliv_photo_{lid}",
+                )
                 if item.get("handover_pin"):
                     st.caption(
                         f"Handover security: verify the 4-digit PIN held by {accepted['ngo_name']} or the volunteer driver "
@@ -431,20 +508,27 @@ def render_donor_portal(
                 d_col1, d_col2 = st.columns(2)
                 if d_col1.button("Verify PIN & Confirm Pickup Delivered", key=f"donor_deliver_{lid}", type="primary", use_container_width=True):
                     try:
+                        p_bytes = donor_proof_photo.getvalue() if donor_proof_photo is not None else None
+                        p_name = donor_proof_photo.name if donor_proof_photo is not None else None
+                        p_mime = donor_proof_photo.type if donor_proof_photo is not None else None
                         mark_delivered(
                             lid,
                             assigned_driver=chosen_driver,
                             handover_pin=entered_pin,
                             require_pin=True,
+                            delivery_photo_bytes=p_bytes,
+                            delivery_photo_name=p_name,
+                            delivery_photo_mime=p_mime,
                             db_path=DEFAULT_DB_PATH,
                         )
+                        photo_note = " with verified handover photo proof" if p_bytes else ""
                         st.session_state["last_feedback"] = (
                             "success",
-                            f"Handover PIN verified! Batch #{lid} delivered ({chosen_driver}) and logged in your FSSAI Delivery Log.",
+                            f"Handover PIN verified! Batch #{lid} delivered ({chosen_driver}){photo_note} and logged in your FSSAI Delivery Log.",
                         )
                         st.rerun()
                     except ValueError as exc:
-                        render_callout(str(exc), kind="danger", title="Handover PIN Mismatch")
+                        render_callout(str(exc), kind="danger", title="Handover Verification Error")
 
                 if d_col2.button("Report NGO No-Show (Reassign Next NGO)", key=f"donor_noshow_{lid}", use_container_width=True):
                     res = handle_claimed_pickup_failure(
@@ -524,6 +608,7 @@ def render_donor_portal(
         )
 
         table_rows = []
+        filtered_raw_rows = []
         for row in records:
             disp_status = "Broadcast" if (row["status"] == "open" and row.get("broadcast_mode")) else row["status"].title()
             if st_filter != "All" and disp_status != st_filter:
@@ -531,16 +616,19 @@ def render_donor_portal(
             hay = " ".join(str(row.get(k) or "") for k in ("food_item", "claimed_by_ngo", "assigned_driver", "cancel_reason")).lower()
             if q and q not in hay:
                 continue
+            filtered_raw_rows.append(row)
             table_rows.append(
                 {
-                    "ID": f"#{row['id']}",
+                    "ID": f"#{row['id']}" + (f" ({row['split_label']})" if row.get("split_label") else ""),
                     "Date": row["cooked_at"][:16].replace("T", " "),
                     "Food Item": row["food_item"],
                     "Meals": row["quantity"],
                     "Diet": "Veg" if row["is_veg"] else "Non-Veg",
+                    "Storage & Temp": _format_storage_temp(row.get("storage_mode"), row.get("temperature_c")),
                     "FSSAI": "Confirmed" if row.get("fssai_confirmed") else "Refused",
                     "Claiming NGO": row.get("claimed_by_ngo") or "Unclaimed",
                     "Transport": row.get("assigned_driver") or "Pending",
+                    "Proof": "Photo + PIN" if row.get("delivery_photo_name") else ("PIN Verified" if row["status"] == "delivered" else "—"),
                     "Outcome": disp_status,
                     "Notes": row.get("cancel_reason") or "—",
                 }
@@ -548,6 +636,36 @@ def render_donor_portal(
         if not table_rows:
             render_callout("No kitchen records match the selected filter.", kind="info")
         else:
+            exp1, exp2, exp3 = st.columns([1.2, 1.4, 1.2])
+            csv_data = build_audit_csv(filtered_raw_rows)
+            exp1.download_button(
+                "Download CSR & FSSAI CSV",
+                data=csv_data,
+                file_name=f"surpluslink_{donor_name.lower().replace(' ', '_')}_audit.csv",
+                mime="text/csv",
+                use_container_width=True,
+                key="donor_download_csv",
+            )
+            cert_candidates = [r for r in filtered_raw_rows if r["status"] in ("delivered", "claimed")]
+            if cert_candidates:
+                cert_ids = [int(r["id"]) for r in cert_candidates]
+                cert_map = {int(r["id"]): r for r in cert_candidates}
+                chosen_cert_id = exp2.selectbox(
+                    "Select Batch for FSSAI Receipt",
+                    options=cert_ids,
+                    format_func=lambda cid: f"Batch #{cid} · {cert_map[cid]['food_item']} ({cert_map[cid]['quantity']} meals)",
+                    label_visibility="collapsed",
+                    key="donor_cert_select",
+                )
+                cert_html = build_fssai_handover_certificate_html(chosen_cert_id, db_path=DEFAULT_DB_PATH)
+                exp3.download_button(
+                    "Download FSSAI Receipt (HTML)",
+                    data=cert_html,
+                    file_name=f"fssai_handover_batch_{chosen_cert_id}.html",
+                    mime="text/html",
+                    use_container_width=True,
+                    key=f"donor_download_cert_{chosen_cert_id}",
+                )
             render_styled_table(table_rows)
 
 
@@ -728,8 +846,10 @@ def render_ngo_portal(
             p_dl = datetime.fromisoformat(pk["pickup_deadline"]) if pk.get("pickup_deadline") else now + timedelta(minutes=PICKUP_WINDOW_MINUTES)
             p_mins, p_label = _format_window_countdown(p_dl, now, "00:00 (Overdue)")
 
+            split_txt = f" · {pk['split_label']}" if pk.get("split_label") else ""
+            temp_txt = _format_storage_temp(pk.get("storage_mode"), pk.get("temperature_c"))
             st.markdown(
-                f'<div class="sl-section-title">Batch #{lid} · {pk["food_item"]} ({pk["quantity"]} meals)</div>',
+                f'<div class="sl-section-title">Batch #{lid}{split_txt} · {pk["food_item"]} ({pk["quantity"]} meals)</div>',
                 unsafe_allow_html=True,
             )
             render_kpi_grid(
@@ -737,7 +857,7 @@ def render_ngo_portal(
                     {"label": "Pickup Handover PIN", "value": str(pk.get("handover_pin") or "----"), "sub": "Share with donor staff at pickup", "tone": "positive"},
                     {"label": "Pickup Kitchen", "value": pk["donor_name"], "sub": f"{pk['donor_location']} (~{pk['distance_km']:.1f} km)"},
                     {"label": f"{PICKUP_WINDOW_MINUTES}-Min Pickup Deadline", "value": p_label, "sub": "Auto-reassigns if missed", "tone": "warn" if p_mins <= 10 else "positive"},
-                    {"label": "Safe-Until Expiry", "value": safe_label, "sub": "Vegetarian" if pk["is_veg"] else "Non-Vegetarian", "tone": "warn" if mins_left <= 60 else "positive"},
+                    {"label": "Safe-Until Expiry", "value": safe_label, "sub": temp_txt, "tone": "warn" if mins_left <= 60 else "positive"},
                 ]
             )
 
@@ -808,6 +928,12 @@ def render_ngo_portal(
                 key=f"ngo_pk_drv_{lid}",
             )
 
+            ngo_proof_photo = st.file_uploader(
+                "Optional Doorstep Delivery Photo Proof (JPEG/PNG/WebP, max 2 MB)",
+                type=["jpg", "jpeg", "png", "webp"],
+                key=f"ngo_deliv_photo_{lid}",
+            )
+
             act_c1, act_c2 = st.columns(2)
             if chosen_driver != "NGO Own Vehicle" and chosen_driver != pk.get("assigned_driver"):
                 drv_name = chosen_driver.split(" — ")[0].strip()
@@ -823,18 +949,28 @@ def render_ngo_portal(
                         render_callout(str(exc), kind="danger")
 
             if act_c2.button("Mark Collected & Delivered (Auto-Verify My PIN)", key=f"ngo_done_{lid}", type="primary", use_container_width=True):
-                mark_delivered(
-                    lid,
-                    assigned_driver=chosen_driver,
-                    handover_pin=pk.get("handover_pin"),
-                    require_pin=True,
-                    db_path=DEFAULT_DB_PATH,
-                )
-                st.session_state["last_feedback"] = (
-                    "success",
-                    f"Marked **Batch #{lid}** as collected and delivered ({chosen_driver}).",
-                )
-                st.rerun()
+                try:
+                    p_bytes = ngo_proof_photo.getvalue() if ngo_proof_photo is not None else None
+                    p_name = ngo_proof_photo.name if ngo_proof_photo is not None else None
+                    p_mime = ngo_proof_photo.type if ngo_proof_photo is not None else None
+                    mark_delivered(
+                        lid,
+                        assigned_driver=chosen_driver,
+                        handover_pin=pk.get("handover_pin"),
+                        require_pin=True,
+                        delivery_photo_bytes=p_bytes,
+                        delivery_photo_name=p_name,
+                        delivery_photo_mime=p_mime,
+                        db_path=DEFAULT_DB_PATH,
+                    )
+                    photo_note = " with verified doorstep photo proof" if p_bytes else ""
+                    st.session_state["last_feedback"] = (
+                        "success",
+                        f"Marked **Batch #{lid}** as collected and delivered ({chosen_driver}){photo_note}.",
+                    )
+                    st.rerun()
+                except ValueError as exc:
+                    render_callout(str(exc), kind="danger", title="Delivery Proof Error")
 
             with st.expander(f"Cancel Accepted Pickup for Batch #{lid} (Penalizes Reliability)", expanded=False):
                 st.caption(
@@ -1111,30 +1247,43 @@ def render_driver_portal(
             show_radius_circle=False,
         )
 
-        pin_in = st.text_input(
-            "Enter 4-Digit Handover PIN to Confirm Delivery Drop-off",
+        pin_col, photo_col = st.columns([1, 1.3])
+        pin_in = pin_col.text_input(
+            "Enter 4-Digit Handover PIN to Confirm Drop-off",
             max_chars=4,
             value=str(active.get("handover_pin") or ""),
             key=f"drv_pin_confirm_{lid}",
         )
+        drv_proof_photo = photo_col.file_uploader(
+            "Optional Doorstep Delivery Photo Proof (JPEG/PNG/WebP, max 2 MB)",
+            type=["jpg", "jpeg", "png", "webp"],
+            key=f"drv_deliv_photo_{lid}",
+        )
         c1, c2 = st.columns(2)
         if c1.button("Confirm Delivery Completed", type="primary", use_container_width=True, key=f"drv_complete_{lid}"):
             try:
+                p_bytes = drv_proof_photo.getvalue() if drv_proof_photo is not None else None
+                p_name = drv_proof_photo.name if drv_proof_photo is not None else None
+                p_mime = drv_proof_photo.type if drv_proof_photo is not None else None
                 mark_delivered(
                     lid,
                     assigned_driver=active["assigned_driver"],
                     handover_pin=pin_in,
                     require_pin=True,
+                    delivery_photo_bytes=p_bytes,
+                    delivery_photo_name=p_name,
+                    delivery_photo_mime=p_mime,
                     db_path=DEFAULT_DB_PATH,
                 )
+                photo_note = " with verified doorstep photo proof" if p_bytes else ""
                 st.session_state["last_feedback"] = (
                     "success",
-                    f"Batch #{lid} delivered to **{active['ngo_name']}**! Your status is now **Available** for new Mysuru pickups.",
+                    f"Batch #{lid} delivered to **{active['ngo_name']}**{photo_note}! Your status is now **Available** for new Mysuru pickups.",
                 )
                 _queue_nav("driver_nav_section", "My Delivery History")
                 st.rerun()
             except ValueError as exc:
-                render_callout(str(exc), kind="danger", title="Handover PIN Error")
+                render_callout(str(exc), kind="danger", title="Handover Verification Error")
 
         if c2.button("Release Pickup Back to Fleet", use_container_width=True, key=f"drv_release_{lid}"):
             release_pickup_driver(lid, driver["name"], db_path=DEFAULT_DB_PATH)
@@ -1180,10 +1329,35 @@ def render_driver_portal(
                     "Destination NGO": r.get("ngo_name") or "Verified Mysuru NGO",
                     "Food Item": r["food_item"],
                     "Meals": r["quantity"],
+                    "Delivery Proof": "Photo + PIN" if r.get("delivery_photo_name") else "PIN Verified",
                 }
                 for r in data["completed_deliveries"]
             ]
+            c_sel, c_dl = st.columns([1.6, 1])
+            trip_ids = [int(r["listing_id"]) for r in data["completed_deliveries"]]
+            trip_map = {int(r["listing_id"]): r for r in data["completed_deliveries"]}
+            chosen_trip_id = c_sel.selectbox(
+                "Download FSSAI Chain-of-Custody Receipt",
+                options=trip_ids,
+                format_func=lambda tid: f"Batch #{tid} · {trip_map[tid]['food_item']} ({trip_map[tid]['quantity']} meals)",
+                label_visibility="collapsed",
+                key="drv_cert_select",
+            )
+            cert_html = build_fssai_handover_certificate_html(chosen_trip_id, db_path=DEFAULT_DB_PATH)
+            c_dl.download_button(
+                "Download FSSAI Receipt (HTML)",
+                data=cert_html,
+                file_name=f"fssai_handover_batch_{chosen_trip_id}.html",
+                mime="text/html",
+                use_container_width=True,
+                key=f"drv_download_cert_{chosen_trip_id}",
+            )
             render_styled_table(completed_rows)
+
+        st.markdown('<div class="sl-section-title">Mysuru Volunteer Driver Impact Leaderboard</div>', unsafe_allow_html=True)
+        leaderboards = get_impact_leaderboards(db_path=DEFAULT_DB_PATH)
+        if leaderboards["top_drivers"]:
+            render_styled_table(leaderboards["top_drivers"])
 
 
 # =============================================================================
@@ -1211,6 +1385,7 @@ def render_admin_ngo_management(
         st.session_state["last_feedback"] = None
 
     all_ngos = get_ngo_stats(db_path=DEFAULT_DB_PATH)
+    pending_signups = get_pending_signups(db_path=DEFAULT_DB_PATH)
     verified_list = [n for n in all_ngos if n["verification_status"] == "verified"]
     pending_list = [n for n in all_ngos if n["verification_status"] == "pending"]
     suspended_list = [n for n in all_ngos if n["verification_status"] == "suspended"]
@@ -1219,11 +1394,59 @@ def render_admin_ngo_management(
     render_kpi_grid(
         [
             {"label": "Verified NGOs", "value": f"{len(verified_list)}", "sub": "Eligible for live matching", "tone": "positive"},
-            {"label": "Pending Review", "value": f"{len(pending_list)}", "sub": "Blocked until approved", "tone": "warn" if pending_list else ""},
+            {
+                "label": "Pending Approvals",
+                "value": f"{len(pending_list) + len(pending_signups)}",
+                "sub": f"{len(pending_list)} NGO(s) · {len(pending_signups)} signup(s)",
+                "tone": "warn" if (pending_list or pending_signups) else "",
+            },
             {"label": "Suspended NGOs", "value": f"{len(suspended_list)}", "sub": "Paused from alerts"},
             {"label": "Verified Meal Capacity", "value": f"{total_cap:,}", "sub": "Combined Mysuru capacity"},
         ]
     )
+
+    # 0. SELF-SERVICE SIGNUP APPROVAL QUEUE (DONOR, NGO, VOLUNTEER DRIVER)
+    if pending_signups:
+        st.markdown(
+            f'<div class="sl-section-title">Pending Self-Service Account Applications ({len(pending_signups)})</div>',
+            unsafe_allow_html=True,
+        )
+        for app_row in pending_signups:
+            uid = int(app_row["user_id"])
+            role_label = {"donor": "Donor Kitchen", "ngo": "NGO Partner", "driver": "Volunteer Driver"}.get(
+                app_row["role"], app_row["role"].title()
+            )
+            detail_bits = [f"Location: {app_row.get('applicant_location') or 'Mysuru'}"]
+            if app_row["role"] == "driver":
+                detail_bits.append(
+                    f"Vehicle: {app_row.get('vehicle_type') or 'Hatchback'} (Cap {app_row.get('vehicle_capacity') or 80} meals)"
+                )
+            elif app_row["role"] == "ngo":
+                detail_bits.append(f"Cap {app_row.get('ngo_capacity') or 100} meals")
+                detail_bits.append("Veg-Only" if app_row.get("ngo_veg_only") else "Veg & Non-Veg")
+                if app_row.get("ngo_reg_id"):
+                    detail_bits.append(f"Reg {app_row['ngo_reg_id']}")
+            if app_row.get("applicant_notes"):
+                detail_bits.append(str(app_row["applicant_notes"]))
+
+            s_info, s_app, s_rej = st.columns([3.2, 1, 0.9])
+            s_info.markdown(f"**{app_row['display_name']}** (`@{app_row['username']}`) · **{role_label}**")
+            s_info.caption(" · ".join(detail_bits))
+            if s_app.button("Approve Account", key=f"approve_signup_{uid}", type="primary", use_container_width=True):
+                res = review_pending_signup(uid, approve=True, db_path=DEFAULT_DB_PATH)
+                st.session_state["last_feedback"] = (
+                    "success",
+                    f"Approved **{res['display_name']}** (`@{res['username']}`, {role_label}). They can now sign into their portal immediately.",
+                )
+                st.rerun()
+            if s_rej.button("Reject", key=f"reject_signup_{uid}", use_container_width=True):
+                res = review_pending_signup(uid, approve=False, db_path=DEFAULT_DB_PATH)
+                st.session_state["last_feedback"] = (
+                    "warn",
+                    f"Rejected signup application for **{res['display_name']}** (`@{res['username']}`).",
+                )
+                st.rerun()
+        st.markdown("---")
 
     # 1. ADD NEW MYSURU NGO (CREATE)
     with st.expander("Add New Mysuru NGO Partner (Auto-Provisions NGO Login)", expanded=False):
@@ -1302,6 +1525,7 @@ def render_admin_ngo_management(
                 "Status": n["verification_status"].upper(),
                 "Mysuru Area": n["location"],
                 "Capacity": n["capacity"],
+                "24h Load / Cap": f"{n.get('daily_load_meals', 0)} / {n.get('daily_cap_meals', max(120, int(n['capacity']) * 2))} ({n.get('daily_load_pct', 0):.0f}%)",
                 "Dietary Policy": "Veg Only" if n.get("veg_only") else "Veg & Non-Veg",
                 "Transport": "Own Vehicle" if n["has_vehicle"] else "Volunteer Needed",
                 "Reliability": f"{n['smoothed_acceptance_rate'] * 100:.0f}%",

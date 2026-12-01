@@ -5,8 +5,12 @@ veg-only dietary matching, 4-digit handover PINs, driver fleet locking, and impa
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import base64
+import csv
 import hashlib
 import hmac
+import html
+import io
 import math
 import os
 from pathlib import Path
@@ -26,6 +30,25 @@ PRIORITY_ROUNDS_BEFORE_BROADCAST = 2
 
 # Default pickup collection time limit once an NGO claims a batch (capped at safe_until)
 PICKUP_WINDOW_MINUTES = 30
+
+# Urgency threshold: batches with <= 60 minutes left bypass sequential priority rounds to Broadcast-to-All
+URGENCY_BROADCAST_MINUTES = 60
+
+# Cold-start exploration fairness for newly verified NGOs (< 3 decided offers)
+COLD_START_MIN_OFFERS = 3
+COLD_START_EXPLORATION_BONUS = 0.10
+
+# FSSAI food-holding storage modes
+FSSAI_STORAGE_MODES: tuple[str, ...] = (
+    "Hot Held (>60°C)",
+    "Chilled (<5°C)",
+    "Freshly Cooked (<2 hrs)",
+    "Ambient / Room Temp (>2 hrs)",
+)
+
+# Delivery photo upload limits (defense-in-depth validation)
+MAX_DELIVERY_PHOTO_BYTES = 2 * 1024 * 1024
+ALLOWED_PHOTO_MIMES: tuple[str, ...] = ("image/jpeg", "image/png", "image/webp")
 
 # Urban road detour factor applied to straight-line Haversine distance in Mysuru
 MYSURU_ROAD_FACTOR = 1.25
@@ -284,6 +307,13 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 entity_ref TEXT,
                 passcode_salt TEXT NOT NULL,
                 passcode_hash TEXT NOT NULL,
+                account_status TEXT NOT NULL DEFAULT 'active'
+                    CHECK (account_status IN ('active', 'pending', 'rejected')),
+                applicant_location TEXT,
+                applicant_notes TEXT,
+                vehicle_type TEXT,
+                vehicle_capacity INTEGER,
+                veg_only_pref INTEGER NOT NULL DEFAULT 0 CHECK (veg_only_pref IN (0, 1)),
                 created_at TEXT NOT NULL
             );
 
@@ -319,10 +349,19 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 status TEXT NOT NULL DEFAULT 'open'
                     CHECK (status IN ('open', 'claimed', 'delivered', 'expired', 'refused', 'cancelled', 'zero_surplus')),
                 fssai_confirmed INTEGER NOT NULL DEFAULT 1 CHECK (fssai_confirmed IN (0, 1)),
+                storage_mode TEXT NOT NULL DEFAULT 'Hot Held (>60°C)',
+                temperature_c REAL,
+                parent_listing_id INTEGER,
+                split_label TEXT,
+                urgency_broadcast INTEGER NOT NULL DEFAULT 0 CHECK (urgency_broadcast IN (0, 1)),
                 assigned_driver TEXT,
                 broadcast_mode INTEGER NOT NULL DEFAULT 0 CHECK (broadcast_mode IN (0, 1)),
                 pickup_deadline TEXT,
                 handover_pin TEXT,
+                delivery_photo_b64 TEXT,
+                delivery_photo_name TEXT,
+                delivery_photo_mime TEXT,
+                delivered_at TEXT,
                 cancel_reason TEXT
             );
 
@@ -350,6 +389,7 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
             );
 
             CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
+            CREATE INDEX IF NOT EXISTS idx_users_status ON users(account_status);
             CREATE INDEX IF NOT EXISTS idx_listings_weekday_status ON listings(weekday, status);
             CREATE INDEX IF NOT EXISTS idx_offers_listing_id ON offers(listing_id);
             CREATE INDEX IF NOT EXISTS idx_offers_ngo_id ON offers(ngo_id);
@@ -360,7 +400,7 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
 
 
 def ensure_schema_current(db_path: str | Path | None = None) -> bool:
-    """Return True if database exists and has the upgraded 4-role auth, Mysuru coords, veg_only & PIN schema."""
+    """Return True if database exists and has the latest upgraded schema (safety, splitting, signups, photo proof)."""
     target = _resolve_db_path(db_path)
     if not target.exists():
         return False
@@ -373,6 +413,7 @@ def ensure_schema_current(db_path: str | Path | None = None) -> bool:
             if not {"users", "ngos", "listings", "offers"}.issubset(tables):
                 return False
 
+            user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
             ngo_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ngos)").fetchall()}
             listing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(listings)").fetchall()}
             offer_cols = {r["name"] for r in conn.execute("PRAGMA table_info(offers)").fetchall()}
@@ -384,11 +425,17 @@ def ensure_schema_current(db_path: str | Path | None = None) -> bool:
                 and conn.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'driver'").fetchone()["c"] > 0
             )
         return (
-            {"registration_id", "documents_note", "verification_status", "latitude", "longitude", "veg_only"}.issubset(
+            {"account_status", "applicant_location", "vehicle_type", "vehicle_capacity"}.issubset(user_cols)
+            and {"registration_id", "documents_note", "verification_status", "latitude", "longitude", "veg_only"}.issubset(
                 ngo_cols
             )
             and {
                 "fssai_confirmed",
+                "storage_mode",
+                "temperature_c",
+                "parent_listing_id",
+                "split_label",
+                "urgency_broadcast",
                 "assigned_driver",
                 "broadcast_mode",
                 "pickup_deadline",
@@ -396,6 +443,9 @@ def ensure_schema_current(db_path: str | Path | None = None) -> bool:
                 "latitude",
                 "longitude",
                 "handover_pin",
+                "delivery_photo_b64",
+                "delivery_photo_name",
+                "delivered_at",
             }.issubset(listing_cols)
             and {"is_broadcast", "cancel_reason"}.issubset(offer_cols)
             and has_mysuru
@@ -411,14 +461,22 @@ def create_or_update_user(
     display_name: str,
     passcode: str,
     entity_ref: str | None = None,
+    account_status: str = "active",
+    applicant_location: str | None = None,
+    applicant_notes: str | None = None,
+    vehicle_type: str | None = None,
+    vehicle_capacity: int | None = None,
+    veg_only_pref: bool = False,
     db_path: str | Path | None = None,
 ) -> int:
     """Create or update a salted scrypt-hashed user account."""
     if role not in ("admin", "donor", "ngo", "driver"):
         raise ValueError(f"Unsupported user role: {role}")
+    if account_status not in ("active", "pending", "rejected"):
+        raise ValueError(f"Unsupported account status: {account_status}")
     clean_user = username.strip().lower()
-    if not clean_user:
-        raise ValueError("Username cannot be empty.")
+    if not clean_user or not re.match(r"^[a-z0-9_.-]{3,40}$", clean_user):
+        raise ValueError("Username must be 3–40 characters (letters, numbers, underscore, dot, or hyphen).")
     if not passcode or len(passcode) < 4:
         raise ValueError("Passcode must be at least 4 characters.")
 
@@ -428,20 +486,93 @@ def create_or_update_user(
     with get_connection(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO users (username, role, display_name, entity_ref, passcode_salt, passcode_hash, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO users (
+                username, role, display_name, entity_ref, passcode_salt, passcode_hash,
+                account_status, applicant_location, applicant_notes, vehicle_type,
+                vehicle_capacity, veg_only_pref, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(username) DO UPDATE SET
                 role = excluded.role,
                 display_name = excluded.display_name,
                 entity_ref = excluded.entity_ref,
                 passcode_salt = excluded.passcode_salt,
-                passcode_hash = excluded.passcode_hash
+                passcode_hash = excluded.passcode_hash,
+                account_status = excluded.account_status,
+                applicant_location = excluded.applicant_location,
+                applicant_notes = excluded.applicant_notes,
+                vehicle_type = excluded.vehicle_type,
+                vehicle_capacity = excluded.vehicle_capacity,
+                veg_only_pref = excluded.veg_only_pref
             """,
-            (clean_user, role, display_name.strip(), entity_ref, salt_hex, hash_hex, created_at),
+            (
+                clean_user,
+                role,
+                display_name.strip(),
+                entity_ref,
+                salt_hex,
+                hash_hex,
+                account_status,
+                applicant_location.strip() if applicant_location else None,
+                applicant_notes.strip() if applicant_notes else None,
+                vehicle_type.strip() if vehicle_type else None,
+                int(vehicle_capacity) if vehicle_capacity is not None else None,
+                1 if veg_only_pref else 0,
+                created_at,
+            ),
         )
         row = conn.execute("SELECT id FROM users WHERE username = ?", (clean_user,)).fetchone()
         conn.commit()
         return int(row["id"])
+
+
+def authenticate_user_detailed(
+    username: str,
+    passcode: str,
+    expected_role: str | None = None,
+    db_path: str | Path | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Verify credentials and account approval status, returning (user_dict_or_none, status_code)."""
+    clean_user = (username or "").strip().lower()
+    if not clean_user or not passcode:
+        return None, "invalid"
+
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM users WHERE username = ?", (clean_user,)).fetchone()
+
+    if row is None:
+        return None, "invalid"
+    if expected_role and row["role"] != expected_role:
+        return None, "invalid"
+
+    if row["role"] == "admin":
+        override = _get_admin_passcode_override()
+        if override is not None:
+            if not hmac.compare_digest(passcode, override):
+                return None, "invalid"
+        elif not verify_passcode(passcode, row["passcode_salt"], row["passcode_hash"]):
+            return None, "invalid"
+    else:
+        if not verify_passcode(passcode, row["passcode_salt"], row["passcode_hash"]):
+            return None, "invalid"
+
+    acct_status = str(row["account_status"] or "active")
+    if acct_status == "pending":
+        return None, "pending"
+    if acct_status == "rejected":
+        return None, "rejected"
+
+    return (
+        {
+            "id": int(row["id"]),
+            "username": str(row["username"]),
+            "role": str(row["role"]),
+            "display_name": str(row["display_name"]),
+            "entity_ref": row["entity_ref"],
+            "applicant_location": row["applicant_location"],
+        },
+        "ok",
+    )
 
 
 def authenticate_user(
@@ -450,36 +581,161 @@ def authenticate_user(
     expected_role: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any] | None:
-    """Verify username and passcode using scrypt (or ADMIN_PASSCODE override for admin)."""
+    """Verify username and passcode using scrypt (or ADMIN_PASSCODE override for admin); blocks pending accounts."""
+    user, status = authenticate_user_detailed(
+        username=username,
+        passcode=passcode,
+        expected_role=expected_role,
+        db_path=db_path,
+    )
+    return user if status == "ok" else None
+
+
+def register_pending_account(
+    username: str,
+    role: str,
+    display_name: str,
+    passcode: str,
+    location: str,
+    notes: str = "",
+    capacity: int = 120,
+    has_vehicle: bool = True,
+    veg_only: bool = False,
+    registration_id: str = "",
+    vehicle_type: str = "Hatchback Carrier",
+    vehicle_capacity: int = 80,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Submit a self-service Donor, NGO, or Volunteer Driver signup into the pending Admin approval queue."""
+    if role not in ("donor", "ngo", "driver"):
+        raise ValueError("Self-service signup is available for Donor, NGO, or Volunteer Driver roles only.")
     clean_user = (username or "").strip().lower()
-    if not clean_user or not passcode:
-        return None
+    if not clean_user or not re.match(r"^[a-z0-9_.-]{3,40}$", clean_user):
+        raise ValueError("Username must be 3–40 characters (letters, numbers, underscore, dot, or hyphen).")
+    if not display_name or not display_name.strip():
+        raise ValueError("Organization or full name is required.")
+    if not passcode or len(passcode) < 4:
+        raise ValueError("Passcode must be at least 4 characters.")
 
     with get_connection(db_path) as conn:
-        row = conn.execute("SELECT * FROM users WHERE username = ?", (clean_user,)).fetchone()
+        exists = conn.execute("SELECT id FROM users WHERE username = ?", (clean_user,)).fetchone()
+        if exists is not None:
+            raise ValueError(f"Username '@{clean_user}' is already taken. Choose another handle.")
 
-    if row is None:
-        return None
-    if expected_role and row["role"] != expected_role:
-        return None
+    clean_name = display_name.strip()
+    clean_loc = (location or "Central Mysuru").strip()
+    entity_ref = clean_name
+    ngo_id: int | None = None
 
-    if row["role"] == "admin":
-        override = _get_admin_passcode_override()
-        if override is not None:
-            if not hmac.compare_digest(passcode, override):
-                return None
-        elif not verify_passcode(passcode, row["passcode_salt"], row["passcode_hash"]):
-            return None
-    else:
-        if not verify_passcode(passcode, row["passcode_salt"], row["passcode_hash"]):
-            return None
+    if role == "ngo":
+        lat, lng = resolve_mysuru_coords(clean_loc)
+        ngo_id = add_ngo(
+            name=clean_name,
+            distance_km=None,
+            capacity=max(20, int(capacity)),
+            has_vehicle=bool(has_vehicle),
+            veg_only=bool(veg_only),
+            location=clean_loc,
+            latitude=lat,
+            longitude=lng,
+            is_verified=False,
+            registration_id=(registration_id or "").strip() or f"NGO-MYS-{secrets.randbelow(8999) + 1000}",
+            documents_note=(notes or "").strip() or "Self-registered NGO awaiting Admin compliance review",
+            verification_status="pending",
+            db_path=db_path,
+        )
+        entity_ref = str(ngo_id)
 
+    user_id = create_or_update_user(
+        username=clean_user,
+        role=role,
+        display_name=clean_name,
+        passcode=passcode,
+        entity_ref=entity_ref,
+        account_status="pending",
+        applicant_location=clean_loc,
+        applicant_notes=(notes or "").strip() or f"Applied via Self-Service Signup ({clean_loc})",
+        vehicle_type=vehicle_type if role == "driver" else None,
+        vehicle_capacity=max(15, int(vehicle_capacity)) if role == "driver" else None,
+        veg_only_pref=bool(veg_only),
+        db_path=db_path,
+    )
     return {
-        "id": int(row["id"]),
-        "username": str(row["username"]),
-        "role": str(row["role"]),
-        "display_name": str(row["display_name"]),
-        "entity_ref": row["entity_ref"],
+        "user_id": user_id,
+        "username": clean_user,
+        "role": role,
+        "display_name": clean_name,
+        "account_status": "pending",
+        "ngo_id": ngo_id,
+    }
+
+
+def get_pending_signups(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return all self-service registrations waiting for Admin approval."""
+    with get_connection(db_path) as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    u.id AS user_id,
+                    u.username,
+                    u.role,
+                    u.display_name,
+                    u.entity_ref,
+                    u.account_status,
+                    u.applicant_location,
+                    u.applicant_notes,
+                    u.vehicle_type,
+                    u.vehicle_capacity,
+                    u.veg_only_pref,
+                    u.created_at,
+                    n.registration_id AS ngo_reg_id,
+                    n.capacity AS ngo_capacity,
+                    n.has_vehicle AS ngo_has_vehicle,
+                    n.veg_only AS ngo_veg_only
+                FROM users u
+                LEFT JOIN ngos n ON u.role = 'ngo' AND CAST(n.id AS TEXT) = u.entity_ref
+                WHERE u.account_status = 'pending'
+                ORDER BY u.id DESC
+                """
+            ).fetchall()
+        ]
+    return rows
+
+
+def review_pending_signup(
+    user_id: int,
+    approve: bool,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Admin action: approve or reject a pending self-service Donor, NGO, or Volunteer Driver account."""
+    new_status = "active" if approve else "rejected"
+    with get_connection(db_path) as conn:
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (int(user_id),)).fetchone()
+        if user is None:
+            raise ValueError(f"Applicant user #{user_id} not found.")
+        if user["role"] == "admin":
+            raise ValueError("Admin accounts cannot be modified through the signup queue.")
+
+        conn.execute(
+            "UPDATE users SET account_status = ? WHERE id = ?",
+            (new_status, int(user_id)),
+        )
+        if user["role"] == "ngo" and user["entity_ref"] and str(user["entity_ref"]).isdigit():
+            ngo_status = "verified" if approve else "suspended"
+            conn.execute(
+                "UPDATE ngos SET is_verified = ?, verification_status = ? WHERE id = ?",
+                (1 if approve else 0, ngo_status, int(user["entity_ref"])),
+            )
+        conn.commit()
+    return {
+        "user_id": int(user_id),
+        "username": str(user["username"]),
+        "role": str(user["role"]),
+        "display_name": str(user["display_name"]),
+        "account_status": new_status,
+        "approved": bool(approve),
     }
 
 
@@ -487,11 +743,11 @@ def get_demo_accounts(
     role: str | None = None,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Return non-secret account metadata for the login screen's 1-click demo autofill."""
-    query = "SELECT id, username, role, display_name, entity_ref FROM users"
+    """Return non-secret active account metadata for the login screen's 1-click demo autofill."""
+    query = "SELECT id, username, role, display_name, entity_ref, applicant_location FROM users WHERE account_status = 'active'"
     params: list[Any] = []
     if role:
-        query += " WHERE role = ?"
+        query += " AND role = ?"
         params.append(role)
     query += " ORDER BY id ASC"
 
@@ -805,6 +1061,55 @@ def is_listing_safe(
     return True, f"Safe to distribute ({remaining_minutes:.0f} min remaining)."
 
 
+def validate_fssai_temperature(
+    storage_mode: str,
+    temperature_c: float | None,
+    safe_hours: float = 4.0,
+) -> tuple[bool, str]:
+    """Validate cooked food holding temperature against FSSAI safe-zone thresholds (>60C hot, <5C chilled)."""
+    mode = (storage_mode or "Hot Held (>60°C)").strip()
+    if mode == "Ambient / Room Temp (>2 hrs)":
+        return (
+            False,
+            "Refused (FSSAI Danger Zone): Food held at ambient room temperature (5°C–60°C) for over 2 hours cannot be redistributed.",
+        )
+
+    if temperature_c is None:
+        return True, f"FSSAI storage mode '{mode}' confirmed."
+
+    temp = float(temperature_c)
+    if mode == "Hot Held (>60°C)":
+        if temp < 60.0:
+            return (
+                False,
+                f"Refused (FSSAI Hot-Hold Check): Hot-held cooked food measured {temp:.1f}°C, below the 60°C FSSAI safe threshold.",
+            )
+        return True, f"FSSAI Hot-Hold verified ({temp:.1f}°C >= 60°C)."
+
+    if mode == "Chilled (<5°C)":
+        if temp > 5.0 or temp < -5.0:
+            return (
+                False,
+                f"Refused (FSSAI Cold-Chain Check): Chilled food measured {temp:.1f}°C, outside the 0°C–5°C safe cold zone.",
+            )
+        return True, f"FSSAI Cold-Chain verified ({temp:.1f}°C <= 5°C)."
+
+    if mode == "Freshly Cooked (<2 hrs)":
+        if 5.0 < temp < 45.0:
+            return (
+                False,
+                f"Refused (FSSAI Temperature Check): Measured {temp:.1f}°C falls inside the lukewarm microbial danger zone (5°C–45°C).",
+            )
+        if float(safe_hours) > 4.0:
+            return (
+                False,
+                "Refused (FSSAI Freshly Cooked Limit): Unheated freshly cooked food cannot exceed a 4-hour safe window.",
+            )
+        return True, f"Freshly cooked temperature verified ({temp:.1f}°C)."
+
+    return True, f"Storage mode '{mode}' logged ({temp:.1f}°C)."
+
+
 def create_listing(
     donor_name: str,
     location: str,
@@ -815,12 +1120,17 @@ def create_listing(
     cooked_at: datetime | str | None = None,
     safe_hours: float = 4.0,
     fssai_confirmed: bool = True,
+    storage_mode: str = "Hot Held (>60°C)",
+    temperature_c: float | None = None,
+    parent_listing_id: int | None = None,
+    split_label: str | None = None,
+    urgency_broadcast: bool = False,
     latitude: float | None = None,
     longitude: float | None = None,
     now: datetime | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Validate safety window and FSSAI attestation, resolve Mysuru coordinates, then create listing."""
+    """Validate safety window, FSSAI holding temperature, and attestation, resolve Mysuru coords, then create listing."""
     if quantity <= 0:
         raise ValueError("Surplus listing quantity must be greater than zero.")
 
@@ -838,20 +1148,31 @@ def create_listing(
         else resolve_mysuru_coords(location)
     )
 
+    remaining_minutes = max(0.0, (safe_dt - current).total_seconds() / 60.0)
     safe, reason = is_listing_safe(cooked_dt, safe_dt, now=current)
     if safe and not fssai_confirmed:
         safe = False
         reason = "Refused: donor must confirm FSSAI hygiene and safe-handling attestation."
+    if safe:
+        temp_ok, temp_msg = validate_fssai_temperature(storage_mode, temperature_c, safe_hours=safe_hours)
+        if not temp_ok:
+            safe = False
+            reason = temp_msg
+
     status = "open" if safe else "refused"
+    auto_urgency = bool(urgency_broadcast) or (safe and remaining_minutes <= float(URGENCY_BROADCAST_MINUTES))
+    cancel_reason_val = None if safe else reason
 
     with get_connection(db_path) as conn:
         cursor = conn.execute(
             """
             INSERT INTO listings (
                 donor_name, location, latitude, longitude, food_item, quantity, is_veg,
-                weekday, cooked_at, safe_until, status, fssai_confirmed, broadcast_mode
+                weekday, cooked_at, safe_until, status, fssai_confirmed,
+                storage_mode, temperature_c, parent_listing_id, split_label,
+                urgency_broadcast, broadcast_mode, cancel_reason
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
                 donor_name,
@@ -866,6 +1187,12 @@ def create_listing(
                 safe_dt.isoformat(timespec="seconds"),
                 status,
                 1 if fssai_confirmed else 0,
+                storage_mode,
+                float(temperature_c) if temperature_c is not None else None,
+                int(parent_listing_id) if parent_listing_id is not None else None,
+                split_label,
+                1 if auto_urgency else 0,
+                cancel_reason_val,
             ),
         )
         listing_id = int(cursor.lastrowid)
@@ -881,6 +1208,299 @@ def create_listing(
         "longitude": lng,
         "safe_until": safe_dt.isoformat(timespec="seconds"),
         "cooked_at": cooked_dt.isoformat(timespec="seconds"),
+        "remaining_minutes": round(remaining_minutes, 1),
+        "urgency_broadcast": auto_urgency,
+        "storage_mode": storage_mode,
+        "temperature_c": float(temperature_c) if temperature_c is not None else None,
+        "split_label": split_label,
+    }
+
+
+def create_and_dispatch_surplus(
+    donor_name: str,
+    location: str,
+    food_item: str,
+    quantity: int,
+    is_veg: bool,
+    safe_hours: float = 4.0,
+    fssai_confirmed: bool = True,
+    storage_mode: str = "Hot Held (>60°C)",
+    temperature_c: float | None = None,
+    max_distance_km: float | None = None,
+    auto_split: bool = True,
+    cooked_at: datetime | str | None = None,
+    now: datetime | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Create surplus batch(es) with FSSAI temp check, Urgency Auto-Broadcast (<60m), and Large-Event Multi-NGO Splitting."""
+    current = now or datetime.now()
+    cooked_dt = (
+        datetime.fromisoformat(cooked_at)
+        if isinstance(cooked_at, str)
+        else (cooked_at or current)
+    )
+    safe_dt = cooked_dt + timedelta(hours=float(safe_hours))
+    remaining_minutes = max(0.0, (safe_dt - current).total_seconds() / 60.0)
+    lat, lng = resolve_mysuru_coords(location)
+
+    # Pre-check safety & FSSAI temperature before attempting any split
+    safe, reason = is_listing_safe(cooked_dt, safe_dt, now=current)
+    if safe and not fssai_confirmed:
+        safe = False
+        reason = "Refused: donor must confirm FSSAI hygiene and safe-handling attestation."
+    if safe:
+        temp_ok, temp_msg = validate_fssai_temperature(storage_mode, temperature_c, safe_hours=safe_hours)
+        if not temp_ok:
+            safe = False
+            reason = temp_msg
+
+    if not safe:
+        refused = create_listing(
+            donor_name=donor_name,
+            location=location,
+            food_item=food_item,
+            quantity=quantity,
+            is_veg=is_veg,
+            cooked_at=cooked_dt,
+            safe_hours=safe_hours,
+            fssai_confirmed=fssai_confirmed,
+            storage_mode=storage_mode,
+            temperature_c=temperature_c,
+            latitude=lat,
+            longitude=lng,
+            now=current,
+            db_path=db_path,
+        )
+        return {
+            "accepted": False,
+            "reason": refused["reason"],
+            "was_split": False,
+            "urgency_broadcast": False,
+            "listing_ids": [refused["listing_id"]],
+            "primary_listing_id": refused["listing_id"],
+            "dispatches": [],
+        }
+
+    urgency_mode = remaining_minutes <= float(URGENCY_BROADCAST_MINUTES)
+
+    # Check if any single eligible NGO can handle the full batch (respecting Veg-Only, radius, and 24h cap)
+    single_candidates = rank_ngos_for_listing(
+        quantity=int(quantity),
+        max_distance_km=max_distance_km,
+        is_veg=bool(is_veg),
+        donor_lat=lat,
+        donor_lng=lng,
+        db_path=db_path,
+    )
+
+    if single_candidates or not auto_split:
+        created = create_listing(
+            donor_name=donor_name,
+            location=location,
+            food_item=food_item,
+            quantity=int(quantity),
+            is_veg=bool(is_veg),
+            cooked_at=cooked_dt,
+            safe_hours=safe_hours,
+            fssai_confirmed=fssai_confirmed,
+            storage_mode=storage_mode,
+            temperature_c=temperature_c,
+            urgency_broadcast=urgency_mode,
+            latitude=lat,
+            longitude=lng,
+            now=current,
+            db_path=db_path,
+        )
+        lid = created["listing_id"]
+        if urgency_mode:
+            bcast = broadcast_to_remaining_ngos(
+                listing_id=lid,
+                created_at=current,
+                max_distance_km=max_distance_km,
+                db_path=db_path,
+            )
+            return {
+                "accepted": True,
+                "reason": created["reason"],
+                "was_split": False,
+                "urgency_broadcast": True,
+                "remaining_minutes": created["remaining_minutes"],
+                "listing_ids": [lid],
+                "primary_listing_id": lid,
+                "dispatches": [
+                    {
+                        "listing_id": lid,
+                        "quantity": int(quantity),
+                        "split_label": None,
+                        "broadcasted": bool(bcast.get("broadcasted")),
+                        "ngo_names": bcast.get("ngo_names", []),
+                        "ngo_name": ", ".join(bcast.get("ngo_names", [])),
+                    }
+                ],
+            }
+
+        offer = create_priority_offer(
+            listing_id=lid,
+            created_at=current,
+            max_distance_km=max_distance_km,
+            db_path=db_path,
+        )
+        return {
+            "accepted": True,
+            "reason": created["reason"],
+            "was_split": False,
+            "urgency_broadcast": False,
+            "remaining_minutes": created["remaining_minutes"],
+            "listing_ids": [lid],
+            "primary_listing_id": lid,
+            "dispatches": [
+                {
+                    "listing_id": lid,
+                    "quantity": int(quantity),
+                    "split_label": None,
+                    "broadcasted": False,
+                    "created": bool(offer.get("created")),
+                    "ngo_name": offer.get("ngo_name", ""),
+                    "ngo_names": [offer["ngo_name"]] if offer.get("created") else [],
+                }
+            ],
+        }
+
+    # Large-Event Multi-NGO Auto-Split: allocate greedily across top-ranked eligible NGOs (min 1 meal)
+    pool = rank_ngos_for_listing(
+        quantity=1,
+        max_distance_km=max_distance_km,
+        is_veg=bool(is_veg),
+        donor_lat=lat,
+        donor_lng=lng,
+        db_path=db_path,
+    )
+    allocations: list[tuple[dict[str, Any], int]] = []
+    remaining_qty = int(quantity)
+    for ngo in pool:
+        max_take = min(int(ngo["capacity"]), int(ngo.get("remaining_daily_cap", ngo["capacity"])))
+        if max_take < 10:
+            continue
+        take = min(remaining_qty, max_take)
+        if take > 0:
+            allocations.append((ngo, take))
+            remaining_qty -= take
+        if remaining_qty <= 0:
+            break
+
+    # If fewer than 2 splits possible, fall back to creating single open listing (unassigned until capacity/radius changes)
+    if len(allocations) < 2:
+        created = create_listing(
+            donor_name=donor_name,
+            location=location,
+            food_item=food_item,
+            quantity=int(quantity),
+            is_veg=bool(is_veg),
+            cooked_at=cooked_dt,
+            safe_hours=safe_hours,
+            fssai_confirmed=fssai_confirmed,
+            storage_mode=storage_mode,
+            temperature_c=temperature_c,
+            urgency_broadcast=urgency_mode,
+            latitude=lat,
+            longitude=lng,
+            now=current,
+            db_path=db_path,
+        )
+        return {
+            "accepted": True,
+            "reason": created["reason"],
+            "was_split": False,
+            "urgency_broadcast": urgency_mode,
+            "remaining_minutes": created["remaining_minutes"],
+            "listing_ids": [created["listing_id"]],
+            "primary_listing_id": created["listing_id"],
+            "dispatches": [],
+            "unallocated_meals": int(quantity),
+        }
+
+    total_parts = len(allocations)
+    created_ids: list[int] = []
+    dispatches: list[dict[str, Any]] = []
+    parent_id: int | None = None
+
+    for idx, (target_ngo, part_qty) in enumerate(allocations, start=1):
+        split_tag = f"Split {idx}/{total_parts}"
+        part_created = create_listing(
+            donor_name=donor_name,
+            location=location,
+            food_item=food_item,
+            quantity=part_qty,
+            is_veg=bool(is_veg),
+            cooked_at=cooked_dt,
+            safe_hours=safe_hours,
+            fssai_confirmed=fssai_confirmed,
+            storage_mode=storage_mode,
+            temperature_c=temperature_c,
+            parent_listing_id=parent_id,
+            split_label=split_tag,
+            urgency_broadcast=urgency_mode,
+            latitude=lat,
+            longitude=lng,
+            now=current,
+            db_path=db_path,
+        )
+        part_lid = part_created["listing_id"]
+        if parent_id is None:
+            parent_id = part_lid
+            with get_connection(db_path) as conn:
+                conn.execute("UPDATE listings SET parent_listing_id = ? WHERE id = ?", (parent_id, part_lid))
+                conn.commit()
+        created_ids.append(part_lid)
+
+        if urgency_mode:
+            bcast = broadcast_to_remaining_ngos(
+                listing_id=part_lid,
+                created_at=current,
+                max_distance_km=max_distance_km,
+                db_path=db_path,
+            )
+            dispatches.append(
+                {
+                    "listing_id": part_lid,
+                    "quantity": part_qty,
+                    "split_label": split_tag,
+                    "broadcasted": bool(bcast.get("broadcasted")),
+                    "ngo_name": ", ".join(bcast.get("ngo_names", [])),
+                    "ngo_names": bcast.get("ngo_names", []),
+                }
+            )
+        else:
+            offer = create_priority_offer(
+                listing_id=part_lid,
+                ngo_id=int(target_ngo["ngo_id"]),
+                created_at=current,
+                max_distance_km=max_distance_km,
+                db_path=db_path,
+            )
+            dispatches.append(
+                {
+                    "listing_id": part_lid,
+                    "quantity": part_qty,
+                    "split_label": split_tag,
+                    "broadcasted": False,
+                    "created": bool(offer.get("created")),
+                    "ngo_name": offer.get("ngo_name", target_ngo["name"]),
+                    "ngo_names": [offer.get("ngo_name", target_ngo["name"])],
+                }
+            )
+
+    return {
+        "accepted": True,
+        "reason": reason,
+        "was_split": True,
+        "split_count": total_parts,
+        "unallocated_meals": max(0, remaining_qty),
+        "urgency_broadcast": urgency_mode,
+        "remaining_minutes": round(remaining_minutes, 1),
+        "listing_ids": created_ids,
+        "primary_listing_id": created_ids[0],
+        "dispatches": dispatches,
     }
 
 
@@ -910,7 +1530,7 @@ def get_listings(
 def get_donations_audit_log(
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Return full donation & delivery audit log joined with claiming NGO and reply time."""
+    """Return full donation & delivery audit log joined with claiming NGO, FSSAI temp, photo proof, and reply time."""
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
@@ -927,12 +1547,22 @@ def get_donations_audit_log(
                 l.safe_until,
                 l.status,
                 l.fssai_confirmed,
+                l.storage_mode,
+                l.temperature_c,
+                l.parent_listing_id,
+                l.split_label,
+                l.urgency_broadcast,
                 l.assigned_driver,
                 l.broadcast_mode,
                 l.pickup_deadline,
                 l.handover_pin,
+                l.delivery_photo_b64,
+                l.delivery_photo_name,
+                l.delivery_photo_mime,
+                l.delivered_at,
                 l.cancel_reason,
                 acc.ngo_name AS claimed_by_ngo,
+                acc.ngo_reg_id AS ngo_registration_id,
                 acc.reply_minutes AS claim_reply_minutes,
                 acc.is_broadcast AS claimed_via_broadcast,
                 (SELECT COUNT(*) FROM offers o2 WHERE o2.listing_id = l.id) AS total_offers,
@@ -945,6 +1575,7 @@ def get_donations_audit_log(
                 SELECT
                     o.listing_id,
                     n.name AS ngo_name,
+                    n.registration_id AS ngo_reg_id,
                     o.reply_minutes,
                     o.is_broadcast
                 FROM offers o
@@ -1013,8 +1644,12 @@ def get_offer_history(db_path: str | Path | None = None) -> list[dict[str, Any]]
     return results
 
 
-def get_ngo_stats(db_path: str | Path | None = None) -> list[dict[str, Any]]:
-    """Compute per-NGO acceptance rate and waiting time statistics from offer history."""
+def get_ngo_stats(
+    now: datetime | None = None,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Compute per-NGO acceptance rate, reply speed, and rolling 24-hour daily meal load stats."""
+    cutoff_24h = ((now or datetime.now()) - timedelta(hours=24)).isoformat(timespec="seconds")
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
@@ -1051,12 +1686,25 @@ def get_ngo_stats(db_path: str | Path | None = None) -> list[dict[str, Any]]:
                         WHEN o.reply_minutes IS NOT NULL AND o.status != 'donor_cancelled'
                         THEN o.reply_minutes
                     END
-                ) AS avg_reply_minutes
+                ) AS avg_reply_minutes,
+                COALESCE(
+                    (
+                        SELECT SUM(l2.quantity)
+                        FROM offers o2
+                        JOIN listings l2 ON l2.id = o2.listing_id
+                        WHERE o2.ngo_id = n.id
+                          AND o2.status = 'accepted'
+                          AND l2.status IN ('claimed', 'delivered')
+                          AND l2.cooked_at >= ?
+                    ),
+                    0
+                ) AS daily_load_meals
             FROM ngos n
             LEFT JOIN offers o ON o.ngo_id = n.id
             GROUP BY n.id
             ORDER BY n.distance_km ASC, n.id ASC
-            """
+            """,
+            (cutoff_24h,),
         ).fetchall()
 
     stats: list[dict[str, Any]] = []
@@ -1068,9 +1716,18 @@ def get_ngo_stats(db_path: str | Path | None = None) -> list[dict[str, Any]]:
         raw_acceptance = (accepted / decided) if decided > 0 else 0.5
         avg_reply = float(row_dict["avg_reply_minutes"]) if row_dict["avg_reply_minutes"] is not None else 8.0
 
+        daily_load = int(row_dict.get("daily_load_meals") or 0)
+        daily_cap = max(120, int(row_dict["capacity"]) * 2)
+        remaining_daily = max(0, daily_cap - daily_load)
+        daily_load_pct = round((daily_load / float(daily_cap)) * 100.0, 1) if daily_cap > 0 else 0.0
+
         row_dict["raw_acceptance_rate"] = round(raw_acceptance, 4)
         row_dict["smoothed_acceptance_rate"] = round(smoothed_acceptance, 4)
         row_dict["avg_reply_minutes"] = round(avg_reply, 2)
+        row_dict["daily_load_meals"] = daily_load
+        row_dict["daily_cap_meals"] = daily_cap
+        row_dict["remaining_daily_cap"] = remaining_daily
+        row_dict["daily_load_pct"] = daily_load_pct
         stats.append(row_dict)
     return stats
 
@@ -1083,9 +1740,10 @@ def rank_ngos_for_listing(
     is_veg: bool = True,
     donor_lat: float | None = None,
     donor_lng: float | None = None,
+    enforce_daily_cap: bool = True,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank eligible NGOs by reliability, smoothed waiting penalty, dynamic Mysuru distance, dietary match, and vehicle."""
+    """Rank eligible NGOs by reliability, reply speed, Mysuru road distance, 24h daily load cap, and cold-start fairness."""
     excluded = exclude_ngo_ids or set()
     stats = get_ngo_stats(db_path=db_path)
     ranked: list[dict[str, Any]] = []
@@ -1098,6 +1756,8 @@ def rank_ngos_for_listing(
         if int(ngo["capacity"]) < int(quantity):
             continue
         if (not is_veg) and bool(ngo.get("veg_only")):
+            continue
+        if enforce_daily_cap and int(ngo.get("remaining_daily_cap", ngo["capacity"])) < int(quantity):
             continue
 
         if (
@@ -1116,17 +1776,27 @@ def rank_ngos_for_listing(
         acc = float(ngo["smoothed_acceptance_rate"])
         wait_min = float(ngo["avg_reply_minutes"])
         vehicle_bonus = 0.05 if ngo["has_vehicle"] else -0.05
+        decided = int(ngo["total_decided"])
+        cold_start_bonus = (
+            round(COLD_START_EXPLORATION_BONUS * ((COLD_START_MIN_OFFERS - decided) / float(COLD_START_MIN_OFFERS)), 4)
+            if decided < COLD_START_MIN_OFFERS
+            else 0.0
+        )
+        daily_cap = int(ngo.get("daily_cap_meals", max(120, int(ngo["capacity"]) * 2)))
+        daily_load = int(ngo.get("daily_load_meals", 0))
+        load_ratio = (daily_load / float(daily_cap)) if daily_cap > 0 else 0.0
+        load_penalty = round(max(0.0, (load_ratio - 0.60) / 0.40) * 0.12, 4) if load_ratio > 0.60 else 0.0
 
         waiting_penalty = (wait_min / 15.0) * 0.25
         distance_penalty = (dist / 10.0) * 0.15
-        score = acc + vehicle_bonus - waiting_penalty - distance_penalty
+        score = acc + vehicle_bonus + cold_start_bonus - waiting_penalty - distance_penalty - load_penalty
 
         vehicle_note = "has pickup vehicle" if ngo["has_vehicle"] else "needs volunteer driver"
         diet_note = "Veg-Only policy" if ngo.get("veg_only") else "Veg & Non-Veg"
         explanation = (
             f"{ngo['name']} ({dist:.1f} km): {acc * 100:.0f}% smoothed acceptance "
             f"({ngo['accepted_count']}/{ngo['total_decided']} offers), "
-            f"avg reply {wait_min:.1f} min, {vehicle_note}, {diet_note}."
+            f"avg reply {wait_min:.1f} min, 24h load {daily_load}/{daily_cap}, {vehicle_note}, {diet_note}."
         )
 
         ranked.append(
@@ -1134,6 +1804,8 @@ def rank_ngos_for_listing(
                 **ngo,
                 "hub_distance_km": float(ngo["distance_km"]),
                 "distance_km": dist,
+                "cold_start_bonus": cold_start_bonus,
+                "load_penalty": load_penalty,
                 "score": round(score, 4),
                 "predicted_acceptance_pct": round(acc * 100.0, 1),
                 "explanation": explanation,
@@ -1738,14 +2410,56 @@ def escalate_offer(
     return {"escalated": True, "broadcasted": False, **next_offer}
 
 
+def validate_delivery_photo(
+    photo_bytes: bytes | None,
+    photo_name: str | None = None,
+    photo_mime: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Validate optional doorstep delivery photo (MIME, magic header, <= 2 MB) and return base64 tuple."""
+    if not photo_bytes:
+        return None, None, None
+    if len(photo_bytes) > MAX_DELIVERY_PHOTO_BYTES:
+        raise ValueError("Delivery proof photo exceeds the 2 MB size limit.")
+
+    detected_mime: str | None = None
+    if photo_bytes.startswith(b"\xff\xd8\xff"):
+        detected_mime = "image/jpeg"
+    elif photo_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected_mime = "image/png"
+    elif len(photo_bytes) >= 12 and photo_bytes[:4] == b"RIFF" and photo_bytes[8:12] == b"WEBP":
+        detected_mime = "image/webp"
+
+    if detected_mime is None or (photo_mime and photo_mime.lower() not in ALLOWED_PHOTO_MIMES):
+        raise ValueError("Delivery photo must be a valid JPEG, PNG, or WebP image.")
+
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", (photo_name or "delivery_proof.jpg").strip())[:80] or "delivery_proof.jpg"
+    encoded = base64.b64encode(photo_bytes).decode("ascii")
+    return encoded, safe_name, detected_mime
+
+
 def mark_delivered(
     listing_id: int,
     assigned_driver: str | None = None,
     handover_pin: str | None = None,
     require_pin: bool = False,
+    delivery_photo_bytes: bytes | None = None,
+    delivery_photo_name: str | None = None,
+    delivery_photo_mime: str | None = None,
+    delivered_at: datetime | str | None = None,
     db_path: str | Path | None = None,
 ) -> None:
-    """Mark a claimed listing as delivered after optional/required 4-digit Handover PIN verification."""
+    """Mark a claimed listing as delivered after PIN verification and optional doorstep photo proof validation."""
+    photo_b64, safe_photo_name, safe_photo_mime = validate_delivery_photo(
+        delivery_photo_bytes,
+        photo_name=delivery_photo_name,
+        photo_mime=delivery_photo_mime,
+    )
+    delivered_iso = (
+        delivered_at
+        if isinstance(delivered_at, str)
+        else (delivered_at or datetime.now()).isoformat(timespec="seconds")
+    )
+
     with get_connection(db_path) as conn:
         listing = conn.execute("SELECT * FROM listings WHERE id = ?", (int(listing_id),)).fetchone()
         if listing is None:
@@ -1761,13 +2475,29 @@ def mark_delivered(
 
         if assigned_driver is not None:
             conn.execute(
-                "UPDATE listings SET status = 'delivered', assigned_driver = ?, handover_pin = NULL WHERE id = ?",
-                (assigned_driver, int(listing_id)),
+                """
+                UPDATE listings
+                SET status = 'delivered', assigned_driver = ?, handover_pin = NULL,
+                    delivery_photo_b64 = COALESCE(?, delivery_photo_b64),
+                    delivery_photo_name = COALESCE(?, delivery_photo_name),
+                    delivery_photo_mime = COALESCE(?, delivery_photo_mime),
+                    delivered_at = ?
+                WHERE id = ?
+                """,
+                (assigned_driver, photo_b64, safe_photo_name, safe_photo_mime, delivered_iso, int(listing_id)),
             )
         else:
             conn.execute(
-                "UPDATE listings SET status = 'delivered', handover_pin = NULL WHERE id = ?",
-                (int(listing_id),),
+                """
+                UPDATE listings
+                SET status = 'delivered', handover_pin = NULL,
+                    delivery_photo_b64 = COALESCE(?, delivery_photo_b64),
+                    delivery_photo_name = COALESCE(?, delivery_photo_name),
+                    delivery_photo_mime = COALESCE(?, delivery_photo_mime),
+                    delivered_at = ?
+                WHERE id = ?
+                """,
+                (photo_b64, safe_photo_name, safe_photo_mime, delivered_iso, int(listing_id)),
             )
         conn.commit()
 
@@ -1808,8 +2538,33 @@ def get_volunteer_driver_statuses(
     exclude_listing_id: int | None = None,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Return Mysuru volunteer fleet with live Busy/Available status and meal-capacity eligibility."""
+    """Return Mysuru volunteer fleet (seeded + approved self-signups) with live Busy/Available status & capacity."""
+    fleet: list[dict[str, Any]] = [dict(d) for d in VOLUNTEER_DRIVERS]
+    known_names = {d["name"].lower() for d in fleet}
+
     with get_connection(db_path) as conn:
+        extra_drivers = conn.execute(
+            """
+            SELECT username, display_name, applicant_location, vehicle_type, vehicle_capacity
+            FROM users
+            WHERE role = 'driver' AND account_status = 'active'
+            ORDER BY id ASC
+            """
+        ).fetchall()
+        for row in extra_drivers:
+            dname = str(row["display_name"]).strip()
+            if dname.lower() not in known_names:
+                known_names.add(dname.lower())
+                fleet.append(
+                    {
+                        "name": dname,
+                        "username": str(row["username"]),
+                        "vehicle": str(row["vehicle_type"] or "Volunteer Carrier"),
+                        "capacity_meals": int(row["vehicle_capacity"] or 75),
+                        "area": str(row["applicant_location"] or "Central Mysuru"),
+                    }
+                )
+
         active_claimed = conn.execute(
             """
             SELECT id, donor_name, food_item, quantity, assigned_driver
@@ -1819,7 +2574,7 @@ def get_volunteer_driver_statuses(
         ).fetchall()
 
     results: list[dict[str, Any]] = []
-    for drv in VOLUNTEER_DRIVERS:
+    for drv in fleet:
         busy_listing_id: int | None = None
         busy_summary = ""
         for row in active_claimed:
@@ -1949,6 +2704,10 @@ def get_driver_portal_data(
                     l.pickup_deadline,
                     l.handover_pin,
                     l.assigned_driver,
+                    l.storage_mode,
+                    l.temperature_c,
+                    l.split_label,
+                    l.urgency_broadcast,
                     n.id AS ngo_id,
                     n.name AS ngo_name,
                     n.location AS ngo_location,
@@ -1976,6 +2735,10 @@ def get_driver_portal_data(
                     l.quantity,
                     l.is_veg,
                     l.cooked_at,
+                    l.delivered_at,
+                    l.storage_mode,
+                    l.temperature_c,
+                    l.delivery_photo_name,
                     l.assigned_driver,
                     n.name AS ngo_name,
                     n.location AS ngo_location
@@ -2347,7 +3110,11 @@ def get_ngo_portal_data(
                     l.is_veg,
                     l.cooked_at,
                     l.safe_until,
-                    l.fssai_confirmed
+                    l.fssai_confirmed,
+                    l.storage_mode,
+                    l.temperature_c,
+                    l.split_label,
+                    l.urgency_broadcast
                 FROM offers o
                 JOIN listings l ON l.id = o.listing_id
                 WHERE o.ngo_id = ?
@@ -2380,6 +3147,9 @@ def get_ngo_portal_data(
                     l.safe_until,
                     l.pickup_deadline,
                     l.handover_pin,
+                    l.storage_mode,
+                    l.temperature_c,
+                    l.split_label,
                     l.assigned_driver
                 FROM offers o
                 JOIN listings l ON l.id = o.listing_id
@@ -2526,3 +3296,259 @@ def get_map_overlay_data(db_path: str | Path | None = None) -> dict[str, Any]:
         "kitchens": kitchen_rows,
         "active_routes": route_rows,
     }
+
+
+# =============================================================================
+# IMPACT LEADERBOARDS, SANITIZED CSR CSV EXPORT & FSSAI HANDOVER CERTIFICATE
+# =============================================================================
+def get_impact_leaderboards(db_path: str | Path | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Build Top Mysuru Donor Kitchens and Top Volunteer Drivers impact leaderboards."""
+    with get_connection(db_path) as conn:
+        donor_rows = conn.execute(
+            """
+            SELECT
+                donor_name,
+                MAX(location) AS location,
+                COUNT(CASE WHEN status IN ('claimed', 'delivered') THEN 1 END) AS deliveries,
+                COALESCE(SUM(CASE WHEN status IN ('claimed', 'delivered') THEN quantity ELSE 0 END), 0) AS meals_rescued,
+                COUNT(CASE WHEN status != 'zero_surplus' THEN 1 END) AS total_posted,
+                COUNT(CASE WHEN fssai_confirmed = 1 AND status != 'refused' THEN 1 END) AS safe_batches
+            FROM listings
+            WHERE status != 'zero_surplus' AND donor_name != 'Daily Summary'
+            GROUP BY donor_name
+            ORDER BY meals_rescued DESC, deliveries DESC, donor_name ASC
+            """
+        ).fetchall()
+
+        delivered_rows = conn.execute(
+            """
+            SELECT quantity, assigned_driver, delivery_photo_name
+            FROM listings
+            WHERE status = 'delivered' AND assigned_driver IS NOT NULL AND assigned_driver != ''
+            """
+        ).fetchall()
+
+    top_donors: list[dict[str, Any]] = []
+    for idx, r in enumerate(donor_rows, start=1):
+        meals = int(r["meals_rescued"] or 0)
+        posted = max(1, int(r["total_posted"] or 1))
+        fssai_pct = round((int(r["safe_batches"] or 0) / posted) * 100.0, 1)
+        kg = round(meals * KG_PER_MEAL, 1)
+        co2 = round(kg * CO2E_KG_PER_KG_FOOD, 1)
+        tier = "Gold Rescuer" if meals >= 700 else ("Silver Partner" if meals >= 350 else "Active Kitchen")
+        top_donors.append(
+            {
+                "Rank": f"#{idx}",
+                "Donor Kitchen": str(r["donor_name"]),
+                "Mysuru Area": str(r["location"]),
+                "Deliveries": int(r["deliveries"] or 0),
+                "Meals Rescued": meals,
+                "Food Saved (kg)": kg,
+                "CO2e Avoided (kg)": co2,
+                "FSSAI Rate": f"{fssai_pct:.0f}%",
+                "Badge": tier,
+            }
+        )
+
+    fleet = get_volunteer_driver_statuses(db_path=db_path)
+    driver_stats: dict[str, dict[str, Any]] = {
+        drv["name"]: {
+            "name": drv["name"],
+            "vehicle": drv["vehicle"],
+            "area": drv["area"],
+            "trips": 0,
+            "meals": 0,
+            "photo_verified": 0,
+        }
+        for drv in fleet
+    }
+    for row in delivered_rows:
+        assigned = str(row["assigned_driver"] or "")
+        for dname, entry in driver_stats.items():
+            if dname.lower() in assigned.lower():
+                entry["trips"] += 1
+                entry["meals"] += int(row["quantity"] or 0)
+                if row["delivery_photo_name"]:
+                    entry["photo_verified"] += 1
+                break
+
+    sorted_drivers = sorted(
+        driver_stats.values(),
+        key=lambda d: (-d["meals"], -d["trips"], d["name"]),
+    )
+    top_drivers: list[dict[str, Any]] = []
+    for idx, d in enumerate(sorted_drivers, start=1):
+        tier = (
+            "Lead Rescue Driver"
+            if d["meals"] >= 200
+            else ("Verified Courier" if d["trips"] >= 1 else "Standby Volunteer")
+        )
+        top_drivers.append(
+            {
+                "Rank": f"#{idx}",
+                "Volunteer Driver": d["name"],
+                "Vehicle": d["vehicle"],
+                "Corridor": d["area"],
+                "Trips": d["trips"],
+                "Meals Carried": d["meals"],
+                "Photo Proofs": d["photo_verified"],
+                "Badge": tier,
+            }
+        )
+
+    return {"top_donors": top_donors, "top_drivers": top_drivers}
+
+
+def _sanitize_csv_cell(value: Any) -> str:
+    """Neutralize spreadsheet formula prefixes (=, +, -, @, tab, CR) to prevent CSV formula injection."""
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
+def build_audit_csv(records: list[dict[str, Any]]) -> str:
+    """Export donation & FSSAI safety audit records to an RFC-4180 CSV string with formula neutralization."""
+    buf = io.StringIO()
+    columns = [
+        "Batch ID",
+        "Split",
+        "Cooked At",
+        "Delivered At",
+        "Donor Kitchen",
+        "Mysuru Location",
+        "Food Item",
+        "Meals",
+        "Food Saved (kg)",
+        "CO2e Avoided (kg)",
+        "Diet",
+        "FSSAI Attestation",
+        "Storage Mode",
+        "Temperature (C)",
+        "Urgency Broadcast",
+        "Claiming NGO",
+        "NGO Reg ID",
+        "Transport / Driver",
+        "Delivery Photo Proof",
+        "Outcome",
+        "Notes",
+    ]
+    writer = csv.writer(buf)
+    writer.writerow(columns)
+    for row in records:
+        qty = int(row.get("quantity") or 0)
+        rescued = row.get("status") in ("claimed", "delivered")
+        kg = round(qty * KG_PER_MEAL, 2) if rescued else 0.0
+        co2 = round(kg * CO2E_KG_PER_KG_FOOD, 2) if rescued else 0.0
+        temp_val = f"{float(row['temperature_c']):.1f}" if row.get("temperature_c") is not None else "N/A"
+        writer.writerow(
+            [
+                _sanitize_csv_cell(f"#{row.get('id', '')}"),
+                _sanitize_csv_cell(row.get("split_label") or "Single"),
+                _sanitize_csv_cell(row.get("cooked_at") or ""),
+                _sanitize_csv_cell(row.get("delivered_at") or ""),
+                _sanitize_csv_cell(row.get("donor_name") or ""),
+                _sanitize_csv_cell(row.get("location") or ""),
+                _sanitize_csv_cell(row.get("food_item") or ""),
+                qty,
+                kg,
+                co2,
+                "Veg" if row.get("is_veg") else "Non-Veg",
+                "Confirmed" if row.get("fssai_confirmed") else "Refused",
+                _sanitize_csv_cell(row.get("storage_mode") or "Hot Held (>60°C)"),
+                temp_val,
+                "Yes" if row.get("urgency_broadcast") else "No",
+                _sanitize_csv_cell(row.get("claimed_by_ngo") or "Unclaimed"),
+                _sanitize_csv_cell(row.get("ngo_registration_id") or "—"),
+                _sanitize_csv_cell(row.get("assigned_driver") or "Pending"),
+                "Verified Photo" if row.get("delivery_photo_name") else "PIN Only",
+                _sanitize_csv_cell(str(row.get("status") or "").title()),
+                _sanitize_csv_cell(row.get("cancel_reason") or "—"),
+            ]
+        )
+    return buf.getvalue()
+
+
+def build_fssai_handover_certificate_html(
+    listing_id: int,
+    db_path: str | Path | None = None,
+) -> str:
+    """Generate a printable, XSS-safe HTML FSSAI Chain-of-Custody & CSR Handover Certificate for a batch."""
+    audit = get_donations_audit_log(db_path=db_path)
+    record = next((r for r in audit if int(r["id"]) == int(listing_id)), None)
+    if record is None:
+        raise ValueError(f"Listing #{listing_id} not found for FSSAI handover certificate.")
+
+    qty = int(record.get("quantity") or 0)
+    kg = round(qty * KG_PER_MEAL, 2)
+    co2 = round(kg * CO2E_KG_PER_KG_FOOD, 2)
+    temp_str = (
+        f"{float(record['temperature_c']):.1f} °C"
+        if record.get("temperature_c") is not None
+        else "Attested within safe range"
+    )
+    split_str = f" ({record['split_label']})" if record.get("split_label") else ""
+    photo_status = (
+        f"Verified ({record['delivery_photo_name']})"
+        if record.get("delivery_photo_name")
+        else "4-Digit Handover PIN Verified"
+    )
+    delivered_ts = record.get("delivered_at") or record.get("safe_until") or "Recorded"
+
+    def esc(val: Any) -> str:
+        return html.escape("" if val is None else str(val))
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FSSAI Chain-of-Custody Certificate — Batch #{esc(record['id'])}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #111827; background: #F8FAFC; margin: 0; padding: 24px; }}
+  .cert {{ max-width: 760px; margin: 0 auto; background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 12px; padding: 32px; }}
+  .head {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #059669; padding-bottom: 16px; margin-bottom: 20px; }}
+  .title {{ font-size: 20px; font-weight: 700; margin: 0; color: #111827; }}
+  .sub {{ font-size: 13px; color: #475569; margin-top: 4px; }}
+  .badge {{ font-family: monospace; font-size: 12px; font-weight: 600; background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0; padding: 6px 10px; border-radius: 6px; }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }}
+  th, td {{ text-align: left; padding: 10px 12px; border-bottom: 1px solid #E2E8F0; }}
+  th {{ width: 34%; color: #475569; font-weight: 600; background: #F8FAFC; }}
+  .impact {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 20px; }}
+  .kpi {{ background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 8px; padding: 12px; text-align: center; }}
+  .kpi-val {{ font-family: monospace; font-size: 18px; font-weight: 700; color: #059669; }}
+  .kpi-lbl {{ font-size: 12px; color: #64748B; margin-top: 4px; }}
+  .foot {{ margin-top: 24px; font-size: 12px; color: #64748B; border-top: 1px solid #E2E8F0; padding-top: 12px; }}
+</style>
+</head>
+<body>
+<div class="cert">
+  <div class="head">
+    <div>
+      <h1 class="title">SurplusLink Mysuru — FSSAI Handover Certificate</h1>
+      <div class="sub">Chain-of-Custody &amp; CSR Food Rescue Record · Byte Crew (26NGB20260)</div>
+    </div>
+    <div class="badge">BATCH #{esc(record['id'])}{esc(split_str)} · {esc(str(record['status']).upper())}</div>
+  </div>
+  <table>
+    <tr><th>Donor Kitchen &amp; Location</th><td>{esc(record['donor_name'])} · {esc(record['location'])}</td></tr>
+    <tr><th>Food Item &amp; Diet</th><td>{esc(record['food_item'])} ({'Vegetarian' if record.get('is_veg') else 'Non-Vegetarian'})</td></tr>
+    <tr><th>Portions Rescued</th><td>{esc(qty)} meals</td></tr>
+    <tr><th>FSSAI Hygiene Attestation</th><td>{'Confirmed by Donor Kitchen' if record.get('fssai_confirmed') else 'Not Confirmed'}</td></tr>
+    <tr><th>Holding Mode &amp; Temperature</th><td>{esc(record.get('storage_mode') or 'Hot Held (>60°C)')} · {esc(temp_str)}</td></tr>
+    <tr><th>Cooked / Safe-Until Window</th><td>Cooked: {esc(record['cooked_at'])} · Safe Until: {esc(record['safe_until'])}</td></tr>
+    <tr><th>Receiving Verified NGO</th><td>{esc(record.get('claimed_by_ngo') or 'Unclaimed')} (Reg ID: {esc(record.get('ngo_registration_id') or 'N/A')})</td></tr>
+    <tr><th>Transport / Volunteer Driver</th><td>{esc(record.get('assigned_driver') or 'Pending')}</td></tr>
+    <tr><th>Handover Verification</th><td>{esc(photo_status)} · Completed At: {esc(delivered_ts)}</td></tr>
+  </table>
+  <div class="impact">
+    <div class="kpi"><div class="kpi-val">{esc(qty)}</div><div class="kpi-lbl">Meals Rescued</div></div>
+    <div class="kpi"><div class="kpi-val">{esc(kg)} kg</div><div class="kpi-lbl">Food Saved (0.4 kg/meal)</div></div>
+    <div class="kpi"><div class="kpi-val">{esc(co2)} kg</div><div class="kpi-lbl">CO2e Avoided (FAO 2013)</div></div>
+  </div>
+  <div class="foot">
+    Generated by SurplusLink Mysuru. Impact calculations follow FAO 2013 assumptions (0.4 kg/meal; 2.5 kg CO2e/kg rescued food). Print this page to PDF for FSSAI &amp; CSR records.
+  </div>
+</div>
+</body>
+</html>"""
+

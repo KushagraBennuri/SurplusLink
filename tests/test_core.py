@@ -18,7 +18,11 @@ from db import (
     add_ngo,
     assign_pickup_driver,
     authenticate_user,
+    authenticate_user_detailed,
+    build_audit_csv,
+    build_fssai_handover_certificate_html,
     compute_mysuru_distance_km,
+    create_and_dispatch_surplus,
     create_listing,
     create_ngo_with_account,
     create_priority_offer,
@@ -30,25 +34,29 @@ from db import (
     get_donations_audit_log,
     get_donor_summary,
     get_driver_portal_data,
+    get_impact_leaderboards,
     get_impact_summary,
     get_map_overlay_data,
     get_ngo_portal_data,
     get_ngo_stats,
     get_ngos,
+    get_pending_signups,
     get_volunteer_driver_statuses,
     get_weekday_surplus_average,
     handle_claimed_pickup_failure,
     init_db,
     mark_delivered,
     rank_ngos_for_listing,
+    register_pending_account,
     release_pickup_driver,
     rescind_listing_by_donor,
     resolve_mysuru_coords,
     respond_to_offer,
+    review_pending_signup,
     set_ngo_verification_status,
     update_ngo_profile,
 )
-from intake_ai import parse_surplus_intake
+from intake_ai import KANNADA_SAMPLE_NOTE, parse_surplus_intake
 from osm_map import build_mysuru_osm_html
 from seed import DEMO_PASSCODES, seed_database
 
@@ -812,6 +820,364 @@ def test_donor_and_ngo_portal_views_sync_live() -> None:
         )
 
 
+def test_fssai_temperature_gate_and_urgency_auto_broadcast() -> None:
+    """Verify FSSAI danger-zone temperatures are refused and <=60 min batches trigger immediate Urgency Broadcast."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 20, 0, 0)
+
+        # Hot Held at 32°C (danger zone) must be refused
+        bad_hot = create_and_dispatch_surplus(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Sambar Rice",
+            quantity=40,
+            is_veg=True,
+            safe_hours=4.0,
+            storage_mode="Hot Held (>60°C)",
+            temperature_c=32.0,
+            now=now,
+            db_path=db_path,
+        )
+        assert bad_hot["accepted"] is False
+        assert "60°c" in bad_hot["reason"].lower()
+
+        # Ambient >2 hrs must always be refused
+        bad_ambient = create_and_dispatch_surplus(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Veg Pulao",
+            quantity=40,
+            is_veg=True,
+            safe_hours=4.0,
+            storage_mode="Ambient / Room Temp (>2 hrs)",
+            temperature_c=None,
+            now=now,
+            db_path=db_path,
+        )
+        assert bad_ambient["accepted"] is False
+        assert "danger zone" in bad_ambient["reason"].lower()
+
+        # Chilled at 12°C must be refused
+        bad_chill = create_and_dispatch_surplus(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Curd Rice",
+            quantity=30,
+            is_veg=True,
+            safe_hours=4.0,
+            storage_mode="Chilled (<5°C)",
+            temperature_c=12.0,
+            now=now,
+            db_path=db_path,
+        )
+        assert bad_chill["accepted"] is False
+
+        # Urgent batch with 45 min remaining at safe 68°C triggers immediate Urgency Broadcast
+        urgent = create_and_dispatch_surplus(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Hot Bisi Bele Bath",
+            quantity=45,
+            is_veg=True,
+            cooked_at=now - timedelta(hours=3, minutes=15),
+            safe_hours=4.0,
+            storage_mode="Hot Held (>60°C)",
+            temperature_c=68.0,
+            max_distance_km=12.0,
+            now=now,
+            db_path=db_path,
+        )
+        assert urgent["accepted"] is True
+        assert urgent["urgency_broadcast"] is True
+        assert urgent["dispatches"][0]["broadcasted"] is True
+        assert len(urgent["dispatches"][0]["ngo_names"]) >= 2
+
+
+def test_large_event_multi_ngo_batch_splitting() -> None:
+    """Verify oversized banquet surplus automatically splits across multiple verified Mysuru NGOs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 19, 0, 0)
+
+        split_res = create_and_dispatch_surplus(
+            donor_name="Royal Pavilion Event Caterers",
+            location="Sayyaji Rao Road, Mysuru",
+            food_item="Wedding Veg Pulao & Mysore Pak",
+            quantity=320,
+            is_veg=True,
+            safe_hours=4.0,
+            storage_mode="Hot Held (>60°C)",
+            temperature_c=66.0,
+            max_distance_km=12.0,
+            auto_split=True,
+            now=now,
+            db_path=db_path,
+        )
+        assert split_res["accepted"] is True
+        assert split_res["was_split"] is True
+        assert split_res["split_count"] >= 2
+        assert sum(d["quantity"] for d in split_res["dispatches"]) == 320
+        assert split_res["unallocated_meals"] == 0
+
+        with get_connection(db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, parent_listing_id, split_label, quantity FROM listings WHERE id IN ({})".format(
+                    ",".join("?" for _ in split_res["listing_ids"])
+                ),
+                split_res["listing_ids"],
+            ).fetchall()
+        assert len(rows) == split_res["split_count"]
+        parent_ids = {r["parent_listing_id"] for r in rows}
+        assert len(parent_ids) == 1
+        assert all(str(r["split_label"]).startswith("Split ") for r in rows)
+
+
+def test_daily_load_cap_and_cold_start_fairness() -> None:
+    """Verify newly verified NGOs receive a bounded cold-start bonus and 24h daily meal caps prevent over-allocation."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime.now()
+
+        # Onboard a brand-new verified NGO with zero offer history -> receives cold-start bonus
+        new_ngo = create_ngo_with_account(
+            name="Fresh Start Mysuru Shelter",
+            location="Gokulam 3rd Stage, Mysuru",
+            capacity=100,
+            has_vehicle=True,
+            veg_only=False,
+            verification_status="verified",
+            db_path=db_path,
+        )
+        ranked = rank_ngos_for_listing(quantity=40, max_distance_km=12.0, db_path=db_path)
+        fresh_entry = next(r for r in ranked if r["ngo_id"] == new_ngo["ngo_id"])
+        assert fresh_entry["cold_start_bonus"] > 0
+
+        # Fill Fresh Start Mysuru Shelter's 24h daily cap (max(120, 100*2) = 200 meals)
+        for idx in range(2):
+            lst = create_listing(
+                donor_name="Gokulam Grand Banquet",
+                location="Gokulam 3rd Stage, Mysuru",
+                food_item=f"Bulk Pulao #{idx + 1}",
+                quantity=100,
+                is_veg=True,
+                cooked_at=now - timedelta(hours=1),
+                safe_hours=5.0,
+                now=now,
+                db_path=db_path,
+            )
+            off = create_priority_offer(lst["listing_id"], ngo_id=new_ngo["ngo_id"], created_at=now, db_path=db_path)
+            respond_to_offer(off["offer_id"], accepted=True, reply_minutes=3.0, now=now, db_path=db_path)
+
+        # Now Fresh Start has 200/200 meals in last 24h -> must be excluded when enforce_daily_cap=True
+        ranked_capped = rank_ngos_for_listing(quantity=40, max_distance_km=12.0, enforce_daily_cap=True, db_path=db_path)
+        assert new_ngo["ngo_id"] not in {r["ngo_id"] for r in ranked_capped}
+
+
+def test_kannada_and_kanglish_intake_parser() -> None:
+    """Verify offline multilingual parser handles Kannada script, Kannada numerals, and Kanglish notes."""
+    kn_sample = parse_surplus_intake(KANNADA_SAMPLE_NOTE)
+    assert kn_sample["ok"] is True
+    assert kn_sample["quantity"] == 60
+    assert kn_sample["safe_hours"] == 3.0
+    assert kn_sample["is_veg"] is True
+    assert kn_sample["detected_language"] == "Kannada"
+
+    kn_nonveg = parse_surplus_intake("೬೦ ಪ್ಲೇಟ್ ಚಿಕನ್ ಬಿರಿಯಾನಿ ೩ ಗಂಟೆ ಸೇಫ್")
+    assert kn_nonveg["ok"] is True
+    assert kn_nonveg["quantity"] == 60
+    assert kn_nonveg["is_veg"] is False
+    assert kn_nonveg["safe_hours"] == 3.0
+
+    kanglish = parse_surplus_intake("50 plate bisibelebath mattu mosaru anna 4 gante safe")
+    assert kanglish["ok"] is True
+    assert kanglish["quantity"] == 50
+    assert kanglish["is_veg"] is True
+    assert "Kanglish" in kanglish["detected_language"]
+
+
+def test_doorstep_delivery_photo_validation_and_persistence() -> None:
+    """Verify delivery photo proof enforces magic bytes, MIME, and 2MB size limit alongside 4-digit PIN."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 19, 30, 0)
+
+        lst = create_listing(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Vegetable Pulao & Kurma",
+            quantity=45,
+            is_veg=True,
+            cooked_at=now,
+            safe_hours=4.0,
+            now=now,
+            db_path=db_path,
+        )
+        off = create_priority_offer(lst["listing_id"], created_at=now, db_path=db_path)
+        claim = respond_to_offer(off["offer_id"], accepted=True, reply_minutes=3.0, now=now + timedelta(minutes=3), db_path=db_path)
+        pin = claim["handover_pin"]
+
+        # Spoofed magic bytes must fail
+        try:
+            mark_delivered(
+                lst["listing_id"],
+                assigned_driver="NGO Own Vehicle",
+                handover_pin=pin,
+                require_pin=True,
+                delivery_photo_bytes=b"NOT_A_REAL_PNG_FILE",
+                delivery_photo_name="fake.png",
+                delivery_photo_mime="image/png",
+                db_path=db_path,
+            )
+            assert False, "Expected ValueError for spoofed image bytes"
+        except ValueError:
+            pass
+
+        # Oversized photo (>2MB) must fail
+        valid_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+        oversized_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * (2 * 1024 * 1024 + 10)
+        try:
+            mark_delivered(
+                lst["listing_id"],
+                assigned_driver="NGO Own Vehicle",
+                handover_pin=pin,
+                require_pin=True,
+                delivery_photo_bytes=oversized_png,
+                delivery_photo_name="huge.png",
+                delivery_photo_mime="image/png",
+                db_path=db_path,
+            )
+            assert False, "Expected ValueError for photo > 2 MB"
+        except ValueError:
+            pass
+
+        # Valid PNG + correct PIN succeeds and persists proof
+        mark_delivered(
+            lst["listing_id"],
+            assigned_driver="Kiran Gowda — Two-Wheeler Insulated Crate",
+            handover_pin=pin,
+            require_pin=True,
+            delivery_photo_bytes=valid_png,
+            delivery_photo_name="doorstep_handover.png",
+            delivery_photo_mime="image/png",
+            db_path=db_path,
+        )
+        audit = get_donations_audit_log(db_path=db_path)
+        rec = next(r for r in audit if r["id"] == lst["listing_id"])
+        assert rec["status"] == "delivered"
+        assert rec["delivery_photo_name"] == "doorstep_handover.png"
+        assert rec["delivery_photo_mime"] == "image/png"
+        assert rec["delivery_photo_b64"] is not None
+        assert rec["delivered_at"] is not None
+
+
+def test_self_service_signup_queue_and_admin_approval() -> None:
+    """Verify self-service Donor, NGO, and Driver signups stay locked until Admin approves or rejects them."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+
+        # Register a new Driver, Donor, and NGO via self-service signup
+        drv_app = register_pending_account(
+            username="ravi_courier",
+            role="driver",
+            display_name="Ravi Kumar",
+            passcode="ravi1234",
+            location="Hebbal, Mysuru",
+            notes="DL verified",
+            vehicle_type="Auto-Rickshaw Carrier",
+            vehicle_capacity=95,
+            db_path=db_path,
+        )
+        donor_app = register_pending_account(
+            username="palace_kitchen",
+            role="donor",
+            display_name="Palace Heritage Kitchen",
+            passcode="donor999",
+            location="Nazarbad, Mysuru",
+            notes="FSSAI-2026-991",
+            db_path=db_path,
+        )
+        ngo_app = register_pending_account(
+            username="nivedita_ngo",
+            role="ngo",
+            display_name="Nivedita Seva Trust",
+            passcode="ngo999",
+            location="Saraswathipuram, Mysuru",
+            notes="12A/80G uploaded",
+            capacity=130,
+            has_vehicle=True,
+            veg_only=True,
+            registration_id="NGO-MYS-7741",
+            db_path=db_path,
+        )
+
+        pending_ids = {p["user_id"] for p in get_pending_signups(db_path=db_path)}
+        assert {drv_app["user_id"], donor_app["user_id"], ngo_app["user_id"]}.issubset(pending_ids)
+
+        # Pending users cannot log in yet
+        u_pend, status_pend = authenticate_user_detailed("ravi_courier", "ravi1234", expected_role="driver", db_path=db_path)
+        assert u_pend is None and status_pend == "pending"
+
+        # Approve Driver -> can log in AND joins live volunteer driver fleet
+        review_pending_signup(drv_app["user_id"], approve=True, db_path=db_path)
+        u_ok, status_ok = authenticate_user_detailed("ravi_courier", "ravi1234", expected_role="driver", db_path=db_path)
+        assert u_ok is not None and status_ok == "ok"
+        fleet_names = {d["name"] for d in get_volunteer_driver_statuses(db_path=db_path)}
+        assert "Ravi Kumar" in fleet_names
+
+        # Reject Donor -> login explicitly returns rejected
+        review_pending_signup(donor_app["user_id"], approve=False, db_path=db_path)
+        u_rej, status_rej = authenticate_user_detailed("palace_kitchen", "donor999", expected_role="donor", db_path=db_path)
+        assert u_rej is None and status_rej == "rejected"
+
+        # Approve NGO -> account active AND NGO verified for matching
+        review_pending_signup(ngo_app["user_id"], approve=True, db_path=db_path)
+        ngo_u, ngo_st = authenticate_user_detailed("nivedita_ngo", "ngo999", expected_role="ngo", db_path=db_path)
+        assert ngo_u is not None and ngo_st == "ok"
+        verified_ids = {n["id"] for n in get_ngos(verified_only=True, db_path=db_path)}
+        assert ngo_app["ngo_id"] in verified_ids
+
+
+def test_leaderboards_sanitized_csv_and_xss_safe_fssai_certificate() -> None:
+    """Verify leaderboards, formula-neutralized CSR CSV export, and XSS-safe HTML FSSAI handover certificate."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+
+        boards = get_impact_leaderboards(db_path=db_path)
+        assert len(boards["top_donors"]) >= 3
+        assert len(boards["top_drivers"]) >= 4
+        assert boards["top_donors"][0]["Meals Rescued"] >= boards["top_donors"][-1]["Meals Rescued"]
+
+        # Create a listing with adversarial CSV formula and HTML script strings
+        now = datetime(2026, 11, 30, 19, 0, 0)
+        adv = create_listing(
+            donor_name="=cmd|' /C calc'!A0 <script>alert(1)</script>",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="+SUM(1,2) Veg Pulao <img src=x onerror=alert(2)>",
+            quantity=30,
+            is_veg=True,
+            cooked_at=now,
+            safe_hours=4.0,
+            storage_mode="Hot Held (>60°C)",
+            temperature_c=67.5,
+            now=now,
+            db_path=db_path,
+        )
+        audit = get_donations_audit_log(db_path=db_path)
+        adv_row = next(r for r in audit if r["id"] == adv["listing_id"])
+
+        csv_out = build_audit_csv([adv_row])
+        assert "'=cmd|" in csv_out
+        assert "'+SUM(1,2)" in csv_out
+
+        cert_html = build_fssai_handover_certificate_html(adv["listing_id"], db_path=db_path)
+        assert "<script>alert(1)</script>" not in cert_html
+        assert "<img src=x" not in cert_html
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in cert_html
+        assert "67.5 °C" in cert_html
+        assert "SurplusLink Mysuru" in cert_html
+
+
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
@@ -830,6 +1196,13 @@ if __name__ == "__main__":
         test_admin_approval_and_expire_stale,
         test_same_weekday_average_and_offline_intake,
         test_donor_and_ngo_portal_views_sync_live,
+        test_fssai_temperature_gate_and_urgency_auto_broadcast,
+        test_large_event_multi_ngo_batch_splitting,
+        test_daily_load_cap_and_cold_start_fairness,
+        test_kannada_and_kanglish_intake_parser,
+        test_doorstep_delivery_photo_validation_and_persistence,
+        test_self_service_signup_queue_and_admin_approval,
+        test_leaderboards_sanitized_csv_and_xss_safe_fssai_certificate,
     ]
     for fn in tests:
         fn()
