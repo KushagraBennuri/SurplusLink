@@ -25,6 +25,7 @@ from db import (
     build_audit_csv,
     build_fssai_handover_certificate_html,
     build_whatsapp_dispatch_url,
+    compute_exposure_sample_weights,
     compute_mysuru_distance_km,
     compute_ucb_exploration_bonus,
     create_and_dispatch_surplus,
@@ -57,6 +58,7 @@ from db import (
     get_ngo_portal_data,
     get_ngo_stats,
     get_ngos,
+    get_offer_history,
     get_pending_signups,
     get_volunteer_driver_statuses,
     get_weekday_surplus_average,
@@ -66,6 +68,7 @@ from db import (
     normalize_allergens,
     opt_in_open_pickup_driver,
     plan_multi_ngo_split,
+    prepare_debias_feature_row,
     rank_drivers_for_listing,
     rank_ngos_for_listing,
     register_pending_account,
@@ -2307,6 +2310,110 @@ def test_allergen_schema_migration_and_web_bridge() -> None:
             web_bridge.DEFAULT_DB_PATH = old_default
 
 
+def test_seeded_driver_offers_and_debiasing_features() -> None:
+    """Verify seeded driver offer history, debiased context features, exposure weights, and 0..23h handling."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "debias.db"
+        summary = seed_database(db_path, reset=True)
+        assert summary["driver_offers"] >= 20
+
+        # All 4 volunteer drivers start unbusy with 0 meals in the last 24h, yet have historical training data
+        drv_stats = get_driver_stats(db_path=db_path)
+        assert len(drv_stats) == 4
+        for drv in drv_stats:
+            assert not bool(drv["is_busy"])
+            assert int(drv["daily_load_meals"]) == 0
+            assert int(drv["total_decided"]) >= 2
+
+        drv_hist = get_driver_offer_history(db_path=db_path)
+        assert len(drv_hist) >= 20
+        statuses = {row["offer_status"] for row in drv_hist}
+        assert "accepted" in statuses
+        assert any(s in statuses for s in ("declined", "ignored"))
+        for row in drv_hist:
+            assert 0.0 < float(row["capacity_utilization"]) <= 1.5
+            assert row["has_vehicle"] == 1
+            assert row["is_veg"] in (0, 1)
+            assert row["is_broadcast"] in (0, 1)
+            assert int(row["escalated_rank"]) >= 1
+
+        ngo_hist = get_offer_history(db_path=db_path)
+        assert len(ngo_hist) >= 100
+        for row in ngo_hist:
+            assert 0.0 < float(row["capacity_utilization"]) <= 1.5
+            assert row["has_vehicle"] in (0, 1)
+            assert row["is_veg"] in (0, 1)
+            assert row["is_broadcast"] in (0, 1)
+            assert int(row["escalated_rank"]) >= 1
+
+        # Exposure sample weighting stays bounded and down-weights over-exposed entities while up-weighting broadcast stages
+        synthetic = (
+            [{"ngo_name": "Heavy", "accepted": 1, "is_broadcast": 0, "escalated_rank": 1} for _ in range(16)]
+            + [{"ngo_name": "Light", "accepted": 1, "is_broadcast": 0, "escalated_rank": 1} for _ in range(4)]
+            + [{"ngo_name": "Heavy", "accepted": 0, "is_broadcast": 1, "escalated_rank": 3} for _ in range(4)]
+            + [{"ngo_name": "Light", "accepted": 0, "is_broadcast": 0, "escalated_rank": 1} for _ in range(4)]
+        )
+        weights = compute_exposure_sample_weights(synthetic, entity_col="ngo_name")
+        assert len(weights) == len(synthetic)
+        assert all(0.45 <= w <= 2.4 for w in weights)
+        heavy_primary_w = weights[0]
+        light_primary_w = weights[16]
+        assert light_primary_w > heavy_primary_w
+        heavy_bcast_neg_w = weights[20]
+        heavy_nonbcast_same_count_neg = compute_exposure_sample_weights(
+            [
+                {"ngo_name": "A", "accepted": 0, "is_broadcast": 0, "escalated_rank": 1},
+                {"ngo_name": "A", "accepted": 0, "is_broadcast": 1, "escalated_rank": 3},
+                {"ngo_name": "B", "accepted": 1, "is_broadcast": 0, "escalated_rank": 1},
+                {"ngo_name": "B", "accepted": 1, "is_broadcast": 0, "escalated_rank": 1},
+            ],
+            entity_col="ngo_name",
+        )
+        assert heavy_nonbcast_same_count_neg[1] > heavy_nonbcast_same_count_neg[0]
+        assert heavy_bcast_neg_w > 0
+
+        # Morning hours (< 12) must not be clamped up to 12, and counterfactual inference forces is_broadcast = 0
+        train_feat = prepare_debias_feature_row(
+            {
+                "ngo_name": "Karuna Night Shelter",
+                "distance_km": 3.4,
+                "hour_of_day": 8,
+                "weekday": "Tuesday",
+                "quantity": 60,
+                "capacity": 80,
+                "has_vehicle": False,
+                "is_veg": True,
+                "is_broadcast": 1,
+                "escalated_rank": 3,
+            },
+            entity_col="ngo_name",
+            neutral_inference=False,
+        )
+        assert train_feat["hour_of_day"] == 8
+        assert train_feat["capacity_utilization"] == 0.75
+        assert train_feat["has_vehicle"] == 0
+        assert train_feat["is_broadcast"] == 1
+
+        infer_feat = prepare_debias_feature_row(
+            {
+                "ngo_name": "Karuna Night Shelter",
+                "distance_km": 3.4,
+                "hour_of_day": 8,
+                "weekday": "Tuesday",
+                "quantity": 60,
+                "capacity": 80,
+                "has_vehicle": False,
+                "is_veg": True,
+                "is_broadcast": 1,
+                "escalated_rank": 3,
+            },
+            entity_col="ngo_name",
+            neutral_inference=True,
+        )
+        assert infer_feat["hour_of_day"] == 8
+        assert infer_feat["is_broadcast"] == 0
+
+
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
@@ -2348,6 +2455,7 @@ if __name__ == "__main__":
         test_openrouter_model_switching_on_timeout_and_errors,
         test_allergen_detection_propagation_and_exports,
         test_allergen_schema_migration_and_web_bridge,
+        test_seeded_driver_offers_and_debiasing_features,
     ]
     for fn in tests:
         fn()

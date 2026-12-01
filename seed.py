@@ -328,6 +328,7 @@ def seed_database(
 
     listings_count = 0
     offers_count = 0
+    driver_offers_count = 0
     zero_surplus_count = 0
 
     with get_connection(target) as conn:
@@ -479,13 +480,101 @@ def seed_database(
                                 offer_time.isoformat(timespec="seconds"),
                             ),
                         )
+                        deliv_time = (offer_time + timedelta(minutes=reply_min + 18.0)).isoformat(timespec="seconds")
                         if profile["has_vehicle"]:
                             driver_label = "NGO Own Vehicle"
+                            # Also seed occasional volunteer transport backup trails (>48h old) so Driver LR trains live
+                            seed_driver_trail = (offset < max(1, days - 2)) and (rng.random() < 0.25)
                         else:
+                            driver_label = f"{VOLUNTEER_DRIVERS[-1]['name']} — {VOLUNTEER_DRIVERS[-1]['vehicle']} ({VOLUNTEER_DRIVERS[-1]['area']})"
+                            seed_driver_trail = offset < max(1, days - 2)
+
+                        if seed_driver_trail:
+                            fit_drivers = [v for v in VOLUNTEER_DRIVERS if v["capacity_meals"] >= base_qty]
+                            if not fit_drivers:
+                                fit_drivers = list(VOLUNTEER_DRIVERS)
+                            fit_with_dist = []
+                            for v in fit_drivers:
+                                v_lat, v_lng = resolve_mysuru_coords(v["area"])
+                                v_dist = compute_mysuru_distance_km(d_lat, d_lng, v_lat, v_lng)
+                                fit_with_dist.append((v, v_dist))
+                            fit_with_dist.sort(key=lambda item: item[1])
+                            if rng.random() < 0.45 and len(fit_with_dist) > 1:
+                                shift_d = rng.randint(1, len(fit_with_dist) - 1)
+                                fit_with_dist = fit_with_dist[shift_d:] + fit_with_dist[:shift_d]
+
+                            drv_offer_dt = offer_time + timedelta(minutes=reply_min + 1.0)
+                            drv_assigned = False
+                            for d_rank, (drv_v, v_dist) in enumerate(fit_with_dist, start=1):
+                                cap_util = min(1.0, base_qty / max(1.0, float(drv_v["capacity_meals"])))
+                                drv_prob = max(
+                                    0.32,
+                                    min(
+                                        0.92,
+                                        0.84 - 0.03 * v_dist - (0.12 if hour >= 22 else 0.0) - (0.12 if cap_util > 0.85 else 0.0),
+                                    ),
+                                )
+                                drv_bcast = 1 if d_rank >= 3 else 0
+                                drv_acc = rng.random() < drv_prob
+                                # Ensure Karuna (non-vehicle NGO) finishes with an accepted volunteer driver on fallback
+                                if (not profile["has_vehicle"]) and (d_rank == len(fit_with_dist)) and not drv_assigned:
+                                    drv_acc = True
+                                if drv_acc:
+                                    d_reply = round(rng.uniform(2.5, 9.0), 1)
+                                    conn.execute(
+                                        """
+                                        INSERT INTO driver_offers (
+                                            listing_id, driver_username, driver_name, status, reply_minutes,
+                                            escalated_rank, is_broadcast, distance_km, exploration_bonus, tie_break_reason, created_at
+                                        )
+                                        VALUES (?, ?, ?, 'accepted', ?, ?, ?, ?, 0.0, NULL, ?)
+                                        """,
+                                        (
+                                            listing_id,
+                                            drv_v["username"],
+                                            drv_v["name"],
+                                            d_reply,
+                                            d_rank,
+                                            drv_bcast,
+                                            round(float(v_dist), 2),
+                                            drv_offer_dt.isoformat(timespec="seconds"),
+                                        ),
+                                    )
+                                    driver_offers_count += 1
+                                    driver_label = f"{drv_v['name']} — {drv_v['vehicle']} ({drv_v['area']})"
+                                    deliv_time = (drv_offer_dt + timedelta(minutes=d_reply + 16.0)).isoformat(timespec="seconds")
+                                    drv_assigned = True
+                                    break
+                                else:
+                                    d_outcome = "declined" if rng.random() < 0.65 else "ignored"
+                                    d_reply = round(rng.uniform(3.0, 8.0), 1) if d_outcome == "declined" else 15.0
+                                    conn.execute(
+                                        """
+                                        INSERT INTO driver_offers (
+                                            listing_id, driver_username, driver_name, status, reply_minutes,
+                                            escalated_rank, is_broadcast, distance_km, exploration_bonus, tie_break_reason, created_at
+                                        )
+                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, NULL, ?)
+                                        """,
+                                        (
+                                            listing_id,
+                                            drv_v["username"],
+                                            drv_v["name"],
+                                            d_outcome,
+                                            d_reply,
+                                            d_rank,
+                                            drv_bcast,
+                                            round(float(v_dist), 2),
+                                            drv_offer_dt.isoformat(timespec="seconds"),
+                                        ),
+                                    )
+                                    driver_offers_count += 1
+                                    drv_offer_dt += timedelta(minutes=15 if d_outcome == "ignored" else 4)
+                        elif not profile["has_vehicle"]:
                             fit_drivers = [v for v in VOLUNTEER_DRIVERS if v["capacity_meals"] >= base_qty]
                             chosen_v = rng.choice(fit_drivers or VOLUNTEER_DRIVERS)
                             driver_label = f"{chosen_v['name']} — {chosen_v['vehicle']} ({chosen_v['area']})"
-                        deliv_time = (offer_time + timedelta(minutes=reply_min + 18.0)).isoformat(timespec="seconds")
+
                         conn.execute(
                             "UPDATE listings SET status = 'delivered', assigned_driver = ?, broadcast_mode = ?, delivered_at = ? WHERE id = ?",
                             (driver_label, is_bcast, deliv_time, listing_id),
@@ -532,6 +621,7 @@ def seed_database(
         "listings": listings_count,
         "zero_surplus_days": zero_surplus_count,
         "offers": offers_count,
+        "driver_offers": driver_offers_count,
     }
 
 

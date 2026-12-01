@@ -2736,6 +2736,15 @@ def get_offer_history(db_path: str | Path | None = None) -> list[dict[str, Any]]
             item["distance_km"] = compute_mysuru_distance_km(
                 item["donor_lat"], item["donor_lng"], item["ngo_lat"], item["ngo_lng"]
             )
+        qty = max(1, int(item.get("quantity") or 1))
+        cap = max(1, int(item.get("capacity") or 100))
+        item["quantity"] = qty
+        item["capacity"] = cap
+        item["capacity_utilization"] = round(min(1.5, float(qty) / float(cap)), 4)
+        item["has_vehicle"] = 1 if item.get("has_vehicle") else 0
+        item["is_veg"] = 1 if item.get("is_veg", True) else 0
+        item["escalated_rank"] = max(1, int(item.get("escalated_rank") or 1))
+        item["is_broadcast"] = 1 if item.get("is_broadcast") else 0
         results.append(item)
     return results
 
@@ -4040,11 +4049,105 @@ def get_driver_offer_history(db_path: str | Path | None = None) -> list[dict[str
             item["distance_km"] = compute_mysuru_distance_km(
                 item["donor_lat"], item["donor_lng"], drv_lat, drv_lng
             )
+        qty = max(1, int(item.get("quantity") or 1))
+        cap_meals = max(1, int(cap_by_user.get(uname, 80)))
         item["hour_of_day"] = cooked_dt.hour
         item["accepted"] = 1 if item["offer_status"] == "accepted" else 0
-        item["capacity_meals"] = cap_by_user.get(uname, 80)
+        item["quantity"] = qty
+        item["capacity_meals"] = cap_meals
+        item["capacity_utilization"] = round(min(1.5, float(qty) / float(cap_meals)), 4)
+        item["has_vehicle"] = 1
+        item["is_veg"] = 1 if item.get("is_veg", True) else 0
+        item["escalated_rank"] = max(1, int(item.get("escalated_rank") or 1))
+        item["is_broadcast"] = 1 if item.get("is_broadcast") else 0
         results.append(item)
     return results
+
+
+def prepare_debias_feature_row(
+    row: dict[str, Any],
+    entity_col: str,
+    neutral_inference: bool = False,
+) -> dict[str, Any]:
+    """Normalize contextual and counterfactual features for unbiased Logistic Regression training/inference."""
+    qty = max(1, int(row.get("quantity") or 40))
+    raw_cap = row.get("capacity") if entity_col == "ngo_name" else row.get("capacity_meals")
+    if raw_cap is None:
+        raw_cap = row.get("capacity") or row.get("capacity_meals") or 100
+    cap = max(1.0, float(raw_cap))
+    if row.get("capacity_utilization") is not None:
+        cap_util = round(min(1.5, max(0.0, float(row["capacity_utilization"]))), 4)
+    else:
+        cap_util = round(min(1.5, float(qty) / cap), 4)
+
+    raw_hour = row.get("hour_of_day")
+    clamped_hour = max(0, min(23, int(12 if raw_hour is None else raw_hour)))
+    weekday = str(row.get("weekday") or "Monday")
+    if weekday not in WEEKDAYS:
+        weekday = "Monday"
+
+    default_vehicle = 1 if entity_col == "driver_name" else 0
+    has_vehicle = 1 if (row.get("has_vehicle") if row.get("has_vehicle") is not None else default_vehicle) else 0
+    is_veg = 1 if row.get("is_veg", True) else 0
+    if neutral_inference:
+        is_broadcast = 0
+    else:
+        is_broadcast = 1 if (row.get("is_broadcast") or int(row.get("escalated_rank") or 1) >= 2) else 0
+
+    return {
+        entity_col: str(row.get(entity_col) or ""),
+        "weekday": weekday,
+        "distance_km": round(max(0.0, float(row.get("distance_km") if row.get("distance_km") is not None else 4.0)), 4),
+        "hour_of_day": clamped_hour,
+        "quantity": qty,
+        "capacity_utilization": cap_util,
+        "has_vehicle": has_vehicle,
+        "is_veg": is_veg,
+        "is_broadcast": is_broadcast,
+    }
+
+
+def compute_exposure_sample_weights(
+    records: list[dict[str, Any]],
+    entity_col: str,
+    min_weight: float = 0.45,
+    max_weight: float = 2.4,
+) -> list[float]:
+    """Compute bounded inverse-exposure + escalation-stage + smoothed class sample weights."""
+    if not records:
+        return []
+
+    entity_counts: dict[str, int] = {}
+    pos_count = 0
+    for row in records:
+        key = str(row.get(entity_col) or "")
+        entity_counts[key] = entity_counts.get(key, 0) + 1
+        if int(row.get("accepted") or 0) == 1:
+            pos_count += 1
+
+    total = len(records)
+    neg_count = max(1, total - pos_count)
+    mean_entity_count = float(total) / float(max(1, len(entity_counts)))
+    pos_factor = min(1.8, max(0.65, (float(total) / (2.0 * float(max(1, pos_count)))) ** 0.5))
+    neg_factor = min(1.8, max(0.65, (float(total) / (2.0 * float(neg_count))) ** 0.5))
+
+    raw_weights: list[float] = []
+    for row in records:
+        key = str(row.get(entity_col) or "")
+        ent_freq = max(1, entity_counts[key])
+        exposure_w = (mean_entity_count / float(ent_freq)) ** 0.5
+        stage_w = 1.25 if (row.get("is_broadcast") or int(row.get("escalated_rank") or 1) >= 2) else 1.0
+        class_w = pos_factor if int(row.get("accepted") or 0) == 1 else neg_factor
+        raw_weights.append(exposure_w * stage_w * class_w)
+
+    mean_raw = sum(raw_weights) / float(len(raw_weights))
+    if mean_raw <= 0:
+        return [1.0 for _ in records]
+
+    return [
+        round(min(max_weight, max(min_weight, w / mean_raw)), 6)
+        for w in raw_weights
+    ]
 
 
 def get_driver_stats(

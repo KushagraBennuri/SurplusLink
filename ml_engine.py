@@ -1,6 +1,7 @@
 """ML acceptance classifier (scikit-learn Logistic Regression) and fair, transparent NGO ranking engine.
 
 Incorporates:
+- Exposure-weighted, L2-tuned Logistic Regression with counterfactual baseline inference
 - Dynamic Donor <-> Mysuru NGO road distances (Haversine x 1.25)
 - Veg-Only NGO dietary policy filtering
 - 24-hour NGO Daily Load Cap & saturation penalty (prevents overloading one partner)
@@ -16,75 +17,40 @@ from typing import Any
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, log_loss
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from db import (
-    WEEKDAYS,
     apply_deterministic_tie_breaker,
     compute_composite_match_score,
+    compute_exposure_sample_weights,
     compute_mysuru_distance_km,
     get_cold_start_alpha,
     get_driver_offer_history,
     get_driver_stats,
     get_ngo_stats,
     get_offer_history,
+    prepare_debias_feature_row,
 )
 
-FEATURE_COLUMNS = ["ngo_name", "distance_km", "hour_of_day", "weekday", "quantity"]
-DRIVER_FEATURE_COLUMNS = ["driver_name", "distance_km", "hour_of_day", "weekday", "quantity"]
+CONTEXT_NUMERIC_COLUMNS = [
+    "distance_km",
+    "hour_of_day",
+    "quantity",
+    "capacity_utilization",
+    "has_vehicle",
+    "is_veg",
+    "is_broadcast",
+]
+FEATURE_COLUMNS = ["ngo_name", "weekday", *CONTEXT_NUMERIC_COLUMNS]
+DRIVER_FEATURE_COLUMNS = ["driver_name", "weekday", *CONTEXT_NUMERIC_COLUMNS]
+L2_CANDIDATE_CS = (0.15, 0.25, 0.35, 0.6)
 
 
-def _train_binary_acceptance_pipeline(
-    decided: list[dict[str, Any]],
-    entity_col: str,
-    test_size: float = 0.25,
-    random_state: int = 42,
-    trained_note: str = "Logistic Regression trained on historical acceptance.",
-) -> dict[str, Any]:
-    """Shared Logistic Regression pipeline builder for NGO and Volunteer Driver offer acceptance."""
-    if len(decided) < 12:
-        return {
-            "trained": False,
-            "model": None,
-            "entity_col": entity_col,
-            "train_accuracy": None,
-            "test_accuracy": None,
-            "train_size": len(decided),
-            "test_size": 0,
-            "total_offers": len(decided),
-            "note": "Insufficient decided offers for train/test split; using smoothed empirical fallback.",
-        }
-
-    feature_cols = [entity_col, "distance_km", "hour_of_day", "weekday", "quantity"]
-    df = pd.DataFrame(decided)
-    X = df[feature_cols]
-    y = df["accepted"].astype(int)
-    if y.nunique() < 2:
-        return {
-            "trained": False,
-            "model": None,
-            "entity_col": entity_col,
-            "train_accuracy": None,
-            "test_accuracy": None,
-            "train_size": len(decided),
-            "test_size": 0,
-            "total_offers": len(decided),
-            "note": "Single-class offer history so far; using smoothed empirical fallback.",
-        }
-
-    stratify_target = y if y.nunique() > 1 and y.value_counts().min() >= 2 else None
-    X_train, X_test, y_train, y_test = train_test_split(
-        X,
-        y,
-        test_size=test_size,
-        random_state=random_state,
-        stratify=stratify_target,
-    )
-
-    preprocessor = ColumnTransformer(
+def _build_acceptance_preprocessor(entity_col: str) -> ColumnTransformer:
+    return ColumnTransformer(
         transformers=[
             (
                 "cat",
@@ -94,18 +60,145 @@ def _train_binary_acceptance_pipeline(
             (
                 "num",
                 StandardScaler(),
-                ["distance_km", "hour_of_day", "quantity"],
+                CONTEXT_NUMERIC_COLUMNS,
             ),
         ]
     )
 
+
+def _select_best_l2_c(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    w_train: pd.Series,
+    entity_col: str,
+    candidate_cs: tuple[float, ...] = L2_CANDIDATE_CS,
+    random_state: int = 42,
+) -> float:
+    """Tune L2 regularization strength C via stratified cross-validated log-loss."""
+    class_counts = y_train.value_counts()
+    min_class_count = int(class_counts.min()) if len(class_counts) >= 2 else 0
+    if min_class_count < 2 or len(X_train) < 12:
+        return 0.25
+
+    n_splits = min(4, min_class_count)
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    best_c = 0.25
+    best_loss = float("inf")
+
+    for c_val in candidate_cs:
+        fold_losses: list[float] = []
+        for tr_idx, va_idx in skf.split(X_train, y_train):
+            y_tr = y_train.iloc[tr_idx]
+            y_va = y_train.iloc[va_idx]
+            if y_tr.nunique() < 2:
+                continue
+            fold_pipe = Pipeline(
+                steps=[
+                    ("prep", _build_acceptance_preprocessor(entity_col)),
+                    ("clf", LogisticRegression(C=float(c_val), max_iter=1000, random_state=random_state)),
+                ]
+            )
+            fold_pipe.fit(
+                X_train.iloc[tr_idx],
+                y_tr,
+                clf__sample_weight=w_train.iloc[tr_idx].to_numpy(),
+            )
+            probs = fold_pipe.predict_proba(X_train.iloc[va_idx])
+            fold_losses.append(
+                float(
+                    log_loss(
+                        y_va,
+                        probs,
+                        sample_weight=w_train.iloc[va_idx].to_numpy(),
+                        labels=[0, 1],
+                    )
+                )
+            )
+        if fold_losses:
+            mean_loss = sum(fold_losses) / float(len(fold_losses))
+            if mean_loss < best_loss - 1e-6:
+                best_loss = mean_loss
+                best_c = float(c_val)
+
+    return best_c
+
+
+def _train_binary_acceptance_pipeline(
+    decided: list[dict[str, Any]],
+    entity_col: str,
+    test_size: float = 0.25,
+    random_state: int = 42,
+    trained_note: str = "Debiased Logistic Regression trained with exposure weighting and L2 tuning.",
+) -> dict[str, Any]:
+    """Shared debiased Logistic Regression pipeline builder for NGO and Volunteer Driver acceptance."""
+    feature_cols = [entity_col, "weekday", *CONTEXT_NUMERIC_COLUMNS]
+    if len(decided) < 12:
+        return {
+            "trained": False,
+            "model": None,
+            "entity_col": entity_col,
+            "features": feature_cols,
+            "best_c": None,
+            "bias_mitigation": "exposure_weighted_l2_counterfactual",
+            "train_accuracy": None,
+            "test_accuracy": None,
+            "train_size": len(decided),
+            "test_size": 0,
+            "total_offers": len(decided),
+            "note": "Insufficient decided offers for train/test split; using smoothed empirical fallback.",
+        }
+
+    prepared_rows = [
+        prepare_debias_feature_row(row, entity_col=entity_col, neutral_inference=False)
+        for row in decided
+    ]
+    sample_weights = compute_exposure_sample_weights(decided, entity_col=entity_col)
+
+    X = pd.DataFrame(prepared_rows)[feature_cols]
+    y = pd.Series([1 if int(row.get("accepted") or 0) == 1 else 0 for row in decided], dtype=int)
+    w = pd.Series(sample_weights, dtype=float)
+
+    if y.nunique() < 2:
+        return {
+            "trained": False,
+            "model": None,
+            "entity_col": entity_col,
+            "features": feature_cols,
+            "best_c": None,
+            "bias_mitigation": "exposure_weighted_l2_counterfactual",
+            "train_accuracy": None,
+            "test_accuracy": None,
+            "train_size": len(decided),
+            "test_size": 0,
+            "total_offers": len(decided),
+            "note": "Single-class offer history so far; using smoothed empirical fallback.",
+        }
+
+    stratify_target = y if y.nunique() > 1 and y.value_counts().min() >= 2 else None
+    X_train, X_test, y_train, y_test, w_train, _w_test = train_test_split(
+        X,
+        y,
+        w,
+        test_size=test_size,
+        random_state=random_state,
+        stratify=stratify_target,
+    )
+
+    best_c = _select_best_l2_c(
+        X_train=X_train,
+        y_train=y_train,
+        w_train=w_train,
+        entity_col=entity_col,
+        random_state=random_state,
+    )
+
     pipeline = Pipeline(
         steps=[
-            ("prep", preprocessor),
-            ("clf", LogisticRegression(max_iter=1000, random_state=random_state)),
+            ("prep", _build_acceptance_preprocessor(entity_col)),
+            ("clf", LogisticRegression(C=best_c, max_iter=1000, random_state=random_state)),
         ]
     )
-    pipeline.fit(X_train, y_train)
+    pipeline.fit(X_train, y_train, clf__sample_weight=w_train.to_numpy())
 
     train_acc = float(accuracy_score(y_train, pipeline.predict(X_train)))
     test_acc = float(accuracy_score(y_test, pipeline.predict(X_test)))
@@ -114,11 +207,14 @@ def _train_binary_acceptance_pipeline(
         "trained": True,
         "model": pipeline,
         "entity_col": entity_col,
+        "features": feature_cols,
+        "best_c": best_c,
+        "bias_mitigation": "exposure_weighted_l2_counterfactual",
         "train_accuracy": round(train_acc, 4),
         "test_accuracy": round(test_acc, 4),
         "train_size": int(len(X_train)),
         "test_size": int(len(X_test)),
-        "total_offers": int(len(df)),
+        "total_offers": int(len(X)),
         "acceptance_base_rate": round(float(y.mean()), 4),
         "note": trained_note,
     }
@@ -129,7 +225,7 @@ def train_acceptance_model(
     test_size: float = 0.25,
     random_state: int = 42,
 ) -> dict[str, Any]:
-    """Train a Logistic Regression classifier on historical NGO offer responses."""
+    """Train an exposure-weighted, L2-tuned Logistic Regression classifier on NGO offer responses."""
     history = get_offer_history(db_path=db_path)
     decided = [
         row
@@ -141,7 +237,10 @@ def train_acceptance_model(
         entity_col="ngo_name",
         test_size=test_size,
         random_state=random_state,
-        trained_note="Logistic Regression trained on NGO, dynamic Mysuru distance, time of day, weekday, and quantity.",
+        trained_note=(
+            "Exposure-weighted, L2-tuned Logistic Regression trained on NGO, dynamic Mysuru distance, "
+            "capacity utilization, transport/dietary context, escalation stage, hour, weekday, and quantity."
+        ),
     )
 
 
@@ -150,7 +249,7 @@ def train_driver_acceptance_model(
     test_size: float = 0.25,
     random_state: int = 42,
 ) -> dict[str, Any]:
-    """Train a Logistic Regression classifier on historical Volunteer Driver offer responses."""
+    """Train an exposure-weighted, L2-tuned Logistic Regression classifier on Volunteer Driver responses."""
     history = get_driver_offer_history(db_path=db_path)
     decided = [
         row
@@ -162,7 +261,10 @@ def train_driver_acceptance_model(
         entity_col="driver_name",
         test_size=test_size,
         random_state=random_state,
-        trained_note="Logistic Regression trained on volunteer driver, pickup distance, time of day, weekday, and batch size.",
+        trained_note=(
+            "Exposure-weighted, L2-tuned Logistic Regression trained on volunteer driver, pickup distance, "
+            "capacity utilization, escalation stage, time of day, weekday, and batch size."
+        ),
     )
 
 
@@ -175,23 +277,36 @@ def _predict_entity_acceptance_probability(
     weekday: str,
     quantity: int,
     fallback_rate: float = 0.5,
+    capacity: int | None = None,
+    capacity_utilization: float | None = None,
+    has_vehicle: bool | int | None = None,
+    is_veg: bool = True,
 ) -> float:
     model = model_bundle.get("model") if model_bundle else None
     if model is None:
         return float(fallback_rate)
 
-    clamped_hour = max(12, min(23, int(hour_of_day)))
-    sample = pd.DataFrame(
-        [
-            {
-                entity_col: entity_name,
-                "distance_km": float(distance_km),
-                "hour_of_day": clamped_hour,
-                "weekday": weekday if weekday in WEEKDAYS else "Monday",
-                "quantity": int(quantity),
-            }
-        ]
-    )
+    row_input: dict[str, Any] = {
+        entity_col: entity_name,
+        "distance_km": float(distance_km),
+        "hour_of_day": int(hour_of_day),
+        "weekday": weekday,
+        "quantity": int(quantity),
+        "is_veg": 1 if is_veg else 0,
+    }
+    if capacity is not None:
+        if entity_col == "driver_name":
+            row_input["capacity_meals"] = int(capacity)
+        else:
+            row_input["capacity"] = int(capacity)
+    if capacity_utilization is not None:
+        row_input["capacity_utilization"] = float(capacity_utilization)
+    if has_vehicle is not None:
+        row_input["has_vehicle"] = 1 if has_vehicle else 0
+
+    feature_cols = model_bundle.get("features") or [entity_col, "weekday", *CONTEXT_NUMERIC_COLUMNS]
+    prepared = prepare_debias_feature_row(row_input, entity_col=entity_col, neutral_inference=True)
+    sample = pd.DataFrame([prepared])[feature_cols]
     prob = float(model.predict_proba(sample)[0][1])
     return max(0.01, min(0.99, prob))
 
@@ -204,8 +319,11 @@ def predict_acceptance_probability(
     weekday: str,
     quantity: int,
     fallback_rate: float = 0.5,
+    capacity: int | None = None,
+    has_vehicle: bool | int | None = None,
+    is_veg: bool = True,
 ) -> float:
-    """Predict acceptance probability [0.01, 0.99] for an NGO on a specific listing."""
+    """Predict counterfactual acceptance probability [0.01, 0.99] for an NGO on a specific listing."""
     return _predict_entity_acceptance_probability(
         model_bundle=model_bundle,
         entity_col="ngo_name",
@@ -215,6 +333,9 @@ def predict_acceptance_probability(
         weekday=weekday,
         quantity=quantity,
         fallback_rate=fallback_rate,
+        capacity=capacity,
+        has_vehicle=has_vehicle,
+        is_veg=is_veg,
     )
 
 
@@ -295,6 +416,9 @@ def rank_ngos_with_ml(
             weekday=resolved_weekday,
             quantity=quantity,
             fallback_rate=ngo["smoothed_acceptance_rate"],
+            capacity=int(ngo["capacity"]),
+            has_vehicle=bool(ngo.get("has_vehicle")),
+            is_veg=bool(is_veg),
         )
         blended_acceptance = 0.70 * ml_prob + 0.30 * float(ngo["smoothed_acceptance_rate"])
 
@@ -384,6 +508,8 @@ def rank_ngos_with_ml(
             "train_accuracy": bundle.get("train_accuracy"),
             "test_accuracy": bundle.get("test_accuracy"),
             "total_offers": bundle.get("total_offers", 0),
+            "best_c": bundle.get("best_c"),
+            "bias_mitigation": bundle.get("bias_mitigation"),
         },
     }
 
@@ -468,6 +594,7 @@ def rank_drivers_with_ml(
     exclude_listing_id: int | None = None,
     perishability_type: str = "perishable",
     cold_start_alpha: float | None = None,
+    is_veg: bool = True,
     model_bundle: dict[str, Any] | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -519,6 +646,9 @@ def rank_drivers_with_ml(
             weekday=resolved_weekday,
             quantity=int(quantity),
             fallback_rate=drv["smoothed_acceptance_rate"],
+            capacity=int(drv["capacity_meals"]),
+            has_vehicle=1,
+            is_veg=bool(is_veg),
         )
         blended_acceptance = 0.70 * ml_prob + 0.30 * float(drv["smoothed_acceptance_rate"])
 
@@ -590,6 +720,8 @@ def rank_drivers_with_ml(
             "train_accuracy": bundle.get("train_accuracy"),
             "test_accuracy": bundle.get("test_accuracy"),
             "total_offers": bundle.get("total_offers", 0),
+            "best_c": bundle.get("best_c"),
+            "bias_mitigation": bundle.get("bias_mitigation"),
         },
     }
 
