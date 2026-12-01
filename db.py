@@ -30,6 +30,8 @@ CO2E_KG_PER_KG_FOOD = 2.5
 
 # Priority escalation rounds before automatic Broadcast-to-All (Slides 3 & 5: "next NGO, then all")
 PRIORITY_ROUNDS_BEFORE_BROADCAST = 2
+DRIVER_PRIORITY_ROUNDS_BEFORE_BROADCAST = 2
+DRIVER_OFFER_TIMEOUT_MINUTES = 15
 
 # Default pickup collection time limit once an NGO claims a batch (capped at safe_until)
 PICKUP_WINDOW_MINUTES = 30
@@ -275,7 +277,7 @@ class _PostgresConnectionAdapter:
     def execute(self, sql: str, params: Any = None) -> _PostgresCursorAdapter:
         pg_sql = translate_sql_to_postgres(sql).strip()
         is_insert_returning = (
-            bool(re.match(r"^INSERT\s+INTO\s+(users|ngos|listings|offers)\b", pg_sql, flags=re.IGNORECASE))
+            bool(re.match(r"^INSERT\s+INTO\s+(users|ngos|listings|offers|driver_offers)\b", pg_sql, flags=re.IGNORECASE))
             and "ON CONFLICT" not in pg_sql.upper()
             and "RETURNING" not in pg_sql.upper()
         )
@@ -464,7 +466,7 @@ def _slugify_username(name: str, suffix: str = "ngo") -> str:
 
 
 def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
-    """Create core tables (PostgreSQL or SQLite): users, ngos, listings, offers, and system_settings."""
+    """Create core tables (PostgreSQL or SQLite): users, ngos, listings, offers, driver_offers, sessions, and system_settings."""
     target = _resolve_db_path(db_path)
     if get_database_engine_info(db_path)["engine"] == "sqlite":
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -473,6 +475,8 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
         if reset:
             conn.executescript(
                 """
+                DROP TABLE IF EXISTS driver_offers;
+                DROP TABLE IF EXISTS sessions;
                 DROP TABLE IF EXISTS offers;
                 DROP TABLE IF EXISTS listings;
                 DROP TABLE IF EXISTS ngos;
@@ -505,6 +509,14 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 vehicle_capacity INTEGER,
                 veg_only_pref INTEGER NOT NULL DEFAULT 0 CHECK (veg_only_pref IN (0, 1)),
                 contact_phone TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'donor', 'ngo', 'driver')),
+                expires_at TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
 
@@ -592,11 +604,40 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS driver_offers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
+                driver_username TEXT NOT NULL,
+                driver_name TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (
+                    status IN (
+                        'pending',
+                        'accepted',
+                        'declined',
+                        'ignored',
+                        'driver_released',
+                        'expired',
+                        'cancelled'
+                    )
+                ),
+                reply_minutes REAL,
+                escalated_rank INTEGER NOT NULL DEFAULT 1 CHECK (escalated_rank >= 1),
+                is_broadcast INTEGER NOT NULL DEFAULT 0 CHECK (is_broadcast IN (0, 1)),
+                distance_km REAL,
+                exploration_bonus REAL NOT NULL DEFAULT 0.0,
+                tie_break_reason TEXT,
+                cancel_reason TEXT,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
             CREATE INDEX IF NOT EXISTS idx_users_status ON users(account_status);
+            CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
             CREATE INDEX IF NOT EXISTS idx_listings_weekday_status ON listings(weekday, status);
             CREATE INDEX IF NOT EXISTS idx_offers_listing_id ON offers(listing_id);
             CREATE INDEX IF NOT EXISTS idx_offers_ngo_id ON offers(ngo_id);
+            CREATE INDEX IF NOT EXISTS idx_driver_offers_listing_id ON driver_offers(listing_id);
+            CREATE INDEX IF NOT EXISTS idx_driver_offers_username ON driver_offers(driver_username);
             """
         )
         now_iso = datetime.now().isoformat(timespec="seconds")
@@ -663,47 +704,93 @@ def ensure_schema_current(db_path: str | Path | None = None) -> bool:
                 conn.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'").fetchone()["c"] > 0
                 and conn.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'driver'").fetchone()["c"] > 0
             )
-        return (
-            {"account_status", "applicant_location", "vehicle_type", "vehicle_capacity", "contact_phone"}.issubset(user_cols)
-            and {
-                "registration_id",
-                "documents_note",
-                "verification_status",
-                "latitude",
-                "longitude",
-                "veg_only",
-                "contact_phone",
-                "last_received_at",
-            }.issubset(ngo_cols)
-            and {
-                "perishability_type",
-                "urgency_tier",
-                "ai_suggested_expiry_hours",
-                "expiry_approved",
-                "portion_estimate_min",
-                "portion_estimate_max",
-                "portion_estimate_note",
-                "fssai_confirmed",
-                "storage_mode",
-                "temperature_c",
-                "parent_listing_id",
-                "split_label",
-                "urgency_broadcast",
-                "assigned_driver",
-                "broadcast_mode",
-                "pickup_deadline",
-                "cancel_reason",
-                "latitude",
-                "longitude",
-                "handover_pin",
-                "delivery_photo_b64",
-                "delivery_photo_name",
-                "delivered_at",
-            }.issubset(listing_cols)
-            and {"is_broadcast", "cancel_reason", "exploration_bonus", "tie_break_reason"}.issubset(offer_cols)
-            and has_mysuru
-            and has_users
-        )
+            schema_ok = (
+                {"account_status", "applicant_location", "vehicle_type", "vehicle_capacity", "contact_phone"}.issubset(user_cols)
+                and {
+                    "registration_id",
+                    "documents_note",
+                    "verification_status",
+                    "latitude",
+                    "longitude",
+                    "veg_only",
+                    "contact_phone",
+                    "last_received_at",
+                }.issubset(ngo_cols)
+                and {
+                    "perishability_type",
+                    "urgency_tier",
+                    "ai_suggested_expiry_hours",
+                    "expiry_approved",
+                    "portion_estimate_min",
+                    "portion_estimate_max",
+                    "portion_estimate_note",
+                    "fssai_confirmed",
+                    "storage_mode",
+                    "temperature_c",
+                    "parent_listing_id",
+                    "split_label",
+                    "urgency_broadcast",
+                    "assigned_driver",
+                    "broadcast_mode",
+                    "pickup_deadline",
+                    "cancel_reason",
+                    "latitude",
+                    "longitude",
+                    "handover_pin",
+                    "delivery_photo_b64",
+                    "delivery_photo_name",
+                    "delivered_at",
+                }.issubset(listing_cols)
+                and {"is_broadcast", "cancel_reason", "exploration_bonus", "tie_break_reason"}.issubset(offer_cols)
+                and has_mysuru
+                and has_users
+            )
+            if not schema_ok:
+                return False
+
+            # Non-destructive additive upgrade for existing databases missing driver_offers or sessions
+            if not {"driver_offers", "sessions"}.issubset(tables):
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        token TEXT PRIMARY KEY,
+                        username TEXT NOT NULL,
+                        role TEXT NOT NULL CHECK (role IN ('admin', 'donor', 'ngo', 'driver')),
+                        expires_at TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS driver_offers (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
+                        driver_username TEXT NOT NULL,
+                        driver_name TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (
+                            status IN (
+                                'pending',
+                                'accepted',
+                                'declined',
+                                'ignored',
+                                'driver_released',
+                                'expired',
+                                'cancelled'
+                            )
+                        ),
+                        reply_minutes REAL,
+                        escalated_rank INTEGER NOT NULL DEFAULT 1 CHECK (escalated_rank >= 1),
+                        is_broadcast INTEGER NOT NULL DEFAULT 0 CHECK (is_broadcast IN (0, 1)),
+                        distance_km REAL,
+                        exploration_bonus REAL NOT NULL DEFAULT 0.0,
+                        tie_break_reason TEXT,
+                        cancel_reason TEXT,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+                    CREATE INDEX IF NOT EXISTS idx_driver_offers_listing_id ON driver_offers(listing_id);
+                    CREATE INDEX IF NOT EXISTS idx_driver_offers_username ON driver_offers(driver_username);
+                    """
+                )
+                conn.commit()
+            return True
     except Exception:
         return False
 
@@ -754,6 +841,57 @@ def compute_ucb_exploration_bonus(
     return round(min(0.25, raw_ucb), 4)
 
 
+def compute_composite_match_score(
+    acceptance_prob: float,
+    avg_reply_minutes: float,
+    distance_km: float,
+    decided_offers: int,
+    total_network_offers: int,
+    daily_load_meals: int = 0,
+    daily_cap_meals: int = 200,
+    perishability_type: str = "perishable",
+    extra_bonus: float = 0.0,
+    cold_start_alpha: float = DEFAULT_COLD_START_ALPHA,
+) -> dict[str, float]:
+    """Shared composite reliability/speed/distance/fairness score for NGOs and Volunteer Drivers."""
+    perish = "non_perishable" if str(perishability_type or "").lower() == "non_perishable" else "perishable"
+    cold_start_bonus = compute_ucb_exploration_bonus(
+        decided_offers=int(decided_offers),
+        total_network_offers=max(1, int(total_network_offers)),
+        alpha=float(cold_start_alpha),
+    )
+    cap = int(daily_cap_meals)
+    load_ratio = (int(daily_load_meals) / float(cap)) if cap > 0 else 0.0
+    load_penalty = round(max(0.0, (load_ratio - 0.60) / 0.40) * 0.12, 4) if load_ratio > 0.60 else 0.0
+
+    if perish == "non_perishable":
+        waiting_penalty = (float(avg_reply_minutes) / 15.0) * 0.10
+        distance_penalty = (float(distance_km) / 10.0) * 0.06
+    else:
+        waiting_penalty = (float(avg_reply_minutes) / 15.0) * 0.25
+        distance_penalty = (float(distance_km) / 10.0) * 0.15
+
+    score = float(acceptance_prob) + float(extra_bonus) + cold_start_bonus - waiting_penalty - distance_penalty - load_penalty
+    return {
+        "score": round(score, 4),
+        "cold_start_bonus": cold_start_bonus,
+        "load_penalty": load_penalty,
+        "waiting_penalty": round(waiting_penalty, 4),
+        "distance_penalty": round(distance_penalty, 4),
+    }
+
+
+def _resolve_next_escalation_stage(
+    decided_priority_count: int,
+    priority_rounds: int,
+    was_broadcast: bool = False,
+) -> str:
+    """Shared escalation policy: sequential priority rounds first, then broadcast-to-all remaining."""
+    if was_broadcast or int(decided_priority_count) >= int(priority_rounds):
+        return "broadcast"
+    return "priority"
+
+
 def apply_deterministic_tie_breaker(
     ranked: list[dict[str, Any]],
     threshold: float = TIE_BREAK_SCORE_TOLERANCE,
@@ -762,14 +900,20 @@ def apply_deterministic_tie_breaker(
 
     1. Lowest rolling 24h daily load ratio (daily_load / daily_cap)
     2. Longest wait since last_received_at (never-served wins first, then oldest timestamp)
-    3. Own delivery vehicle (has_vehicle = 1 before 0)
+    3. Own delivery vehicle / active vehicle readiness (has_vehicle = 1 before 0)
     4. Shorter Mysuru road distance (distance_km)
     """
     if not ranked:
         return ranked
 
+    def _entity_id(item: dict[str, Any]) -> int:
+        val = item.get("ngo_id")
+        if val is not None:
+            return int(val)
+        return int(item.get("driver_rank_id") or 0)
+
     # Sort initially by descending raw composite score
-    ordered = sorted(ranked, key=lambda item: (-float(item["score"]), float(item["distance_km"]), int(item["ngo_id"])))
+    ordered = sorted(ranked, key=lambda item: (-float(item["score"]), float(item["distance_km"]), _entity_id(item)))
     for item in ordered:
         item["tie_break_reason"] = None
 
@@ -788,7 +932,7 @@ def apply_deterministic_tie_breaker(
             _last_received_key(n),
             0 if bool(n.get("has_vehicle")) else 1,
             float(n.get("distance_km", 99.0)),
-            int(n.get("ngo_id", 0)),
+            _entity_id(n),
         )
 
     final_list: list[dict[str, Any]] = []
@@ -813,7 +957,7 @@ def apply_deterministic_tie_breaker(
             if w_load < r_load:
                 reason = f"Tie broken (within {threshold:.2f}): lower 24h load ({w_load * 100:.0f}% vs {r_load * 100:.0f}%)"
             elif w_ts < r_ts:
-                reason = f"Tie broken (within {threshold:.2f}): waited longer since last donation"
+                reason = f"Tie broken (within {threshold:.2f}): waited longer since last dispatch"
             elif bool(winner.get("has_vehicle")) and not bool(runner_up.get("has_vehicle")):
                 reason = f"Tie broken (within {threshold:.2f}): operates own pickup vehicle"
             elif float(winner.get("distance_km", 0.0)) < float(runner_up.get("distance_km", 0.0)):
@@ -1022,6 +1166,108 @@ def authenticate_user(
         db_path=db_path,
     )
     return user if status == "ok" else None
+
+
+def _ensure_sessions_table(conn: Any) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            token TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('admin', 'donor', 'ngo', 'driver')),
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+        """
+    )
+
+
+def create_auth_session(
+    username: str,
+    role: str,
+    ttl_hours: int = 24,
+    now: datetime | None = None,
+    db_path: str | Path | None = None,
+) -> str:
+    """Persist an opaque session token so browser refreshes keep the signed-in role safely."""
+    current = now or datetime.now()
+    created_iso = current.isoformat(timespec="seconds")
+    expires_iso = (current + timedelta(hours=max(1, int(ttl_hours)))).isoformat(timespec="seconds")
+    token = secrets.token_urlsafe(24)
+    clean_user = (username or "").strip().lower()
+    if role not in ("admin", "donor", "ngo", "driver") or not clean_user:
+        raise ValueError("Valid username and role are required to create a session.")
+
+    with get_connection(db_path) as conn:
+        _ensure_sessions_table(conn)
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (created_iso,))
+        conn.execute(
+            """
+            INSERT INTO sessions (token, username, role, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (token, clean_user, role, expires_iso, created_iso),
+        )
+        conn.commit()
+    return token
+
+
+def get_auth_session(
+    token: str,
+    now: datetime | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Resolve an opaque session token to an active user dict (or None if missing/expired)."""
+    clean_token = (token or "").strip()
+    if not clean_token:
+        return None
+    current_iso = (now or datetime.now()).isoformat(timespec="seconds")
+    try:
+        with get_connection(db_path) as conn:
+            _ensure_sessions_table(conn)
+            row = conn.execute(
+                """
+                SELECT u.id, u.username, u.role, u.display_name, u.entity_ref, u.applicant_location
+                FROM sessions s
+                JOIN users u ON LOWER(u.username) = LOWER(s.username)
+                WHERE s.token = ?
+                  AND s.role = u.role
+                  AND u.account_status = 'active'
+                  AND s.expires_at > ?
+                LIMIT 1
+                """,
+                (clean_token, current_iso),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": int(row["id"]),
+            "username": str(row["username"]),
+            "role": str(row["role"]),
+            "display_name": str(row["display_name"]),
+            "entity_ref": row["entity_ref"],
+            "applicant_location": row["applicant_location"],
+        }
+    except Exception:
+        return None
+
+
+def delete_auth_session(
+    token: str,
+    db_path: str | Path | None = None,
+) -> None:
+    """Revoke a persistent browser session token on sign-out."""
+    clean_token = (token or "").strip()
+    if not clean_token:
+        return
+    try:
+        with get_connection(db_path) as conn:
+            _ensure_sessions_table(conn)
+            conn.execute("DELETE FROM sessions WHERE token = ?", (clean_token,))
+            conn.commit()
+    except Exception:
+        pass
 
 
 def register_pending_account(
@@ -2474,24 +2720,23 @@ def rank_ngos_for_listing(
         wait_min = float(ngo["avg_reply_minutes"])
         vehicle_bonus = 0.05 if ngo["has_vehicle"] else -0.05
         decided = int(ngo["total_decided"])
-        cold_start_bonus = compute_ucb_exploration_bonus(
-            decided_offers=decided,
-            total_network_offers=total_network_offers,
-            alpha=eff_alpha,
-        )
         daily_cap = int(ngo.get("daily_cap_meals", max(120, int(ngo["capacity"]) * 2)))
         daily_load = int(ngo.get("daily_load_meals", 0))
-        load_ratio = (daily_load / float(daily_cap)) if daily_cap > 0 else 0.0
-        load_penalty = round(max(0.0, (load_ratio - 0.60) / 0.40) * 0.12, 4) if load_ratio > 0.60 else 0.0
-
-        # Relax urgency penalties for non-perishable dry/packaged goods so capacity & fairness dominate
-        if perish == "non_perishable":
-            waiting_penalty = (wait_min / 15.0) * 0.10
-            distance_penalty = (dist / 10.0) * 0.06
-        else:
-            waiting_penalty = (wait_min / 15.0) * 0.25
-            distance_penalty = (dist / 10.0) * 0.15
-        score = acc + vehicle_bonus + cold_start_bonus - waiting_penalty - distance_penalty - load_penalty
+        metrics = compute_composite_match_score(
+            acceptance_prob=acc,
+            avg_reply_minutes=wait_min,
+            distance_km=dist,
+            decided_offers=decided,
+            total_network_offers=total_network_offers,
+            daily_load_meals=daily_load,
+            daily_cap_meals=daily_cap,
+            perishability_type=perish,
+            extra_bonus=vehicle_bonus,
+            cold_start_alpha=eff_alpha,
+        )
+        cold_start_bonus = metrics["cold_start_bonus"]
+        load_penalty = metrics["load_penalty"]
+        score = metrics["score"]
 
         vehicle_note = "has pickup vehicle" if ngo["has_vehicle"] else "needs volunteer driver"
         diet_note = "Veg-Only policy" if ngo.get("veg_only") else "Veg & Non-Veg"
@@ -2750,6 +2995,7 @@ def respond_to_offer(
         listing_status = "open"
         pickup_deadline_iso: str | None = None
         handover_pin: str | None = None
+        ngo_needs_driver = False
         if is_accepted:
             safe_dt = datetime.fromisoformat(listing["safe_until"])
             target_deadline = current + timedelta(minutes=int(pickup_window_minutes))
@@ -2773,9 +3019,22 @@ def respond_to_offer(
                 "UPDATE ngos SET last_received_at = ? WHERE id = ?",
                 (current.isoformat(timespec="seconds"), int(offer["ngo_id"])),
             )
+            ngo_row = conn.execute(
+                "SELECT has_vehicle FROM ngos WHERE id = ?",
+                (int(offer["ngo_id"]),),
+            ).fetchone()
+            ngo_needs_driver = bool(ngo_row is not None and not bool(ngo_row["has_vehicle"]))
             listing_status = "claimed"
 
         conn.commit()
+
+    driver_offer_result: dict[str, Any] | None = None
+    if is_accepted and ngo_needs_driver and not str(listing["assigned_driver"] or "").strip():
+        driver_offer_result = create_priority_driver_offer(
+            listing_id=int(offer["listing_id"]),
+            created_at=current,
+            db_path=db_path,
+        )
 
     return {
         "offer_id": offer_id,
@@ -2786,6 +3045,8 @@ def respond_to_offer(
         "reply_minutes": float(reply_minutes),
         "pickup_deadline": pickup_deadline_iso,
         "handover_pin": handover_pin,
+        "ngo_needs_driver": ngo_needs_driver,
+        "driver_offer": driver_offer_result,
     }
 
 
@@ -2856,6 +3117,14 @@ def handle_claimed_pickup_failure(
             "UPDATE offers SET status = ?, reply_minutes = ?, cancel_reason = ? WHERE id = ?",
             (outcome, penalty_reply, resolved_reason, int(accepted_offer["id"])),
         )
+        conn.execute(
+            """
+            UPDATE driver_offers
+            SET status = 'cancelled', cancel_reason = ?
+            WHERE listing_id = ? AND status IN ('pending', 'accepted')
+            """,
+            (resolved_reason, int(listing_id)),
+        )
 
         safe, safety_msg = is_listing_safe(listing["cooked_at"], listing["safe_until"], now=current)
         if not safe:
@@ -2897,7 +3166,7 @@ def handle_claimed_pickup_failure(
         was_broadcast = bool(listing["broadcast_mode"])
         conn.commit()
 
-    if was_broadcast or decided_priority_count >= int(priority_rounds):
+    if _resolve_next_escalation_stage(decided_priority_count, priority_rounds, was_broadcast=was_broadcast) == "broadcast":
         bcast = broadcast_to_remaining_ngos(
             listing_id=listing_id,
             created_at=current,
@@ -3039,6 +3308,15 @@ def rescind_listing_by_donor(
 
         conn.execute(
             """
+            UPDATE driver_offers
+            SET status = 'cancelled', cancel_reason = ?
+            WHERE listing_id = ? AND status IN ('pending', 'accepted')
+            """,
+            (cleaned_reason, listing_id),
+        )
+
+        conn.execute(
+            """
             UPDATE listings
             SET status = 'cancelled', pickup_deadline = NULL, assigned_driver = NULL,
                 handover_pin = NULL, cancel_reason = ?
@@ -3082,6 +3360,10 @@ def escalate_offer(
                 "UPDATE offers SET status = 'expired' WHERE listing_id = ? AND status = 'pending'",
                 (listing_id,),
             )
+            conn.execute(
+                "UPDATE driver_offers SET status = 'expired' WHERE listing_id = ? AND status = 'pending'",
+                (listing_id,),
+            )
             conn.commit()
             return {"escalated": False, "broadcasted": False, "listing_status": "expired", "reason": reason}
 
@@ -3103,7 +3385,7 @@ def escalate_offer(
             ).fetchone()["cnt"]
         )
 
-    if decided_priority_count >= int(priority_rounds):
+    if _resolve_next_escalation_stage(decided_priority_count, priority_rounds) == "broadcast":
         bcast = broadcast_to_remaining_ngos(
             listing_id=listing_id,
             created_at=current,
@@ -3266,6 +3548,10 @@ def expire_stale_listings(
             f"UPDATE offers SET status = 'expired' WHERE status = 'pending' AND listing_id IN ({placeholders})",
             stale_ids,
         )
+        conn.execute(
+            f"UPDATE driver_offers SET status = 'expired' WHERE status IN ('pending', 'accepted') AND listing_id IN ({placeholders})",
+            stale_ids,
+        )
         conn.commit()
     return len(stale_ids)
 
@@ -3399,9 +3685,11 @@ def assign_pickup_driver(
 def release_pickup_driver(
     listing_id: int,
     driver_name: str,
+    now: datetime | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Release a volunteer driver from a claimed pickup so another capacity-matched driver can accept it."""
+    """Release a volunteer driver from a claimed pickup, log driver_released, and re-offer if NGO lacks vehicle."""
+    current = now or datetime.now()
     with get_connection(db_path) as conn:
         listing = conn.execute("SELECT * FROM listings WHERE id = ?", (int(listing_id),)).fetchone()
         if listing is None:
@@ -3411,21 +3699,754 @@ def release_pickup_driver(
         if not listing["assigned_driver"] or driver_name.lower() not in str(listing["assigned_driver"]).lower():
             raise ValueError(f"{driver_name} is not currently assigned to Batch #{listing_id}.")
         conn.execute("UPDATE listings SET assigned_driver = NULL WHERE id = ?", (int(listing_id),))
+        conn.execute(
+            """
+            UPDATE driver_offers
+            SET status = 'driver_released', cancel_reason = 'Driver released claimed pickup'
+            WHERE listing_id = ? AND status = 'accepted' AND LOWER(driver_name) = ?
+            """,
+            (int(listing_id), driver_name.strip().lower()),
+        )
+        acc_ngo = conn.execute(
+            """
+            SELECT n.has_vehicle
+            FROM offers o
+            JOIN ngos n ON n.id = o.ngo_id
+            WHERE o.listing_id = ? AND o.status = 'accepted'
+            ORDER BY o.id DESC
+            LIMIT 1
+            """,
+            (int(listing_id),),
+        ).fetchone()
+        ngo_needs_driver = bool(acc_ngo is not None and not bool(acc_ngo["has_vehicle"]))
+        has_prior_driver_offer = (
+            conn.execute(
+                "SELECT COUNT(*) AS c FROM driver_offers WHERE listing_id = ?",
+                (int(listing_id),),
+            ).fetchone()["c"]
+            > 0
+        )
         conn.commit()
-    return {"released": True, "listing_id": int(listing_id), "driver_name": driver_name}
+
+    next_driver_offer: dict[str, Any] | None = None
+    if ngo_needs_driver and has_prior_driver_offer:
+        next_driver_offer = create_priority_driver_offer(
+            listing_id=int(listing_id),
+            created_at=current,
+            db_path=db_path,
+        )
+
+    return {
+        "released": True,
+        "listing_id": int(listing_id),
+        "driver_name": driver_name,
+        "next_driver_offer": next_driver_offer,
+    }
+
+
+# =============================================================================
+# OPT-IN VOLUNTEER DRIVER OFFERS, COMPOSITE RANKING & 15-MIN ESCALATION
+# =============================================================================
+def get_driver_offer_history(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return joined driver_offers + listings records for ML acceptance training and evidence views."""
+    statuses = get_volunteer_driver_statuses(db_path=db_path)
+    cap_by_user = {d["username"].lower(): int(d["capacity_meals"]) for d in statuses}
+    area_by_user = {d["username"].lower(): str(d["area"]) for d in statuses}
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                d.id AS driver_offer_id,
+                d.listing_id,
+                d.driver_username,
+                d.driver_name,
+                d.status AS offer_status,
+                d.reply_minutes,
+                d.escalated_rank,
+                d.is_broadcast,
+                d.distance_km,
+                d.created_at,
+                l.donor_name,
+                l.location AS donor_location,
+                l.latitude AS donor_lat,
+                l.longitude AS donor_lng,
+                l.food_item,
+                l.quantity,
+                l.is_veg,
+                l.weekday,
+                l.cooked_at,
+                l.safe_until,
+                l.status AS listing_status
+            FROM driver_offers d
+            JOIN listings l ON l.id = d.listing_id
+            ORDER BY d.created_at ASC, d.id ASC
+            """
+        ).fetchall()
+
+    results: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        cooked_dt = datetime.fromisoformat(item["cooked_at"])
+        uname = str(item["driver_username"] or "").lower()
+        drv_lat, drv_lng = resolve_mysuru_coords(area_by_user.get(uname, "Central Mysuru"))
+        if item.get("distance_km") is None and item.get("donor_lat") is not None and item.get("donor_lng") is not None:
+            item["distance_km"] = compute_mysuru_distance_km(
+                item["donor_lat"], item["donor_lng"], drv_lat, drv_lng
+            )
+        item["hour_of_day"] = cooked_dt.hour
+        item["accepted"] = 1 if item["offer_status"] == "accepted" else 0
+        item["capacity_meals"] = cap_by_user.get(uname, 80)
+        results.append(item)
+    return results
+
+
+def get_driver_stats(
+    quantity: int | None = None,
+    exclude_listing_id: int | None = None,
+    now: datetime | None = None,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return Mysuru volunteer fleet enriched with coordinates, reply speed, and driver_offers acceptance stats."""
+    fleet = get_volunteer_driver_statuses(
+        quantity=quantity,
+        exclude_listing_id=exclude_listing_id,
+        db_path=db_path,
+    )
+    cutoff_24h = ((now or datetime.now()) - timedelta(hours=24)).isoformat(timespec="seconds")
+
+    with get_connection(db_path) as conn:
+        agg_rows = conn.execute(
+            """
+            SELECT
+                LOWER(d.driver_username) AS uname,
+                MAX(CASE WHEN d.status = 'accepted' THEN d.created_at END) AS last_received_at,
+                COUNT(
+                    CASE
+                        WHEN d.status IN ('accepted', 'declined', 'ignored', 'driver_released')
+                        THEN 1
+                    END
+                ) AS total_decided,
+                COUNT(CASE WHEN d.status = 'accepted' THEN 1 END) AS accepted_count,
+                COUNT(CASE WHEN d.status IN ('declined', 'ignored', 'driver_released') THEN 1 END) AS declined_ignored_count,
+                AVG(
+                    CASE
+                        WHEN d.reply_minutes IS NOT NULL AND d.status != 'cancelled'
+                        THEN d.reply_minutes
+                    END
+                ) AS avg_reply_minutes,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN d.status = 'accepted'
+                             AND l.status IN ('claimed', 'delivered')
+                             AND l.cooked_at >= ?
+                            THEN l.quantity
+                            ELSE 0
+                        END
+                    ),
+                    0
+                ) AS daily_load_meals
+            FROM driver_offers d
+            JOIN listings l ON l.id = d.listing_id
+            GROUP BY LOWER(d.driver_username)
+            """,
+            (cutoff_24h,),
+        ).fetchall()
+
+    agg_map = {str(r["uname"]): dict(r) for r in agg_rows}
+    stats: list[dict[str, Any]] = []
+    for idx, drv in enumerate(fleet, start=1):
+        uname = str(drv["username"]).lower()
+        agg = agg_map.get(uname, {})
+        lat, lng = resolve_mysuru_coords(drv["area"])
+        decided = int(agg.get("total_decided") or 0)
+        accepted = int(agg.get("accepted_count") or 0)
+        declined_ignored = int(agg.get("declined_ignored_count") or 0)
+        smoothed_acceptance = (accepted + 1.0) / (decided + 2.0)
+        raw_acceptance = (accepted / decided) if decided > 0 else 0.5
+        avg_reply = float(agg["avg_reply_minutes"]) if agg.get("avg_reply_minutes") is not None else 8.0
+        daily_load = int(agg.get("daily_load_meals") or 0)
+        daily_cap = max(120, int(drv["capacity_meals"]) * 2)
+
+        stats.append(
+            {
+                **drv,
+                "driver_rank_id": idx,
+                "latitude": lat,
+                "longitude": lng,
+                "has_vehicle": True,
+                "capacity": int(drv["capacity_meals"]),
+                "last_received_at": agg.get("last_received_at"),
+                "total_decided": decided,
+                "accepted_count": accepted,
+                "declined_ignored_count": declined_ignored,
+                "raw_acceptance_rate": round(raw_acceptance, 4),
+                "smoothed_acceptance_rate": round(smoothed_acceptance, 4),
+                "avg_reply_minutes": round(avg_reply, 2),
+                "daily_load_meals": daily_load,
+                "daily_cap_meals": daily_cap,
+            }
+        )
+    return stats
+
+
+def rank_drivers_for_listing(
+    quantity: int,
+    donor_lat: float | None = None,
+    donor_lng: float | None = None,
+    exclude_driver_usernames: set[str] | None = None,
+    exclude_listing_id: int | None = None,
+    perishability_type: str = "perishable",
+    cold_start_alpha: float | None = None,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Rank eligible available volunteer drivers by acceptance reliability, reply speed, distance, and fairness."""
+    excluded = {u.strip().lower() for u in (exclude_driver_usernames or set()) if u}
+    perish = "non_perishable" if str(perishability_type or "").lower() == "non_perishable" else "perishable"
+    eff_alpha = (
+        float(cold_start_alpha)
+        if cold_start_alpha is not None
+        else get_cold_start_alpha(db_path=db_path)
+    )
+    ref_lat = float(donor_lat) if donor_lat is not None else MYSURU_LOCATIONS["Central Mysuru"][0]
+    ref_lng = float(donor_lng) if donor_lng is not None else MYSURU_LOCATIONS["Central Mysuru"][1]
+
+    stats = get_driver_stats(
+        quantity=int(quantity),
+        exclude_listing_id=exclude_listing_id,
+        db_path=db_path,
+    )
+    total_network_offers = max(1, sum(int(d.get("total_decided") or 0) for d in stats))
+    ranked: list[dict[str, Any]] = []
+
+    for drv in stats:
+        if str(drv["username"]).lower() in excluded:
+            continue
+        if not bool(drv["eligible"]):
+            continue
+
+        dist = compute_mysuru_distance_km(ref_lat, ref_lng, drv["latitude"], drv["longitude"])
+        acc = float(drv["smoothed_acceptance_rate"])
+        wait_min = float(drv["avg_reply_minutes"])
+        decided = int(drv["total_decided"])
+        availability_bonus = 0.05 if not drv["is_busy"] else -0.25
+
+        metrics = compute_composite_match_score(
+            acceptance_prob=acc,
+            avg_reply_minutes=wait_min,
+            distance_km=dist,
+            decided_offers=decided,
+            total_network_offers=total_network_offers,
+            daily_load_meals=int(drv["daily_load_meals"]),
+            daily_cap_meals=int(drv["daily_cap_meals"]),
+            perishability_type=perish,
+            extra_bonus=availability_bonus,
+            cold_start_alpha=eff_alpha,
+        )
+        cold_start_bonus = metrics["cold_start_bonus"]
+        ucb_note = f", +{cold_start_bonus:.3f} UCB exploration" if cold_start_bonus > 0 else ""
+        explanation = (
+            f"{drv['name']} ({dist:.1f} km · {drv['vehicle']}): {acc * 100:.0f}% smoothed acceptance "
+            f"({drv['accepted_count']}/{decided} pickup offers), "
+            f"avg reply {wait_min:.1f} min, capacity {drv['capacity_meals']} meals{ucb_note}, Available."
+        )
+
+        ranked.append(
+            {
+                **drv,
+                "distance_km": dist,
+                "cold_start_bonus": cold_start_bonus,
+                "exploration_bonus": cold_start_bonus,
+                "load_penalty": metrics["load_penalty"],
+                "perishability_type": perish,
+                "score": metrics["score"],
+                "predicted_acceptance_pct": round(acc * 100.0, 1),
+                "explanation": explanation,
+            }
+        )
+
+    return apply_deterministic_tie_breaker(ranked)
+
+
+def create_priority_driver_offer(
+    listing_id: int,
+    driver_username: str | None = None,
+    created_at: datetime | str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Create a pending opt-in pickup offer for the top-ranked (or specified) volunteer driver."""
+    timestamp = (
+        created_at
+        if isinstance(created_at, str)
+        else (created_at or datetime.now()).isoformat(timespec="seconds")
+    )
+
+    with get_connection(db_path) as conn:
+        listing = conn.execute("SELECT * FROM listings WHERE id = ?", (int(listing_id),)).fetchone()
+        if listing is None:
+            raise ValueError(f"Listing #{listing_id} not found.")
+        if listing["status"] != "claimed":
+            raise ValueError(f"Listing #{listing_id} is '{listing['status']}' and cannot send volunteer driver offers.")
+        if str(listing["assigned_driver"] or "").strip():
+            return {"created": False, "reason": "Listing already has an assigned volunteer driver."}
+
+        existing_pending = conn.execute(
+            "SELECT * FROM driver_offers WHERE listing_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1",
+            (int(listing_id),),
+        ).fetchone()
+        if existing_pending is not None:
+            return {
+                "created": True,
+                "already_pending": True,
+                "driver_offer_id": int(existing_pending["id"]),
+                "listing_id": int(listing_id),
+                "driver_username": str(existing_pending["driver_username"]),
+                "driver_name": str(existing_pending["driver_name"]),
+                "escalated_rank": int(existing_pending["escalated_rank"]),
+                "is_broadcast": bool(existing_pending["is_broadcast"]),
+                "status": "pending",
+            }
+
+        rank_row = conn.execute(
+            "SELECT MAX(escalated_rank) AS max_rank FROM driver_offers WHERE listing_id = ?",
+            (int(listing_id),),
+        ).fetchone()
+        asked_rows = conn.execute(
+            """
+            SELECT driver_username FROM driver_offers
+            WHERE listing_id = ?
+              AND status IN ('pending', 'accepted', 'declined', 'ignored', 'driver_released')
+            """,
+            (int(listing_id),),
+        ).fetchall()
+        asked_usernames = {str(r["driver_username"]).lower() for r in asked_rows}
+        next_rank = int(rank_row["max_rank"] or 0) + 1 if rank_row else 1
+
+    perish = str(listing["perishability_type"] or "perishable")
+    candidates = rank_drivers_for_listing(
+        quantity=int(listing["quantity"]),
+        donor_lat=listing["latitude"],
+        donor_lng=listing["longitude"],
+        exclude_driver_usernames=asked_usernames if driver_username is None else None,
+        exclude_listing_id=int(listing_id),
+        perishability_type=perish,
+        db_path=db_path,
+    )
+
+    if driver_username is not None:
+        target = driver_username.strip().lower()
+        chosen = next((c for c in candidates if str(c["username"]).lower() == target), None)
+        if chosen is None:
+            raise ValueError(f"Volunteer driver '{driver_username}' is unavailable or lacks capacity for Batch #{listing_id}.")
+    else:
+        if not candidates:
+            return {
+                "created": False,
+                "reason": "No eligible available volunteer drivers match the batch meal capacity.",
+            }
+        chosen = candidates[0]
+
+    with get_connection(db_path) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO driver_offers (
+                listing_id, driver_username, driver_name, status, reply_minutes,
+                escalated_rank, is_broadcast, distance_km, exploration_bonus, tie_break_reason, created_at
+            )
+            VALUES (?, ?, ?, 'pending', NULL, ?, 0, ?, ?, ?, ?)
+            """,
+            (
+                int(listing_id),
+                str(chosen["username"]),
+                str(chosen["name"]),
+                next_rank,
+                float(chosen["distance_km"]),
+                float(chosen.get("exploration_bonus") or chosen.get("cold_start_bonus") or 0.0),
+                chosen.get("tie_break_reason"),
+                timestamp,
+            ),
+        )
+        offer_id = int(cursor.lastrowid)
+        conn.commit()
+
+    return {
+        "created": True,
+        "driver_offer_id": offer_id,
+        "listing_id": int(listing_id),
+        "driver_username": str(chosen["username"]),
+        "driver_name": str(chosen["name"]),
+        "distance_km": float(chosen["distance_km"]),
+        "escalated_rank": next_rank,
+        "is_broadcast": False,
+        "exploration_bonus": float(chosen.get("exploration_bonus") or chosen.get("cold_start_bonus") or 0.0),
+        "tie_break_reason": chosen.get("tie_break_reason"),
+        "status": "pending",
+    }
+
+
+def broadcast_to_remaining_drivers(
+    listing_id: int,
+    created_at: datetime | str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Open parallel pickup offers to all remaining eligible volunteer drivers."""
+    timestamp = (
+        created_at
+        if isinstance(created_at, str)
+        else (created_at or datetime.now()).isoformat(timespec="seconds")
+    )
+    with get_connection(db_path) as conn:
+        listing = conn.execute("SELECT * FROM listings WHERE id = ?", (int(listing_id),)).fetchone()
+        if listing is None:
+            raise ValueError(f"Listing #{listing_id} not found.")
+        if listing["status"] != "claimed" or str(listing["assigned_driver"] or "").strip():
+            return {"broadcasted": False, "driver_names": [], "reason": "Listing is no longer awaiting a volunteer driver."}
+
+        rank_row = conn.execute(
+            "SELECT MAX(escalated_rank) AS max_rank FROM driver_offers WHERE listing_id = ?",
+            (int(listing_id),),
+        ).fetchone()
+        asked_usernames = {
+            str(r["driver_username"]).lower()
+            for r in conn.execute(
+                """
+                SELECT driver_username FROM driver_offers
+                WHERE listing_id = ?
+                  AND status IN ('pending', 'accepted', 'declined', 'ignored', 'driver_released')
+                """,
+                (int(listing_id),),
+            ).fetchall()
+        }
+        next_rank = int(rank_row["max_rank"] or 0) + 1 if rank_row else 1
+
+    perish = str(listing["perishability_type"] or "perishable")
+    candidates = rank_drivers_for_listing(
+        quantity=int(listing["quantity"]),
+        donor_lat=listing["latitude"],
+        donor_lng=listing["longitude"],
+        exclude_driver_usernames=asked_usernames,
+        exclude_listing_id=int(listing_id),
+        perishability_type=perish,
+        db_path=db_path,
+    )
+    if not candidates:
+        return {
+            "broadcasted": False,
+            "driver_names": [],
+            "reason": "No remaining eligible available volunteer drivers in fleet.",
+        }
+
+    created_offers: list[dict[str, Any]] = []
+    with get_connection(db_path) as conn:
+        for cand in candidates:
+            cursor = conn.execute(
+                """
+                INSERT INTO driver_offers (
+                    listing_id, driver_username, driver_name, status, reply_minutes,
+                    escalated_rank, is_broadcast, distance_km, exploration_bonus, tie_break_reason, created_at
+                )
+                VALUES (?, ?, ?, 'pending', NULL, ?, 1, ?, ?, ?, ?)
+                """,
+                (
+                    int(listing_id),
+                    str(cand["username"]),
+                    str(cand["name"]),
+                    next_rank,
+                    float(cand["distance_km"]),
+                    float(cand.get("exploration_bonus") or cand.get("cold_start_bonus") or 0.0),
+                    cand.get("tie_break_reason"),
+                    timestamp,
+                ),
+            )
+            created_offers.append(
+                {
+                    "driver_offer_id": int(cursor.lastrowid),
+                    "driver_username": str(cand["username"]),
+                    "driver_name": str(cand["name"]),
+                }
+            )
+        conn.commit()
+
+    return {
+        "broadcasted": True,
+        "listing_id": int(listing_id),
+        "escalated_rank": next_rank,
+        "offers": created_offers,
+        "driver_names": [o["driver_name"] for o in created_offers],
+    }
+
+
+def respond_to_driver_offer(
+    driver_offer_id: int,
+    accepted: bool,
+    reply_minutes: float = 4.0,
+    outcome: str | None = None,
+    now: datetime | None = None,
+    auto_escalate: bool = True,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Record a volunteer driver accepting, declining, or ignoring a pickup offer.
+
+    Only when a driver accepts is listings.assigned_driver updated.
+    """
+    current = now or datetime.now()
+    with get_connection(db_path) as conn:
+        offer = conn.execute("SELECT * FROM driver_offers WHERE id = ?", (int(driver_offer_id),)).fetchone()
+        if offer is None:
+            raise ValueError(f"Driver offer {driver_offer_id} not found.")
+        listing = conn.execute("SELECT * FROM listings WHERE id = ?", (int(offer["listing_id"]),)).fetchone()
+        if listing is None:
+            raise ValueError(f"Listing {offer['listing_id']} not found.")
+        if listing["status"] != "claimed":
+            raise ValueError(f"Batch #{offer['listing_id']} is '{listing['status']}' and no longer active.")
+
+    if outcome in ("accepted", "declined", "ignored"):
+        new_status = outcome
+    else:
+        new_status = "accepted" if accepted else "declined"
+
+    assigned_label: str | None = None
+    if new_status == "accepted":
+        if str(listing["assigned_driver"] or "").strip():
+            raise ValueError(f"Batch #{offer['listing_id']} was already picked up by {listing['assigned_driver']}.")
+        assign_res = assign_pickup_driver(
+            listing_id=int(offer["listing_id"]),
+            driver_name=str(offer["driver_name"]),
+            db_path=db_path,
+        )
+        assigned_label = str(assign_res["assigned_driver"])
+        with get_connection(db_path) as conn:
+            conn.execute(
+                "UPDATE driver_offers SET status = 'accepted', reply_minutes = ? WHERE id = ?",
+                (float(reply_minutes), int(driver_offer_id)),
+            )
+            conn.execute(
+                "UPDATE driver_offers SET status = 'expired' WHERE listing_id = ? AND id != ? AND status = 'pending'",
+                (int(offer["listing_id"]), int(driver_offer_id)),
+            )
+            conn.commit()
+        return {
+            "driver_offer_id": int(driver_offer_id),
+            "listing_id": int(offer["listing_id"]),
+            "driver_username": str(offer["driver_username"]),
+            "driver_name": str(offer["driver_name"]),
+            "offer_status": "accepted",
+            "assigned_driver": assigned_label,
+            "reply_minutes": float(reply_minutes),
+            "escalation": None,
+        }
+
+    # Declined or ignored -> never attach assigned_driver; optionally escalate priority offer
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE driver_offers SET status = ?, reply_minutes = ? WHERE id = ?",
+            (new_status, float(reply_minutes), int(driver_offer_id)),
+        )
+        conn.commit()
+
+    escalation_res: dict[str, Any] | None = None
+    if auto_escalate and not bool(offer["is_broadcast"]):
+        escalation_res = escalate_driver_offer(
+            listing_id=int(offer["listing_id"]),
+            timeout_minutes=float(reply_minutes),
+            now=current,
+            mark_outcome=new_status,
+            db_path=db_path,
+        )
+
+    return {
+        "driver_offer_id": int(driver_offer_id),
+        "listing_id": int(offer["listing_id"]),
+        "driver_username": str(offer["driver_username"]),
+        "driver_name": str(offer["driver_name"]),
+        "offer_status": new_status,
+        "assigned_driver": None,
+        "reply_minutes": float(reply_minutes),
+        "escalation": escalation_res,
+    }
+
+
+def escalate_driver_offer(
+    listing_id: int,
+    timeout_minutes: float = float(DRIVER_OFFER_TIMEOUT_MINUTES),
+    now: datetime | None = None,
+    priority_rounds: int = DRIVER_PRIORITY_ROUNDS_BEFORE_BROADCAST,
+    mark_outcome: str = "ignored",
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Escalate an unanswered/declined volunteer driver offer using the shared NGO escalation pattern."""
+    current = now or datetime.now()
+    resolved_outcome = mark_outcome if mark_outcome in ("ignored", "declined") else "ignored"
+
+    with get_connection(db_path) as conn:
+        listing = conn.execute("SELECT * FROM listings WHERE id = ?", (int(listing_id),)).fetchone()
+        if listing is None:
+            raise ValueError(f"Listing #{listing_id} not found.")
+        if listing["status"] != "claimed" or str(listing["assigned_driver"] or "").strip():
+            return {
+                "escalated": False,
+                "broadcasted": False,
+                "listing_id": int(listing_id),
+                "reason": "Listing already assigned or closed.",
+            }
+
+        pending = conn.execute(
+            "SELECT * FROM driver_offers WHERE listing_id = ? AND status = 'pending' AND is_broadcast = 0 ORDER BY id DESC LIMIT 1",
+            (int(listing_id),),
+        ).fetchone()
+        if pending is not None:
+            conn.execute(
+                "UPDATE driver_offers SET status = ?, reply_minutes = ? WHERE id = ?",
+                (resolved_outcome, float(timeout_minutes), int(pending["id"])),
+            )
+            conn.commit()
+
+        decided_priority_count = int(
+            conn.execute(
+                "SELECT COUNT(*) AS cnt FROM driver_offers WHERE listing_id = ? AND is_broadcast = 0",
+                (int(listing_id),),
+            ).fetchone()["cnt"]
+        )
+
+    if _resolve_next_escalation_stage(decided_priority_count, priority_rounds) == "broadcast":
+        bcast = broadcast_to_remaining_drivers(
+            listing_id=int(listing_id),
+            created_at=current,
+            db_path=db_path,
+        )
+        if bcast.get("broadcasted"):
+            return {
+                "escalated": True,
+                "broadcasted": True,
+                "listing_id": int(listing_id),
+                "escalated_rank": bcast["escalated_rank"],
+                "driver_names": bcast["driver_names"],
+                "offers": bcast["offers"],
+            }
+        return {
+            "escalated": False,
+            "broadcasted": False,
+            "listing_id": int(listing_id),
+            "reason": bcast.get("reason", "No remaining volunteer drivers available."),
+        }
+
+    next_offer = create_priority_driver_offer(
+        listing_id=int(listing_id),
+        created_at=current,
+        db_path=db_path,
+    )
+    if not next_offer.get("created"):
+        return {
+            "escalated": False,
+            "broadcasted": False,
+            "listing_id": int(listing_id),
+            "reason": next_offer.get("reason", "No remaining volunteer drivers available."),
+        }
+    return {"escalated": True, "broadcasted": False, **next_offer}
+
+
+def enforce_driver_offer_timeouts(
+    now: datetime | None = None,
+    timeout_minutes: float = float(DRIVER_OFFER_TIMEOUT_MINUTES),
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Escalate pending priority driver_offers that received no reply within 15 minutes."""
+    current = now or datetime.now()
+    cutoff_iso = (current - timedelta(minutes=float(timeout_minutes))).isoformat(timespec="seconds")
+
+    with get_connection(db_path) as conn:
+        timed_out = conn.execute(
+            """
+            SELECT DISTINCT d.listing_id
+            FROM driver_offers d
+            JOIN listings l ON l.id = d.listing_id
+            WHERE d.status = 'pending'
+              AND d.is_broadcast = 0
+              AND d.created_at <= ?
+              AND l.status = 'claimed'
+              AND (l.assigned_driver IS NULL OR l.assigned_driver = '')
+            ORDER BY d.id ASC
+            """,
+            (cutoff_iso,),
+        ).fetchall()
+
+    events: list[dict[str, Any]] = []
+    for row in timed_out:
+        res = escalate_driver_offer(
+            listing_id=int(row["listing_id"]),
+            timeout_minutes=float(timeout_minutes),
+            now=current,
+            mark_outcome="ignored",
+            db_path=db_path,
+        )
+        events.append(res)
+    return events
 
 
 def get_driver_portal_data(
     driver_name: str,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Return Volunteer Driver Portal state: active pickup, capacity-filtered available pickups, and history."""
+    """Return Volunteer Driver Portal state: active pickup, opt-in incoming driver_offers, open pickups, and history."""
     statuses = get_volunteer_driver_statuses(db_path=db_path)
     driver = next((d for d in statuses if d["name"].lower() == driver_name.strip().lower()), None)
     if driver is None:
         raise ValueError(f"Volunteer driver '{driver_name}' not found.")
 
     with get_connection(db_path) as conn:
+        incoming_driver_offers = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    d.id AS driver_offer_id,
+                    d.listing_id,
+                    d.driver_username,
+                    d.driver_name,
+                    d.status AS driver_offer_status,
+                    d.escalated_rank,
+                    d.is_broadcast,
+                    d.distance_km AS pickup_distance_km,
+                    d.exploration_bonus,
+                    d.tie_break_reason,
+                    d.created_at AS offer_created_at,
+                    l.donor_name,
+                    l.location AS donor_location,
+                    l.latitude AS donor_lat,
+                    l.longitude AS donor_lng,
+                    l.food_item,
+                    l.quantity,
+                    l.is_veg,
+                    l.cooked_at,
+                    l.safe_until,
+                    l.pickup_deadline,
+                    l.handover_pin,
+                    l.storage_mode,
+                    l.temperature_c,
+                    l.perishability_type,
+                    l.urgency_tier,
+                    l.split_label,
+                    n.id AS ngo_id,
+                    n.name AS ngo_name,
+                    n.location AS ngo_location,
+                    n.latitude AS ngo_lat,
+                    n.longitude AS ngo_lng,
+                    n.contact_phone AS ngo_contact_phone
+                FROM driver_offers d
+                JOIN listings l ON l.id = d.listing_id
+                LEFT JOIN offers o ON o.listing_id = l.id AND o.status = 'accepted'
+                LEFT JOIN ngos n ON n.id = o.ngo_id
+                WHERE LOWER(d.driver_username) = ?
+                  AND d.status = 'pending'
+                  AND l.status = 'claimed'
+                  AND (l.assigned_driver IS NULL OR l.assigned_driver = '')
+                ORDER BY d.is_broadcast ASC, d.created_at DESC
+                """,
+                (str(driver["username"]).lower(),),
+            ).fetchall()
+        ]
+
         claimed_rows = [
             dict(r)
             for r in conn.execute(
@@ -3497,6 +4518,14 @@ def get_driver_portal_data(
             ).fetchall()
         ]
 
+    for row in incoming_driver_offers:
+        if row.get("ngo_lat") is not None and row.get("ngo_lng") is not None:
+            row["distance_km"] = compute_mysuru_distance_km(
+                row["donor_lat"], row["donor_lng"], row["ngo_lat"], row["ngo_lng"]
+            )
+        else:
+            row["distance_km"] = float(row.get("pickup_distance_km") or 0.0)
+
     active_pickup: dict[str, Any] | None = None
     available_pickups: list[dict[str, Any]] = []
     oversized_available_count = 0
@@ -3518,6 +4547,7 @@ def get_driver_portal_data(
     return {
         "driver": driver,
         "active_pickup": active_pickup,
+        "incoming_driver_offers": incoming_driver_offers,
         "available_pickups": available_pickups,
         "oversized_available_count": oversized_available_count,
         "completed_deliveries": completed_rows,
@@ -3658,7 +4688,7 @@ def get_recent_notifications(
     limit: int = 8,
     db_path: str | Path | None = None,
 ) -> list[dict[str, str]]:
-    """Build a chronological, emoji-free activity feed from recent listings and offer actions."""
+    """Build a chronological, emoji-free activity feed from recent listings, NGO offers, and driver offers."""
     with get_connection(db_path) as conn:
         offer_rows = conn.execute(
             """
@@ -3677,6 +4707,26 @@ def get_recent_notifications(
             JOIN ngos n ON n.id = o.ngo_id
             JOIN listings l ON l.id = o.listing_id
             ORDER BY o.id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+
+        driver_offer_rows = conn.execute(
+            """
+            SELECT
+                d.id,
+                d.driver_name,
+                d.status AS driver_offer_status,
+                d.escalated_rank,
+                d.is_broadcast,
+                d.reply_minutes,
+                d.created_at,
+                l.food_item,
+                l.quantity
+            FROM driver_offers d
+            JOIN listings l ON l.id = d.listing_id
+            ORDER BY d.id DESC
             LIMIT ?
             """,
             (int(limit),),
@@ -3703,6 +4753,35 @@ def get_recent_notifications(
                 "text": f"Safety check refused '{r['food_item']}' ({r['quantity']} meals) from {r['donor_name']}.",
             }
         )
+
+    for r in driver_offer_rows:
+        dt = datetime.fromisoformat(r["created_at"]).strftime("%d %b, %H:%M")
+        dname = r["driver_name"]
+        food = r["food_item"]
+        qty = r["quantity"]
+        dstatus = r["driver_offer_status"]
+        if dstatus == "accepted":
+            msg = f"Driver {dname} accepted pickup for '{food}' ({qty} meals)."
+            kind, tag = "success", "DRIVER ACCEPTED"
+        elif dstatus == "declined":
+            msg = f"Driver {dname} declined '{food}' — escalated to next-ranked driver."
+            kind, tag = "warning", "DRIVER DECLINED"
+        elif dstatus == "ignored":
+            msg = f"No reply from driver {dname} in 15 min for '{food}' — auto-escalated."
+            kind, tag = "warning", "DRIVER ESCALATED"
+        elif dstatus == "driver_released":
+            msg = f"Driver {dname} released pickup for '{food}' — re-queued for next driver."
+            kind, tag = "warning", "DRIVER RELEASED"
+        elif dstatus == "pending" and bool(r["is_broadcast"]):
+            msg = f"Broadcast pickup alert sent to driver {dname} for '{food}'."
+            kind, tag = "warning", "DRIVER BROADCAST"
+        elif dstatus == "pending":
+            msg = f"Priority Pickup Offer #{r['escalated_rank']} sent to driver {dname} for '{food}'."
+            kind, tag = "info", "DRIVER OFFER"
+        else:
+            msg = f"Driver pickup offer to {dname} for '{food}' closed ({dstatus})."
+            kind, tag = "info", "DRIVER CLOSED"
+        events.append({"timestamp": dt, "kind": kind, "tag": tag, "text": msg})
 
     for r in offer_rows:
         dt = datetime.fromisoformat(r["created_at"]).strftime("%d %b, %H:%M")
@@ -3797,6 +4876,17 @@ def get_donor_summary(
                 o["distance_km"] = compute_mysuru_distance_km(
                     item["latitude"], item["longitude"], o["ngo_lat"], o["ngo_lng"]
                 )
+            driver_offer_rows = [
+                dict(d)
+                for d in conn.execute(
+                    """
+                    SELECT * FROM driver_offers
+                    WHERE listing_id = ?
+                    ORDER BY id DESC
+                    """,
+                    (item["id"],),
+                ).fetchall()
+            ]
             item["offers"] = offer_rows
             item["pending_priority"] = next(
                 (o for o in offer_rows if o["status"] == "pending" and not o["is_broadcast"]),
@@ -3806,6 +4896,14 @@ def get_donor_summary(
                 o for o in offer_rows if o["status"] == "pending" and o["is_broadcast"]
             ]
             item["accepted_offer"] = next((o for o in offer_rows if o["status"] == "accepted"), None)
+            item["driver_offers"] = driver_offer_rows
+            item["pending_driver_offer"] = next(
+                (d for d in driver_offer_rows if d["status"] == "pending" and not d["is_broadcast"]),
+                None,
+            )
+            item["pending_driver_broadcasts"] = [
+                d for d in driver_offer_rows if d["status"] == "pending" and d["is_broadcast"]
+            ]
 
     return {
         "donor_name": donor_name,
@@ -3911,6 +5009,22 @@ def get_ngo_portal_data(
                 (int(ngo_id),),
             ).fetchall()
         ]
+        for pickup in claimed_pickups:
+            d_offers = [
+                dict(d)
+                for d in conn.execute(
+                    "SELECT * FROM driver_offers WHERE listing_id = ? ORDER BY id DESC",
+                    (int(pickup["listing_id"]),),
+                ).fetchall()
+            ]
+            pickup["driver_offers"] = d_offers
+            pickup["pending_driver_offer"] = next(
+                (d for d in d_offers if d["status"] == "pending" and not d["is_broadcast"]),
+                None,
+            )
+            pickup["pending_driver_broadcasts"] = [
+                d for d in d_offers if d["status"] == "pending" and d["is_broadcast"]
+            ]
 
         impact_row = conn.execute(
             """

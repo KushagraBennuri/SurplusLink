@@ -32,6 +32,8 @@ if (
     or not hasattr(_db_mod, "plan_multi_ngo_split")
     or not hasattr(_db_mod, "build_whatsapp_dispatch_url")
     or not hasattr(_db_mod, "get_database_engine_info")
+    or not hasattr(_db_mod, "create_auth_session")
+    or not hasattr(_db_mod, "respond_to_driver_offer")
     or "phone" not in inspect.signature(_db_mod.build_whatsapp_dispatch_url).parameters
 ):
     _db_mod = importlib.reload(_db_mod)
@@ -40,12 +42,15 @@ if (
     or not hasattr(_intake_mod, "transcribe_voice_intake")
     or not hasattr(_intake_mod, "estimate_portions_from_input")
     or not hasattr(_intake_mod, "HINDI_SAMPLE_NOTE")
-    or not hasattr(_intake_mod, "get_active_gemini_model")
+    or not hasattr(_intake_mod, "get_openrouter_status")
     or not hasattr(_intake_mod, "build_browser_voice_dictation_html")
-    or not hasattr(_intake_mod, "_extract_response_json")
+    or not hasattr(_intake_mod, "_extract_openrouter_json")
 ):
     _intake_mod = importlib.reload(_intake_mod)
-if "perishability_type" not in inspect.signature(_ml_mod.rank_ngos_with_ml).parameters:
+if (
+    "perishability_type" not in inspect.signature(_ml_mod.rank_ngos_with_ml).parameters
+    or not hasattr(_ml_mod, "rank_drivers_with_ml")
+):
     _ml_mod = importlib.reload(_ml_mod)
 if not hasattr(_osm_mod, "build_osm_directions_url"):
     _osm_mod = importlib.reload(_osm_mod)
@@ -76,12 +81,18 @@ from db import (
     build_whatsapp_dispatch_url,
     compute_mysuru_distance_km,
     create_and_dispatch_surplus,
+    create_auth_session,
     create_listing,
+    create_priority_driver_offer,
     create_priority_offer,
+    delete_auth_session,
+    enforce_driver_offer_timeouts,
     enforce_pickup_deadlines,
     ensure_schema_current,
+    escalate_driver_offer,
     escalate_offer,
     expire_stale_listings,
+    get_auth_session,
     get_cold_start_alpha,
     get_connection,
     get_database_engine_info,
@@ -102,10 +113,11 @@ from db import (
     register_pending_account,
     rescind_listing_by_donor,
     resolve_mysuru_coords,
+    respond_to_driver_offer,
     respond_to_offer,
     set_cold_start_alpha,
 )
-from ml_engine import rank_ngos_with_ml, train_acceptance_model
+from ml_engine import rank_drivers_with_ml, rank_ngos_with_ml, train_acceptance_model
 from osm_map import render_mysuru_osm_map
 from portal_views import (
     DONOR_NAV_SECTIONS,
@@ -170,9 +182,50 @@ LOGIN_ROLE_OPTIONS = (
 )
 
 
+def _nav_key_for_role(role: str) -> str:
+    return {
+        "donor": "donor_nav_section",
+        "ngo": "ngo_nav_section",
+        "driver": "driver_nav_section",
+    }.get(role, "nav_section")
+
+
+def _sync_query_params() -> None:
+    """Persist signed-in session token, active tab, selected listing, zone, radius, and theme in URL query params."""
+    try:
+        qp = st.query_params
+        auth_user = st.session_state.get("auth_user")
+        sid = str(st.session_state.get("auth_session_token") or "").strip()
+        if auth_user and sid:
+            qp["sid"] = sid
+            role = str(auth_user.get("role") or "admin")
+            nav_key = _nav_key_for_role(role)
+            if st.session_state.get(nav_key):
+                qp["tab"] = str(st.session_state[nav_key])
+        else:
+            qp.pop("sid", None)
+            qp.pop("tab", None)
+
+        sel_id = st.session_state.get("selected_listing_id")
+        if sel_id is not None:
+            qp["listing"] = str(int(sel_id))
+        else:
+            qp.pop("listing", None)
+
+        if st.session_state.get("mysuru_zone"):
+            qp["zone"] = str(st.session_state["mysuru_zone"])
+        if st.session_state.get("max_radius_km") is not None:
+            qp["radius"] = f"{float(st.session_state['max_radius_km']):.1f}"
+        if st.session_state.get("theme_label"):
+            qp["theme"] = str(st.session_state["theme_label"])
+    except Exception:
+        pass
+
+
 def _init_session_state() -> None:
     defaults = {
         "auth_user": None,
+        "auth_session_token": "",
         "login_role_choice": "admin",
         "login_username": "",
         "login_passcode": "",
@@ -196,9 +249,65 @@ def _init_session_state() -> None:
         "intake_sentence": "",
         "last_feedback": None,
     }
+    first_boot = "auth_user" not in st.session_state
     for key, val in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = val
+
+    if not first_boot:
+        return
+
+    # Restore durable UI + auth state from URL query params across browser refreshes
+    try:
+        qp = st.query_params
+    except Exception:
+        return
+
+    raw_theme = str(qp.get("theme") or "").strip()
+    if raw_theme in ("Light", "Dark"):
+        st.session_state["theme_label"] = raw_theme
+
+    raw_zone = str(qp.get("zone") or "").strip()
+    if raw_zone in MYSURU_ZONES:
+        st.session_state["mysuru_zone"] = raw_zone
+
+    raw_radius = str(qp.get("radius") or "").strip()
+    if raw_radius:
+        try:
+            rad_val = float(raw_radius)
+            if 2.0 <= rad_val <= 15.0:
+                st.session_state["max_radius_km"] = rad_val
+        except ValueError:
+            pass
+
+    raw_listing = str(qp.get("listing") or "").strip()
+    if raw_listing.isdigit():
+        st.session_state["selected_listing_id"] = int(raw_listing)
+
+    raw_sid = str(qp.get("sid") or "").strip()
+    if raw_sid:
+        restored_user = get_auth_session(raw_sid, db_path=DEFAULT_DB_PATH)
+        if restored_user is not None:
+            st.session_state["auth_user"] = restored_user
+            st.session_state["auth_session_token"] = raw_sid
+        else:
+            try:
+                qp.pop("sid", None)
+            except Exception:
+                pass
+
+    raw_tab = str(qp.get("tab") or "").strip()
+    if raw_tab:
+        role_nav_map = (
+            ("nav_section", ADMIN_NAV_SECTIONS),
+            ("donor_nav_section", DONOR_NAV_SECTIONS),
+            ("ngo_nav_section", NGO_NAV_SECTIONS),
+            ("driver_nav_section", DRIVER_NAV_SECTIONS),
+        )
+        active_role = str((st.session_state.get("auth_user") or {}).get("role") or "")
+        for nav_key, options in role_nav_map:
+            if raw_tab in options and (not active_role or nav_key == _nav_key_for_role(active_role)):
+                st.session_state[nav_key] = raw_tab
 
 
 def _apply_pending_nav_update() -> None:
@@ -237,11 +346,14 @@ def _autofill_demo_account(role_key: str, username: str, display_name: str) -> N
 
 
 def _logout_user() -> None:
+    delete_auth_session(st.session_state.get("auth_session_token", ""), db_path=DEFAULT_DB_PATH)
     st.session_state["auth_user"] = None
+    st.session_state["auth_session_token"] = ""
     st.session_state["login_username"] = ""
     st.session_state["login_passcode"] = ""
     st.session_state["login_feedback"] = ("info", "Signed out cleanly. Choose any role below to sign in again.")
     st.session_state["last_feedback"] = None
+    _sync_query_params()
 
 
 def _format_remaining(target_dt: datetime, now: datetime) -> tuple[int, str]:
@@ -424,10 +536,12 @@ _init_session_state()
 _apply_pending_nav_update()
 
 # Automatic background enforcement: catch any claimed batch past its 30-min pickup limit
+# and any unanswered volunteer driver offer past its 15-min timeout.
 auto_reassigned = enforce_pickup_deadlines(
     max_distance_km=float(st.session_state["max_radius_km"]),
     db_path=DEFAULT_DB_PATH,
 )
+enforce_driver_offer_timeouts(db_path=DEFAULT_DB_PATH)
 if auto_reassigned and not st.session_state.get("last_feedback"):
     first_evt = auto_reassigned[0]
     st.session_state["last_feedback"] = _format_reassignment_feedback(
@@ -549,12 +663,19 @@ def _render_login_screen() -> None:
                     )
                     st.rerun()
                 else:
+                    token = create_auth_session(
+                        username=user["username"],
+                        role=user["role"],
+                        db_path=DEFAULT_DB_PATH,
+                    )
                     st.session_state["auth_user"] = user
+                    st.session_state["auth_session_token"] = token
                     st.session_state["login_feedback"] = None
                     st.session_state["last_feedback"] = (
                         "success",
                         f"Signed in as **{user['display_name']}** ({ROLE_LABELS[user['role']]}).",
                     )
+                    _sync_query_params()
                     st.rerun()
         else:
             st.markdown('<div class="sl-section-title">Apply for a Mysuru Partner Account</div>', unsafe_allow_html=True)
@@ -804,6 +925,12 @@ with st.sidebar:
         st.markdown("---")
         if st.button("Reset Demo Data", use_container_width=True, key="admin_reset_demo"):
             seed_database(DEFAULT_DB_PATH, reset=True)
+            fresh_token = create_auth_session(
+                username=auth_user["username"],
+                role=auth_user["role"],
+                db_path=DEFAULT_DB_PATH,
+            )
+            st.session_state["auth_session_token"] = fresh_token
             st.session_state["sim_results"] = None
             st.session_state["ai_status_msg"] = ""
             st.session_state["selected_listing_id"] = None
@@ -811,6 +938,7 @@ with st.sidebar:
                 "success",
                 "Mysuru demo dataset restored with fresh historical records, 4-role accounts, and pending NGO queue.",
             )
+            _sync_query_params()
             st.rerun()
 
 
@@ -823,6 +951,7 @@ zone_center_lat = float(zone_cfg["center_lat"])
 zone_center_lng = float(zone_cfg["center_lng"])
 db_engine_badge = get_database_engine_info()["label"]
 header_ctx = f"{st.session_state['mysuru_zone']} · Radius <= {current_radius:.1f} km · {db_engine_badge}"
+_sync_query_params()
 
 
 # =============================================================================
@@ -1015,7 +1144,7 @@ elif current_section == "Post Surplus":
     render_page_header(
         section="Post Surplus",
         title="Perceive & Post Surplus Food",
-        subtitle="Use one-tap Mysuru kitchen templates or multimodal Google Gemini intake. Non-Veg batches automatically exclude Veg-Only Mysuru NGOs.",
+        subtitle="Use one-tap Mysuru kitchen templates or multimodal OpenRouter AI intake. Non-Veg batches automatically exclude Veg-Only Mysuru NGOs.",
         context_text=header_ctx,
         breadcrumb_prefix="SurplusLink · Admin",
     )
@@ -1149,6 +1278,7 @@ elif current_section == "Match & Escalate":
         selected_label = st.selectbox("Active Listing", option_labels, index=default_idx)
         selected_listing = option_map[selected_label]
         st.session_state["selected_listing_id"] = int(selected_listing["id"])
+        _sync_query_params()
         preview_qty = int(selected_listing["quantity"])
         preview_is_veg = bool(selected_listing["is_veg"])
         preview_lat = float(selected_listing["latitude"])
@@ -1358,10 +1488,16 @@ elif current_section == "Match & Escalate":
                     if acc_res.get("pickup_deadline")
                     else ""
                 )
+                drv_offer = acc_res.get("driver_offer") or {}
+                drv_note = (
+                    f" NGO has no vehicle — sent Priority Driver Offer #{drv_offer['escalated_rank']} to **{drv_offer['driver_name']}**."
+                    if acc_res.get("ngo_needs_driver") and drv_offer.get("created")
+                    else ""
+                )
                 st.session_state["last_feedback"] = (
                     "success",
                     f"**{pending_priority['ngo_name']}** accepted Offer #{pending_priority['escalated_rank']}. "
-                    f"Generated Handover PIN **{acc_res.get('handover_pin', '----')}** · Pickup limit **{deadline_hm}**.",
+                    f"Generated Handover PIN **{acc_res.get('handover_pin', '----')}** · Pickup limit **{deadline_hm}**.{drv_note}",
                 )
                 st.rerun()
 
@@ -1456,39 +1592,207 @@ elif current_section == "Match & Escalate":
                         if acc_res.get("pickup_deadline")
                         else ""
                     )
+                    drv_offer = acc_res.get("driver_offer") or {}
+                    drv_note = (
+                        f" NGO has no vehicle — sent Priority Driver Offer #{drv_offer['escalated_rank']} to **{drv_offer['driver_name']}**."
+                        if acc_res.get("ngo_needs_driver") and drv_offer.get("created")
+                        else ""
+                    )
                     st.session_state["last_feedback"] = (
                         "success",
-                        f"**{b_offer['ngo_name']}** claimed from Broadcast Pool! Handover PIN: **{acc_res.get('handover_pin', '----')}** · Pickup limit **{deadline_hm}**.",
+                        f"**{b_offer['ngo_name']}** claimed from Broadcast Pool! Handover PIN: **{acc_res.get('handover_pin', '----')}** · Pickup limit **{deadline_hm}**.{drv_note}",
                     )
                     st.rerun()
 
         elif selected_listing["status"] == "claimed":
-            st.markdown('<div class="sl-section-title">Pickup Transport & 4-Digit Handover PIN Confirmation</div>', unsafe_allow_html=True)
+            st.markdown('<div class="sl-section-title">Volunteer Driver Opt-In Dispatch &amp; 4-Digit Handover PIN</div>', unsafe_allow_html=True)
             needs_volunteer = accepted_offer is not None and not bool(accepted_offer["has_vehicle"])
             listing_key = str(selected_listing["id"])
 
-            if needs_volunteer:
-                render_callout(
-                    f"**{accepted_offer['ngo_name']}** does not operate its own pickup vehicle. Select an available, capacity-matched Mysuru volunteer driver below.",
-                    kind="warn",
-                )
-
-            drv_statuses = get_volunteer_driver_statuses(
-                quantity=int(selected_listing["quantity"]),
-                exclude_listing_id=int(selected_listing["id"]),
-                db_path=DEFAULT_DB_PATH,
+            with get_connection(DEFAULT_DB_PATH) as conn:
+                driver_offers_for_listing = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM driver_offers WHERE listing_id = ? ORDER BY id DESC",
+                        (int(selected_listing["id"]),),
+                    ).fetchall()
+                ]
+            pending_drv_priority = next(
+                (d for d in driver_offers_for_listing if d["status"] == "pending" and not d["is_broadcast"]),
+                None,
             )
-            volunteer_options = ["NGO Own Vehicle"] + [
-                d["option_label"] for d in drv_statuses if d["eligible"]
+            pending_drv_bcasts = [
+                d for d in driver_offers_for_listing if d["status"] == "pending" and d["is_broadcast"]
             ]
+
             current_assigned = selected_listing.get("assigned_driver")
-            if current_assigned and current_assigned not in volunteer_options:
-                volunteer_options.insert(0, current_assigned)
-            default_idx = 0 if current_assigned else (1 if (needs_volunteer and len(volunteer_options) > 1) else 0)
+            if needs_volunteer and not current_assigned:
+                drv_rank_res = rank_drivers_with_ml(
+                    quantity=int(selected_listing["quantity"]),
+                    donor_lat=preview_lat,
+                    donor_lng=preview_lng,
+                    weekday=selected_listing.get("weekday"),
+                    hour_of_day=cooked_dt.hour,
+                    exclude_listing_id=int(selected_listing["id"]),
+                    perishability_type=preview_perish,
+                    cold_start_alpha=float(chosen_alpha),
+                    db_path=DEFAULT_DB_PATH,
+                )
+                render_callout(
+                    f"**{accepted_offer['ngo_name']}** does not operate its own pickup vehicle. "
+                    "Drivers opt in rather than being assigned automatically. "
+                    + drv_rank_res["why_summary"],
+                    kind="warn",
+                    title="Opt-In Volunteer Driver Ranking & Escalation",
+                )
+                if drv_rank_res["ranked_drivers"]:
+                    drv_df = pd.DataFrame(
+                        [
+                            {
+                                "Rank": idx + 1,
+                                "Driver Name": d["name"],
+                                "Vehicle": d["vehicle"],
+                                "Capacity": d["capacity_meals"],
+                                "Distance (km)": d["distance_km"],
+                                "Predicted Acceptance (%)": d["predicted_acceptance_pct"],
+                                "Reply Speed (min)": d["smoothed_wait_minutes"],
+                                "Score": d["score"],
+                                "Reason": d["explanation"],
+                            }
+                            for idx, d in enumerate(drv_rank_res["ranked_drivers"])
+                        ]
+                    )
+                    render_styled_table(drv_df)
+
+                if pending_drv_priority is not None:
+                    drv_win = _format_priority_window(pending_drv_priority["created_at"], now)
+                    st.caption(
+                        f"Pending Priority Driver Offer #{pending_drv_priority['escalated_rank']}: "
+                        f"**{pending_drv_priority['driver_name']}** (~{float(pending_drv_priority.get('distance_km') or 0.0):.1f} km · {drv_win})"
+                    )
+                    db1, db2, db3 = st.columns(3)
+                    if db1.button("Simulate Driver Accept", key=f"adm_drv_acc_{listing_key}", type="primary", use_container_width=True):
+                        try:
+                            d_res = respond_to_driver_offer(
+                                driver_offer_id=int(pending_drv_priority["id"]),
+                                accepted=True,
+                                reply_minutes=4.0,
+                                outcome="accepted",
+                                db_path=DEFAULT_DB_PATH,
+                            )
+                            st.session_state["last_feedback"] = (
+                                "success",
+                                f"Driver **{d_res['driver_name']}** accepted pickup offer and is now attached as **{d_res['assigned_driver']}**.",
+                            )
+                            st.rerun()
+                        except ValueError as exc:
+                            render_callout(str(exc), kind="danger")
+                    if db2.button("Simulate Driver Decline", key=f"adm_drv_dec_{listing_key}", use_container_width=True):
+                        d_res = respond_to_driver_offer(
+                            driver_offer_id=int(pending_drv_priority["id"]),
+                            accepted=False,
+                            reply_minutes=3.5,
+                            outcome="declined",
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        esc = d_res.get("escalation") or {}
+                        if esc.get("broadcasted"):
+                            st.session_state["last_feedback"] = (
+                                "warn",
+                                f"**{d_res['driver_name']}** declined. Broadcast pickup offer to remaining drivers: {', '.join(esc.get('driver_names', []))}.",
+                            )
+                        elif esc.get("escalated"):
+                            st.session_state["last_feedback"] = (
+                                "warn",
+                                f"**{d_res['driver_name']}** declined. Escalated Priority Driver Offer #{esc['escalated_rank']} to **{esc['driver_name']}**.",
+                            )
+                        else:
+                            st.session_state["last_feedback"] = ("danger", esc.get("reason", "No remaining volunteer drivers available."))
+                        st.rerun()
+                    if db3.button("Simulate Driver 15-Min Timeout", key=f"adm_drv_to_{listing_key}", use_container_width=True):
+                        esc = escalate_driver_offer(
+                            listing_id=int(selected_listing["id"]),
+                            timeout_minutes=15.0,
+                            mark_outcome="ignored",
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        if esc.get("broadcasted"):
+                            st.session_state["last_feedback"] = (
+                                "warn",
+                                f"**{pending_drv_priority['driver_name']}** timed out (15 min). Broadcast pickup offer to: {', '.join(esc.get('driver_names', []))}.",
+                            )
+                        elif esc.get("escalated"):
+                            st.session_state["last_feedback"] = (
+                                "warn",
+                                f"**{pending_drv_priority['driver_name']}** did not reply in 15 min (logged ignored). Escalated to **{esc['driver_name']}**.",
+                            )
+                        else:
+                            st.session_state["last_feedback"] = ("danger", esc.get("reason", "No remaining volunteer drivers available."))
+                        st.rerun()
+                elif pending_drv_bcasts:
+                    st.caption(f"Broadcast Driver Pool Active ({len(pending_drv_bcasts)} driver(s) notified). First driver to accept claims the pickup.")
+                    dcols = st.columns(min(3, len(pending_drv_bcasts)))
+                    for didx, bo in enumerate(pending_drv_bcasts):
+                        if dcols[didx % len(dcols)].button(
+                            f"Accept as {bo['driver_name']}",
+                            key=f"adm_drv_bcast_{bo['id']}",
+                            use_container_width=True,
+                        ):
+                            try:
+                                d_res = respond_to_driver_offer(
+                                    driver_offer_id=int(bo["id"]),
+                                    accepted=True,
+                                    reply_minutes=3.0,
+                                    outcome="accepted",
+                                    db_path=DEFAULT_DB_PATH,
+                                )
+                                st.session_state["last_feedback"] = (
+                                    "success",
+                                    f"Driver **{d_res['driver_name']}** accepted from Broadcast Pool and is attached to Batch #{listing_key}.",
+                                )
+                                st.rerun()
+                            except ValueError as exc:
+                                render_callout(str(exc), kind="danger")
+                else:
+                    if st.button("Dispatch Priority #1 Driver Offer", key=f"adm_drv_dispatch_{listing_key}"):
+                        d_off = create_priority_driver_offer(int(selected_listing["id"]), db_path=DEFAULT_DB_PATH)
+                        st.session_state["last_feedback"] = (
+                            ("success", f"Dispatched Priority Driver Offer #{d_off['escalated_rank']} to **{d_off['driver_name']}**.")
+                            if d_off.get("created")
+                            else ("warn", d_off.get("reason", "No eligible driver available."))
+                        )
+                        st.rerun()
+
+                if driver_offers_for_listing:
+                    with st.expander("Volunteer Driver Offer & Escalation Trail", expanded=False):
+                        drv_trail_df = pd.DataFrame(
+                            [
+                                {
+                                    "Round": "Broadcast" if d["is_broadcast"] else f"Priority #{d['escalated_rank']}",
+                                    "Driver": d["driver_name"],
+                                    "Road km": d["distance_km"],
+                                    "Status": str(d["status"]).replace("_", " ").title(),
+                                    "Reply (min)": f"{d['reply_minutes']:.1f}" if d["reply_minutes"] is not None else "Pending",
+                                    "Dispatched At": d["created_at"],
+                                }
+                                for d in driver_offers_for_listing
+                            ]
+                        )
+                        render_styled_table(drv_trail_df)
+
+            if current_assigned:
+                volunteer_options = [current_assigned, "NGO Own Vehicle"]
+                default_idx = 0
+            elif needs_volunteer:
+                volunteer_options = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
+                default_idx = 0
+            else:
+                volunteer_options = ["NGO Own Vehicle"]
+                default_idx = 0
 
             tr_col, pin_col = st.columns([2, 1])
             chosen_driver = tr_col.selectbox(
-                "Assigned Pickup Transport (Capacity & Availability Filtered)",
+                "Pickup Transport Status",
                 volunteer_options,
                 index=default_idx,
                 key=f"driver_select_{listing_key}",

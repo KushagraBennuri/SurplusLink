@@ -19,6 +19,7 @@ from db import (
     build_fssai_handover_certificate_html,
     build_whatsapp_dispatch_url,
     create_ngo_with_account,
+    create_priority_driver_offer,
     escalate_offer,
     get_donor_summary,
     get_driver_portal_data,
@@ -34,6 +35,7 @@ from db import (
     release_pickup_driver,
     rescind_listing_by_donor,
     resolve_mysuru_coords,
+    respond_to_driver_offer,
     respond_to_offer,
     review_pending_signup,
     set_ngo_verification_status,
@@ -42,14 +44,14 @@ from db import (
 from intake_ai import (
     HINDI_SAMPLE_NOTE,
     KANNADA_SAMPLE_NOTE,
-    clear_gemini_cooldown,
     estimate_portions_from_input,
-    get_gemini_cooldown_status,
+    get_openrouter_status,
     parse_surplus_intake,
     suggest_expiry_window,
     transcribe_voice_intake,
     validate_food_name_and_suggest,
 )
+from ml_engine import rank_drivers_with_ml
 from osm_map import render_mysuru_osm_map
 from ui_theme import (
     render_browser_voice_dictation_widget,
@@ -309,36 +311,36 @@ def render_surplus_composer(
             "Offline / Local Mode (Zero Cloud API Calls — Instant Built-In Parser)",
             value=bool(st.session_state.get(k_offline, False)),
             key=k_offline,
-            help="Skip external Gemini and Groq cloud calls completely and use instant built-in English/Kannada/Hindi parsing, validation, FSSAI expiry rules, and container portion math.",
+            help="Skip external OpenRouter cloud calls completely and use instant built-in English/Kannada/Hindi parsing, validation, FSSAI expiry rules, and container portion math.",
         )
-    cd_status = get_gemini_cooldown_status()
+    or_status = get_openrouter_status()
     with mode_c2:
         if offline_mode:
             st.caption("Active Engine: Local Offline (English / Kannada / Hindi)")
-        elif cd_status["in_cooldown"]:
-            mins_left = max(1, (cd_status["remaining_seconds"] + 59) // 60)
-            active_tier = "Groq Cloud Backup + Local" if cd_status["groq_configured"] else "Instant Local Offline"
-            st.caption(f"Gemini paused ({mins_left}m cooldown) · Active: {active_tier}")
-        else:
-            backup_note = "Groq + Local Backup" if cd_status["groq_configured"] else "Local Offline Backup"
-            st.caption(f"Active Engine: Gemini Primary -> {backup_note}")
-
-    if not offline_mode and cd_status["in_cooldown"]:
-        cd_b1, cd_b2 = st.columns([3.0, 1.0])
-        with cd_b1:
-            render_callout(
-                cd_status["detail"],
-                kind="warn",
-                title="Gemini Auto-Cooldown Active (Instant Fallback Running)",
-            )
-        with cd_b2:
-            if st.button("Retry Gemini Now", use_container_width=True, key=f"{prefix}_retry_gemini_cd"):
-                clear_gemini_cooldown()
-                st.session_state[k_status] = (
-                    "info",
-                    "Gemini cooldown cleared. The next AI action will retry Gemini first.",
+        elif or_status["configured"]:
+            fb_count = len(or_status.get("fallback_models") or [])
+            if fb_count:
+                st.caption(
+                    f"Active Engine: OpenRouter ({or_status['model']} + {fb_count} backup{'s' if fb_count > 1 else ''}) -> Local Fallback"
                 )
-                st.rerun()
+            else:
+                st.caption(f"Active Engine: OpenRouter ({or_status['model']}) -> Local Fallback")
+        else:
+            st.caption("Active Engine: Local Offline Parser (OpenRouter key/model unset)")
+
+    if not offline_mode and not or_status["configured"]:
+        missing_parts = []
+        if not or_status.get("api_key_configured"):
+            missing_parts.append("OPENROUTER_API_KEY")
+        if not or_status.get("model_configured"):
+            missing_parts.append("OPENROUTER_MODEL")
+        missing_str = " and ".join(missing_parts) or "OPENROUTER_API_KEY / OPENROUTER_MODEL"
+        render_callout(
+            f"Set **{missing_str}** in your environment or Streamlit Secrets to enable OpenRouter AI extraction & photo vision. "
+            "Until set, the instant built-in keyword parser and manual editable form remain active.",
+            kind="info",
+            title="OpenRouter Cloud Intake Not Configured",
+        )
 
     sm1, sm2, sm3, sm4 = st.columns(4)
     if sm1.button("Kannada Sample (ಕನ್ನಡ)", use_container_width=True, key=f"{prefix}_load_kn"):
@@ -360,7 +362,7 @@ def render_surplus_composer(
 
     in_col, media_col = st.columns([1.6, 1.1])
     with in_col:
-        st.caption("Primary Voice Intake — Free Live Browser Dictation (English / Kannada / Hindi · Zero API Quota)")
+        st.caption("Primary Voice Intake — Live Browser Dictation via Web Speech API (English / Kannada / Hindi)")
         resolved_theme = (
             theme_mode
             or st.session_state.get("theme_mode")
@@ -375,7 +377,7 @@ def render_surplus_composer(
             placeholder="Example: 45 boxes of veg pulao ready now, OR 4 full catering trays of bisi bele bath",
             height=96,
         )
-        with st.expander("Or Record Audio Clip (Cloud Backup: Gemini -> Groq Whisper)", expanded=False):
+        with st.expander("Parse Dictated Transcript or Recorded Audio", expanded=False):
             if hasattr(st, "audio_input"):
                 audio_clip = st.audio_input(
                     "Record Voice Note (English / Kannada / Hindi)",
@@ -383,12 +385,12 @@ def render_surplus_composer(
                 )
                 if audio_clip is not None:
                     if st.button(
-                        "Transcribe Recorded Audio & Auto-Fill",
+                        "Parse Voice Note & Auto-Fill",
                         type="secondary",
                         use_container_width=True,
                         key=f"{prefix}_voice_btn",
                     ):
-                        with st.spinner("Transcribing voice note (Gemini -> Groq Whisper -> Local)..."):
+                        with st.spinner("Processing voice intake (Web Speech / OpenRouter -> Local)..."):
                             v_res = transcribe_voice_intake(
                                 audio_bytes=audio_clip.getvalue(),
                                 audio_mime=getattr(audio_clip, "type", "audio/wav") or "audio/wav",
@@ -407,14 +409,14 @@ def render_surplus_composer(
                                 "expiry_ok": False,
                             }
                             st.session_state[k_status] = (
-                                "success" if v_res.get("provider") in ("gemini", "groq") else "info",
+                                "success" if v_res.get("provider") == "openrouter" else "info",
                                 v_res["message"],
                             )
                         else:
-                            st.session_state[k_status] = ("warn", v_res.get("message", "Could not transcribe audio."))
+                            st.session_state[k_status] = ("warn", v_res.get("message", "Use Live Browser Dictation above for Kannada/English speech."))
                         st.rerun()
             else:
-                st.caption("Recorded audio requires Streamlit 1.40+; use Live Browser Dictation or type in English, Kannada, or Hindi above.")
+                st.caption("Use Live Browser Dictation (Web Speech API) or type in English, Kannada, or Hindi above.")
 
     with media_col:
         uploaded_photo = st.file_uploader(
@@ -440,7 +442,7 @@ def render_surplus_composer(
     auto_fill_label = (
         "Auto-Fill Details (Offline Local Parser)"
         if offline_mode
-        else "Auto-Fill Details (Gemini / Backup / Local)"
+        else "Auto-Fill Details (OpenRouter AI -> Local)"
     )
     if ai_b1.button(auto_fill_label, type="secondary", use_container_width=True, key=f"{prefix}_ai_parse_btn"):
         img_bytes = uploaded_photo.getvalue() if uploaded_photo is not None else None
@@ -448,7 +450,7 @@ def render_surplus_composer(
         spinner_msg = (
             "Parsing surplus note with built-in offline parser..."
             if offline_mode
-            else "Extracting surplus details (Gemini -> Backup -> Local)..."
+            else "Extracting surplus details (OpenRouter AI -> Local Parser)..."
         )
         with st.spinner(spinner_msg):
             parsed = parse_surplus_intake(
@@ -467,7 +469,7 @@ def render_surplus_composer(
                 "expiry_ok": False,
             }
             st.session_state[k_status] = (
-                "success" if parsed["source"] in ("gemini_direct", "groq_backup") else "info",
+                "success" if parsed.get("provider") == "openrouter" else "info",
                 parsed["message"],
             )
         else:
@@ -497,9 +499,8 @@ def render_surplus_composer(
                 offline_mode=offline_mode,
             )
         src_map = {
-            "gemini_vision": "Gemini Vision",
-            "gemini_direct": "Gemini AI",
-            "groq_backup": "Groq Backup",
+            "openrouter_vision": "OpenRouter Vision",
+            "openrouter": "OpenRouter AI",
             "offline_mode": "Offline Vessel Math",
             "container_heuristic": "Local Vessel Math",
         }
@@ -676,8 +677,7 @@ def render_surplus_composer(
         st.session_state[k_safe] = rec_hours
 
     exp_src_label = {
-        "gemini_direct": "Gemini AI",
-        "groq_backup": "Groq Backup",
+        "openrouter": "OpenRouter AI",
         "fssai_rule_advisor": "FSSAI Rule Advisor",
     }.get(str(expiry_advice.get("source", "")), "FSSAI Rule Advisor")
 
@@ -701,11 +701,11 @@ def render_surplus_composer(
             st.rerun()
         if not offline_mode:
             if st.button(
-                "Refine with AI (Gemini / Backup)",
+                "Refine with AI (OpenRouter)",
                 use_container_width=True,
                 key=f"{prefix}_refine_expiry_ai",
             ):
-                with st.spinner("Refining expiry window with AI..."):
+                with st.spinner("Refining expiry window with OpenRouter AI..."):
                     ai_exp = suggest_expiry_window(
                         food_name=food_item_val,
                         perishability_type=perish_choice,
@@ -716,13 +716,13 @@ def render_surplus_composer(
                     )
                 ai_exp["_sig"] = exp_sig
                 st.session_state[exp_cache_key] = ai_exp
-                if ai_exp.get("provider") in ("gemini", "groq"):
+                if ai_exp.get("provider") == "openrouter":
                     st.session_state[k_status] = (
                         "success",
-                        f"Expiry window refined via {ai_exp['provider'].title()} AI ({ai_exp['recommended_hours']:g}h).",
+                        f"Expiry window refined via OpenRouter AI ({ai_exp['recommended_hours']:g}h).",
                     )
                 else:
-                    fb = ai_exp.get("fallback_reason") or "no_gemini_key"
+                    fb = ai_exp.get("fallback_reason") or "openrouter_unconfigured"
                     st.session_state[k_status] = (
                         "info",
                         f"AI expiry refinement fell back to FSSAI rules ({fb.replace('_', ' ')}): {ai_exp['recommended_hours']:g}h recommended.",
@@ -1128,19 +1128,36 @@ def render_donor_portal(
                     ]
                 )
 
-                vol_opts, drv_statuses = _build_transport_options(
-                    quantity=int(item["quantity"]),
-                    listing_id=lid,
-                    current_assigned=item.get("assigned_driver"),
-                )
                 needs_vol = not bool(accepted["has_vehicle"])
-                default_idx = 0 if item.get("assigned_driver") else (1 if (needs_vol and len(vol_opts) > 1) else 0)
+                pending_drv = item.get("pending_driver_offer")
+                pending_drv_b = item.get("pending_driver_broadcasts") or []
+                if needs_vol and not item.get("assigned_driver"):
+                    if pending_drv:
+                        render_callout(
+                            f"**{accepted['ngo_name']}** has no pickup vehicle. Opt-in Priority Offer #{pending_drv['escalated_rank']} "
+                            f"is currently open to **{pending_drv['driver_name']}** (~{float(pending_drv.get('distance_km') or 0.0):.1f} km).",
+                            kind="info",
+                            title="Awaiting Volunteer Driver Opt-In",
+                        )
+                    elif pending_drv_b:
+                        render_callout(
+                            f"**{accepted['ngo_name']}** has no pickup vehicle. Pickup offer is broadcast to **{len(pending_drv_b)}** eligible volunteer driver(s).",
+                            kind="warn",
+                            title="Broadcast Volunteer Driver Pool",
+                        )
+
+                if item.get("assigned_driver"):
+                    vol_opts = [item["assigned_driver"], "NGO Own Vehicle"]
+                elif needs_vol:
+                    vol_opts = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
+                else:
+                    vol_opts = ["NGO Own Vehicle"]
 
                 t_col, pin_col = st.columns([2, 1])
                 chosen_driver = t_col.selectbox(
-                    "Pickup Transport (Capacity & Availability Filtered)",
+                    "Pickup Transport Status",
                     options=vol_opts,
-                    index=default_idx,
+                    index=0,
                     key=f"donor_drv_{lid}",
                 )
                 entered_pin = pin_col.text_input(
@@ -1454,10 +1471,16 @@ def render_ngo_portal(
                     )
                     dl_hm = datetime.fromisoformat(acc_res["pickup_deadline"]).strftime("%H:%M") if acc_res.get("pickup_deadline") else ""
                     pin_code = acc_res.get("handover_pin", "----")
+                    drv_offer = acc_res.get("driver_offer") or {}
+                    drv_note = (
+                        f" Sent Priority Driver Offer #{drv_offer['escalated_rank']} to **{drv_offer['driver_name']}**."
+                        if acc_res.get("ngo_needs_driver") and drv_offer.get("created")
+                        else ""
+                    )
                     st.session_state["last_feedback"] = (
                         "success",
                         f"Accepted **Batch #{lid} ({offer['food_item']})** from **{offer['donor_name']}**. "
-                        f"Your 4-digit Pickup Handover PIN is **{pin_code}**. Collect before **{dl_hm}** ({PICKUP_WINDOW_MINUTES}-min limit).",
+                        f"Your 4-digit Pickup Handover PIN is **{pin_code}**. Collect before **{dl_hm}** ({PICKUP_WINDOW_MINUTES}-min limit).{drv_note}",
                     )
                     _queue_nav("ngo_nav_section", "My Claimed Pickups")
                     st.rerun()
@@ -1511,9 +1534,15 @@ def render_ngo_portal(
                     )
                     dl_hm = datetime.fromisoformat(acc_res["pickup_deadline"]).strftime("%H:%M") if acc_res.get("pickup_deadline") else ""
                     pin_code = acc_res.get("handover_pin", "----")
+                    drv_offer = acc_res.get("driver_offer") or {}
+                    drv_note = (
+                        f" Sent Priority Driver Offer #{drv_offer['escalated_rank']} to **{drv_offer['driver_name']}**."
+                        if acc_res.get("ngo_needs_driver") and drv_offer.get("created")
+                        else ""
+                    )
                     st.session_state["last_feedback"] = (
                         "success",
-                        f"Claimed **Batch #{lid}** from Broadcast Pool! Handover PIN: **{pin_code}**. Collect before **{dl_hm}**.",
+                        f"Claimed **Batch #{lid}** from Broadcast Pool! Handover PIN: **{pin_code}**. Collect before **{dl_hm}**.{drv_note}",
                     )
                     _queue_nav("ngo_nav_section", "My Claimed Pickups")
                     st.rerun()
@@ -1604,27 +1633,71 @@ def render_ngo_portal(
             )
 
             needs_vol = not bool(ngo["has_vehicle"])
+            pending_drv = pk.get("pending_driver_offer")
+            pending_drv_b = pk.get("pending_driver_broadcasts") or []
+
             if pk.get("assigned_driver"):
                 render_callout(
-                    f"Transport assigned: **{pk['assigned_driver']}**. Show Handover PIN **{pk.get('handover_pin') or '----'}** at **{pk['donor_name']}**.",
+                    f"Volunteer driver accepted & attached: **{pk['assigned_driver']}**. Handover PIN **{pk.get('handover_pin') or '----'}** is active for **{pk['donor_name']}**.",
                     kind="success",
                 )
             elif needs_vol:
-                render_callout(
-                    f"**{ngo['name']}** relies on Mysuru volunteer transport. Request a capacity-matched available driver below, or a volunteer driver can claim this job directly from the **Volunteer Driver Portal**.",
-                    kind="warn",
+                drv_rank_res = rank_drivers_with_ml(
+                    quantity=int(pk["quantity"]),
+                    donor_lat=float(pk["donor_lat"]),
+                    donor_lng=float(pk["donor_lng"]),
+                    exclude_listing_id=lid,
+                    perishability_type=str(pk.get("perishability_type") or "perishable"),
+                    db_path=DEFAULT_DB_PATH,
                 )
+                if pending_drv:
+                    drv_dl = datetime.fromisoformat(pending_drv["created_at"]) + timedelta(minutes=15)
+                    _, drv_win = _format_window_countdown(drv_dl, now, "Ready to escalate")
+                    render_callout(
+                        f"**{ngo['name']}** relies on opt-in volunteer transport. Priority Driver Offer #{pending_drv['escalated_rank']} "
+                        f"is currently waiting for **{pending_drv['driver_name']}** ({drv_win}). Only a driver who accepts is attached.",
+                        kind="warn",
+                        title="Awaiting Volunteer Driver Opt-In",
+                    )
+                elif pending_drv_b:
+                    render_callout(
+                        f"**{ngo['name']}** relies on opt-in volunteer transport. Broadcast Driver Pool is open to **{len(pending_drv_b)}** eligible volunteer driver(s).",
+                        kind="warn",
+                        title="Broadcast Volunteer Driver Pool Open",
+                    )
+                else:
+                    render_callout(
+                        f"**{ngo['name']}** relies on Mysuru volunteer transport. Send an opt-in offer to the top-ranked available driver below.",
+                        kind="warn",
+                    )
+                if drv_rank_res["ranked_drivers"]:
+                    render_styled_table(
+                        [
+                            {
+                                "Rank": idx + 1,
+                                "Driver": d["name"],
+                                "Vehicle": d["vehicle"],
+                                "Dist (km)": d["distance_km"],
+                                "Pred Accept %": d["predicted_acceptance_pct"],
+                                "Reply (min)": d["smoothed_wait_minutes"],
+                                "Score": d["score"],
+                                "Reason": d["explanation"],
+                            }
+                            for idx, d in enumerate(drv_rank_res["ranked_drivers"])
+                        ]
+                    )
 
-            vol_opts, drv_statuses = _build_transport_options(
-                quantity=int(pk["quantity"]),
-                listing_id=lid,
-                current_assigned=pk.get("assigned_driver"),
-            )
-            default_idx = 0 if pk.get("assigned_driver") else (1 if (needs_vol and len(vol_opts) > 1) else 0)
+            if pk.get("assigned_driver"):
+                vol_opts = [pk["assigned_driver"], "NGO Own Vehicle"]
+            elif needs_vol:
+                vol_opts = ["Awaiting Volunteer Driver Accept", "NGO Own Vehicle"]
+            else:
+                vol_opts = ["NGO Own Vehicle"]
+
             chosen_driver = st.selectbox(
-                "Pickup Transport (Filtered by Capacity & Live Availability)",
+                "Pickup Transport Status",
                 options=vol_opts,
-                index=default_idx,
+                index=0,
                 key=f"ngo_pk_drv_{lid}",
             )
 
@@ -1635,18 +1708,15 @@ def render_ngo_portal(
             )
 
             act_c1, act_c2 = st.columns(2)
-            if chosen_driver != "NGO Own Vehicle" and chosen_driver != pk.get("assigned_driver"):
-                drv_name = chosen_driver.split(" — ")[0].strip()
-                if act_c1.button(f"Assign Volunteer Driver ({drv_name})", key=f"ngo_assign_drv_{lid}", use_container_width=True):
-                    try:
-                        assign_pickup_driver(lid, drv_name, db_path=DEFAULT_DB_PATH)
-                        st.session_state["last_feedback"] = (
-                            "success",
-                            f"Assigned **{drv_name}** to Batch #{lid}. They can now view the route and Handover PIN in the Volunteer Driver Portal.",
-                        )
-                        st.rerun()
-                    except ValueError as exc:
-                        render_callout(str(exc), kind="danger")
+            if needs_vol and not pk.get("assigned_driver") and not pending_drv and not pending_drv_b:
+                if act_c1.button("Send Opt-In Offer to Top-Ranked Driver", key=f"ngo_offer_drv_{lid}", use_container_width=True):
+                    d_off = create_priority_driver_offer(lid, db_path=DEFAULT_DB_PATH)
+                    st.session_state["last_feedback"] = (
+                        ("success", f"Dispatched Priority Driver Offer #{d_off['escalated_rank']} to **{d_off['driver_name']}**.")
+                        if d_off.get("created")
+                        else ("warn", d_off.get("reason", "No eligible driver available."))
+                    )
+                    st.rerun()
 
             if act_c2.button("Mark Collected & Delivered (Auto-Verify My PIN)", key=f"ngo_done_{lid}", type="primary", use_container_width=True):
                 try:
@@ -1813,6 +1883,10 @@ def render_driver_portal(
             render_callout(fb_msg, kind=fb_kind)
             st.session_state["last_feedback"] = None
 
+        incoming_offers = data.get("incoming_driver_offers") or []
+        offered_lids = {int(o["listing_id"]) for o in incoming_offers}
+        other_open_pickups = [p for p in data["available_pickups"] if int(p["listing_id"]) not in offered_lids]
+
         render_kpi_grid(
             [
                 {"label": "Vehicle Capacity", "value": f"{driver['capacity_meals']} meals", "sub": driver["vehicle"]},
@@ -1823,10 +1897,10 @@ def render_driver_portal(
                     "tone": "warn" if driver["is_busy"] else "positive",
                 },
                 {
-                    "label": "Matching Pickups Open",
-                    "value": f"{len(data['available_pickups'])}",
-                    "sub": f"Filtered to <= {driver['capacity_meals']} meals",
-                    "tone": "positive" if data["available_pickups"] else "",
+                    "label": "Pending Pickup Offers",
+                    "value": f"{len(incoming_offers)}",
+                    "sub": f"{len(other_open_pickups)} additional open batch(es)",
+                    "tone": "positive" if (incoming_offers or other_open_pickups) else "",
                 },
                 {"label": "Completed Rescues", "value": f"{data['total_trips']}", "sub": f"{data['total_meals_transported']:,} meals transported"},
             ]
@@ -1854,15 +1928,79 @@ def render_driver_portal(
                 kind="info",
             )
 
-        st.markdown('<div class="sl-section-title">Claimed Pickups Matching Your Vehicle Capacity</div>', unsafe_allow_html=True)
-        if not data["available_pickups"]:
+        st.markdown('<div class="sl-section-title">Incoming Opt-In Pickup Offers Addressed to You</div>', unsafe_allow_html=True)
+        if not incoming_offers:
             render_callout(
-                "No unassigned claimed pickups matching your vehicle capacity right now. "
-                "Once a Mysuru NGO claims a surplus batch needing transport, it appears here immediately.",
+                "No exclusive priority or broadcast pickup offers are waiting for your reply right now.",
                 kind="info",
             )
         else:
-            for item in data["available_pickups"]:
+            for d_off in incoming_offers:
+                doff_id = int(d_off["driver_offer_id"])
+                lid = int(d_off["listing_id"])
+                win_dl = datetime.fromisoformat(d_off["offer_created_at"]) + timedelta(minutes=15)
+                _, win_label = _format_window_countdown(win_dl, now, "00:00 (Expiring)")
+                p_dl = datetime.fromisoformat(d_off["pickup_deadline"]) if d_off.get("pickup_deadline") else now + timedelta(minutes=PICKUP_WINDOW_MINUTES)
+                _, p_label = _format_window_countdown(p_dl, now, "Overdue")
+                badge_title = "Broadcast Pickup Offer" if d_off.get("is_broadcast") else f"Priority Pickup Offer #{d_off['escalated_rank']}"
+                render_callout(
+                    f"**Batch #{lid}: {d_off['food_item']}** ({d_off['quantity']} meals · {'Veg' if d_off['is_veg'] else 'Non-Veg'}) · "
+                    f"**Pickup:** {d_off['donor_name']} ({d_off['donor_location']}) → **Drop-off:** {d_off.get('ngo_name') or 'NGO'} ({d_off.get('ngo_location') or ''}) · "
+                    f"~**{float(d_off.get('pickup_distance_km') or d_off['distance_km']):.1f} km** to kitchen · Reply window: **{win_label}** · Pickup deadline: **{p_label}**.",
+                    kind="warn" if d_off.get("is_broadcast") else "info",
+                    title=badge_title,
+                )
+                d_c1, d_c2 = st.columns(2)
+                elapsed_min = max(1.0, min(15.0, (now - datetime.fromisoformat(d_off["offer_created_at"])).total_seconds() / 60.0))
+                if d_c1.button(f"Accept Pickup (Batch #{lid})", key=f"drv_offer_acc_{doff_id}", type="primary", use_container_width=True):
+                    try:
+                        respond_to_driver_offer(
+                            driver_offer_id=doff_id,
+                            accepted=True,
+                            reply_minutes=round(elapsed_min, 1),
+                            outcome="accepted",
+                            db_path=DEFAULT_DB_PATH,
+                        )
+                        st.session_state["last_feedback"] = (
+                            "success",
+                            f"You accepted **Batch #{lid}**! Your vehicle is now locked on this pickup. View your OpenStreetMap route and 4-digit Handover PIN.",
+                        )
+                        _queue_nav("driver_nav_section", "My Active Pickup")
+                        st.rerun()
+                    except ValueError as exc:
+                        render_callout(str(exc), kind="danger")
+                if d_c2.button(f"Decline Pickup (Batch #{lid})", key=f"drv_offer_dec_{doff_id}", use_container_width=True):
+                    dec_res = respond_to_driver_offer(
+                        driver_offer_id=doff_id,
+                        accepted=False,
+                        reply_minutes=round(elapsed_min, 1),
+                        outcome="declined",
+                        db_path=DEFAULT_DB_PATH,
+                    )
+                    esc = dec_res.get("escalation") or {}
+                    esc_msg = (
+                        f" Escalated to **{esc['driver_name']}**."
+                        if esc.get("escalated") and esc.get("driver_name")
+                        else (" Opened Broadcast Pool to remaining Mysuru drivers." if esc.get("broadcasted") else "")
+                    )
+                    st.session_state["last_feedback"] = (
+                        "info",
+                        f"Declined pickup offer for **Batch #{lid}**.{esc_msg}",
+                    )
+                    st.rerun()
+
+        st.markdown('<div class="sl-section-title">Other Open Claimed Pickups Matching Your Vehicle Capacity</div>', unsafe_allow_html=True)
+        if not other_open_pickups:
+            if not incoming_offers:
+                render_callout(
+                    "No unassigned claimed pickups matching your vehicle capacity right now. "
+                    "Once a Mysuru NGO needing transport claims a surplus batch, an opt-in offer is sent to ranked drivers.",
+                    kind="info",
+                )
+            else:
+                st.caption("All unassigned batches matching your capacity are listed in your Incoming Opt-In Pickup Offers above.")
+        else:
+            for item in other_open_pickups:
                 lid = int(item["listing_id"])
                 p_dl = datetime.fromisoformat(item["pickup_deadline"]) if item.get("pickup_deadline") else now + timedelta(minutes=PICKUP_WINDOW_MINUTES)
                 _, p_label = _format_window_countdown(p_dl, now, "Overdue")

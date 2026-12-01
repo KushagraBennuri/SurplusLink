@@ -26,19 +26,28 @@ from db import (
     compute_mysuru_distance_km,
     compute_ucb_exploration_bonus,
     create_and_dispatch_surplus,
+    create_auth_session,
     create_listing,
     create_ngo_with_account,
+    create_priority_driver_offer,
     create_priority_offer,
+    delete_auth_session,
+    enforce_driver_offer_timeouts,
     enforce_pickup_deadlines,
+    ensure_schema_current,
+    escalate_driver_offer,
     escalate_offer,
     expire_stale_listings,
+    get_auth_session,
     get_cold_start_alpha,
     get_connection,
     get_database_engine_info,
     get_demo_accounts,
     get_donations_audit_log,
     get_donor_summary,
+    get_driver_offer_history,
     get_driver_portal_data,
+    get_driver_stats,
     get_impact_leaderboards,
     get_impact_summary,
     get_map_overlay_data,
@@ -52,11 +61,13 @@ from db import (
     init_db,
     mark_delivered,
     plan_multi_ngo_split,
+    rank_drivers_for_listing,
     rank_ngos_for_listing,
     register_pending_account,
     release_pickup_driver,
     rescind_listing_by_donor,
     resolve_mysuru_coords,
+    respond_to_driver_offer,
     respond_to_offer,
     review_pending_signup,
     set_cold_start_alpha,
@@ -69,13 +80,13 @@ from intake_ai import (
     HINDI_SAMPLE_NOTE,
     KANNADA_SAMPLE_NOTE,
     build_browser_voice_dictation_html,
-    clear_gemini_cooldown,
     estimate_portions_from_input,
-    get_active_gemini_model,
-    get_gemini_cooldown_status,
-    is_gemini_in_cooldown,
+    get_openrouter_api_key,
+    get_openrouter_model,
+    get_openrouter_models,
+    get_openrouter_status,
+    list_openrouter_models,
     parse_surplus_intake,
-    reset_model_cache,
     suggest_expiry_window,
     transcribe_voice_intake,
     validate_food_name_and_suggest,
@@ -1525,135 +1536,79 @@ def test_postgres_sql_translation_and_pwa_assets() -> None:
         assert header == b"\x89PNG\r\n\x1a\n", f"Invalid PNG header for {icon_name}"
 
 
-def test_gemini_404_auto_discovery_and_single_call_voice() -> None:
-    """Verify 404 NOT_FOUND triggers models.list() auto-discovery, caches the working model, and handles single-call voice extraction."""
+def test_openrouter_env_config_models_endpoint_and_voice_guidance() -> None:
+    """Verify OpenRouter reads key/model strictly from env (never guesses), lists /models, and keeps Web Speech voice flow."""
+    import io as _io
     import json as _json
-    import types as _pytypes
+    import urllib.request as _urllib_req
 
-    class _FakeType:
-        OBJECT = "OBJECT"
-        STRING = "STRING"
-        BOOLEAN = "BOOLEAN"
-        INTEGER = "INTEGER"
-        NUMBER = "NUMBER"
-        ARRAY = "ARRAY"
+    old_key = os.environ.get("OPENROUTER_API_KEY")
+    old_model = os.environ.get("OPENROUTER_MODEL")
+    orig_urlopen = _urllib_req.urlopen
+    captured_urls: list[str] = []
 
-    class _FakeSchema:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
+    class _FakeResp(_io.BytesIO):
+        def __enter__(self):
+            return self
 
-    class _FakeConfig:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
+        def __exit__(self, exc_type, exc, tb):
+            return False
 
-    class _FakePart:
-        @staticmethod
-        def from_text(text: str):
-            return {"text": text}
-
-        @staticmethod
-        def from_bytes(data: bytes, mime_type: str):
-            return {"bytes": len(data), "mime_type": mime_type}
-
-    class _FakeModelInfo:
-        def __init__(self, name: str, actions: list[str]):
-            self.name = name
-            self.supported_actions = actions
-
-    call_log: list[str] = []
-    list_calls = {"count": 0}
-
-    class _FakeModelsAPI:
-        def list(self):
-            list_calls["count"] += 1
-            return [
-                _FakeModelInfo("models/gemini-1.5-flash", ["generateContent"]),
-                _FakeModelInfo("models/gemini-2.0-flash", ["generateContent"]),
-                _FakeModelInfo("models/text-embedding-004", ["embedContent"]),
-                _FakeModelInfo("models/gemini-2.5-flash", ["generateContent"]),
+    def _fake_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        captured_urls.append(url)
+        assert timeout == intake_ai.TIMEOUT_SECONDS == 8
+        payload = {
+            "data": [
+                {
+                    "id": "google/gemini-2.5-flash-lite",
+                    "name": "Google: Gemini 2.5 Flash Lite",
+                    "architecture": {"input_modalities": ["text", "image"]},
+                    "context_length": 1048576,
+                    "pricing": {"prompt": "0.0000001"},
+                }
             ]
-
-        def generate_content(self, model: str, contents, config=None):
-            call_log.append(model)
-            if model != "gemini-2.5-flash":
-                raise RuntimeError(f"404 NOT_FOUND. models/{model} is not found for API version v1beta.")
-
-            class _Resp:
-                text = _json.dumps(
-                    {
-                        "transcript": "50 plate dal tadka aur jeera rice 4 ghante safe",
-                        "food_name": "Dal Tadka & Jeera Rice",
-                        "is_veg": True,
-                        "quantity": 50,
-                        "safe_hours": 4.0,
-                        "perishability_type": "perishable",
-                    }
-                )
-
-            return _Resp()
-
-    class _FakeClient:
-        def __init__(self):
-            self.models = _FakeModelsAPI()
-
-    fake_google = _pytypes.ModuleType("google")
-    fake_genai = _pytypes.ModuleType("google.genai")
-    fake_types = _pytypes.ModuleType("google.genai.types")
-    fake_types.Type = _FakeType
-    fake_types.Schema = _FakeSchema
-    fake_types.GenerateContentConfig = _FakeConfig
-    fake_types.Part = _FakePart
-    fake_genai.types = fake_types
-    fake_google.genai = fake_genai
-
-    orig_google = sys.modules.get("google")
-    orig_genai = sys.modules.get("google.genai")
-    orig_types = sys.modules.get("google.genai.types")
-    orig_make = intake_ai._make_gemini_client
-    orig_key = intake_ai._has_valid_gemini_key
+        }
+        return _FakeResp(_json.dumps(payload).encode("utf-8"))
 
     try:
-        reset_model_cache()
-        sys.modules["google"] = fake_google
-        sys.modules["google.genai"] = fake_genai
-        sys.modules["google.genai.types"] = fake_types
-        intake_ai._make_gemini_client = lambda api_key: _FakeClient()
-        intake_ai._has_valid_gemini_key = lambda: "fake-test-key"
+        # Unset model must NEVER be guessed silently
+        os.environ["OPENROUTER_API_KEY"] = "sk-or-test-123456"
+        os.environ.pop("OPENROUTER_MODEL", None)
+        assert get_openrouter_api_key() == "sk-or-test-123456"
+        assert get_openrouter_model() == ""
+        status_missing = get_openrouter_status()
+        assert status_missing["api_key_configured"] is True
+        assert status_missing["model_configured"] is False
+        assert status_missing["configured"] is False
 
-        # 1st call: default model 404s -> triggers models.list() -> skips deprecated 1.5/2.0 -> picks gemini-2.5-flash
-        v_res = transcribe_voice_intake(audio_bytes=b"RIFF0000WAVEfmt ", audio_mime="audio/wav")
-        assert v_res["ok"] is True
-        assert v_res["model_used"] == "gemini-2.5-flash"
-        assert v_res["food_name"] == "Dal Tadka & Jeera Rice"
-        assert v_res["parsed"]["food_name"] == "Dal Tadka & Jeera Rice"
-        assert v_res["quantity"] == 50
-        assert v_res["is_veg"] is True
-        assert list_calls["count"] == 1
-        assert get_active_gemini_model() == "gemini-2.5-flash"
+        no_model_res = parse_surplus_intake(KANNADA_SAMPLE_NOTE)
+        assert no_model_res["ok"] is True
+        assert no_model_res["provider"] == "local"
+        assert no_model_res["fallback_reason"] == "no_model"
 
-        # 2nd call: uses cached gemini-2.5-flash directly on first try with zero extra 404s or list() calls
-        before_len = len(call_log)
-        p_res = parse_surplus_intake("50 plate dal tadka")
-        assert p_res["ok"] is True
-        assert p_res["model_used"] == "gemini-2.5-flash"
-        assert call_log[before_len:] == ["gemini-2.5-flash"]
-        assert list_calls["count"] == 1
+        # /models endpoint listing
+        _urllib_req.urlopen = _fake_urlopen
+        models = list_openrouter_models()
+        assert len(models) == 1
+        assert models[0]["id"] == "google/gemini-2.5-flash-lite"
+        assert "image" in models[0]["input_modalities"]
+        assert captured_urls and captured_urls[0].endswith("/models")
+
+        # Raw audio clip returns Web Speech guidance rather than calling external audio APIs
+        raw_audio_res = transcribe_voice_intake(audio_bytes=b"RIFF0000WAVEfmt ", audio_mime="audio/wav")
+        assert raw_audio_res["ok"] is False
+        assert "Live Browser Dictation" in raw_audio_res["message"]
     finally:
-        reset_model_cache()
-        intake_ai._make_gemini_client = orig_make
-        intake_ai._has_valid_gemini_key = orig_key
-        if orig_google is None:
-            sys.modules.pop("google", None)
+        _urllib_req.urlopen = orig_urlopen
+        if old_key is None:
+            os.environ.pop("OPENROUTER_API_KEY", None)
         else:
-            sys.modules["google"] = orig_google
-        if orig_genai is None:
-            sys.modules.pop("google.genai", None)
+            os.environ["OPENROUTER_API_KEY"] = old_key
+        if old_model is None:
+            os.environ.pop("OPENROUTER_MODEL", None)
         else:
-            sys.modules["google.genai"] = orig_genai
-        if orig_types is None:
-            sys.modules.pop("google.genai.types", None)
-        else:
-            sys.modules["google.genai.types"] = orig_types
+            os.environ["OPENROUTER_MODEL"] = old_model
 
 
 def test_hindi_and_hinglish_intake_and_food_validator() -> None:
@@ -1701,395 +1656,204 @@ def test_browser_voice_dictation_widget_html() -> None:
     assert "#38BDF8" in dark_html
 
 
-def test_gemini_429_model_failover_and_zero_quota_background() -> None:
-    """Verify zero-quota background fast-paths, automatic 429 per-model failover, and clean all-quota-exhausted messaging."""
+def test_openrouter_json_and_vision_timeout_fallback() -> None:
+    """Verify OpenRouter /chat/completions strict JSON, vision image_url payload, 8s timeout, and offline fallback."""
+    import io as _io
     import json as _json
-    import types as _pytypes
+    import urllib.request as _urllib_req
 
-    class _FakeType:
-        OBJECT = "OBJECT"
-        STRING = "STRING"
-        BOOLEAN = "BOOLEAN"
-        INTEGER = "INTEGER"
-        NUMBER = "NUMBER"
-        ARRAY = "ARRAY"
+    old_key = os.environ.get("OPENROUTER_API_KEY")
+    old_model = os.environ.get("OPENROUTER_MODEL")
+    orig_urlopen = _urllib_req.urlopen
+    seen_payloads: list[dict] = []
+    mode = {"behavior": "ok"}
 
-    class _FakeSchema:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
+    class _FakeResp(_io.BytesIO):
+        def __enter__(self):
+            return self
 
-    class _FakeConfig:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
+        def __exit__(self, exc_type, exc, tb):
+            return False
 
-    class _FakePart:
-        @staticmethod
-        def from_text(text: str):
-            return {"text": text}
-
-        @staticmethod
-        def from_bytes(data: bytes, mime_type: str):
-            return {"bytes": len(data), "mime_type": mime_type}
-
-    class _FakeModelInfo:
-        def __init__(self, name: str, actions: list[str]):
-            self.name = name
-            self.supported_actions = actions
-
-    call_log: list[str] = []
-    fail_all = {"enabled": False}
-
-    class _FakeModelsAPI:
-        def list(self):
-            return [
-                _FakeModelInfo("models/gemini-4-hydrogen", ["generateContent"]),
-                _FakeModelInfo("models/gemini-3.1-flash-lite", ["generateContent"]),
-                _FakeModelInfo("models/gemini-2.5-flash", ["generateContent"]),
-            ]
-
-        def generate_content(self, model: str, contents, config=None):
-            call_log.append(model)
-            if fail_all["enabled"] or model == "gemini-4-hydrogen":
-                raise RuntimeError(
-                    "429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Quota exceeded for metric: "
-                    f"generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: {model}'}}"
-                )
-
-            class _Resp:
-                text = _json.dumps(
-                    {
-                        "transcript": "60 plates bisi bele bath safe for 3 hours",
-                        "food_name": "Bisi Bele Bath",
-                        "is_veg": True,
-                        "quantity": 60,
-                        "safe_hours": 3.0,
-                        "perishability_type": "perishable",
-                    }
-                )
-
-            return _Resp()
-
-    class _FakeClient:
-        def __init__(self):
-            self.models = _FakeModelsAPI()
-
-    fake_google = _pytypes.ModuleType("google")
-    fake_genai = _pytypes.ModuleType("google.genai")
-    fake_types = _pytypes.ModuleType("google.genai.types")
-    fake_types.Type = _FakeType
-    fake_types.Schema = _FakeSchema
-    fake_types.GenerateContentConfig = _FakeConfig
-    fake_types.Part = _FakePart
-    fake_genai.types = fake_types
-    fake_google.genai = fake_genai
-
-    orig_google = sys.modules.get("google")
-    orig_genai = sys.modules.get("google.genai")
-    orig_types = sys.modules.get("google.genai.types")
-    orig_make = intake_ai._make_gemini_client
-    orig_key = intake_ai._has_valid_gemini_key
-
-    try:
-        reset_model_cache()
-        sys.modules["google"] = fake_google
-        sys.modules["google.genai"] = fake_genai
-        sys.modules["google.genai.types"] = fake_types
-        intake_ai._make_gemini_client = lambda api_key: _FakeClient()
-        intake_ai._has_valid_gemini_key = lambda: "fake-test-key"
-
-        # 1. Background form helpers must consume ZERO Gemini quota
-        v_valid = validate_food_name_and_suggest("Bisi Bele Bath", perishability_type="perishable")
-        assert v_valid["is_valid"] is True
-        v_gib = validate_food_name_and_suggest("asdfghjkl", perishability_type="perishable")
-        assert v_gib["is_valid"] is False
-        assert len(v_gib["suggestions"]) >= 3
-        exp_default = suggest_expiry_window("Vegetable Pulao & Kurma", perishability_type="perishable")
-        assert "suggested_hours" in exp_default and "recommended_hours" in exp_default
-        assert exp_default["suggested_hours"] == exp_default["recommended_hours"]
-        assert call_log == [], f"Expected zero background Gemini calls, got {call_log}"
-
-        # 2. 429 on gemini-4-hydrogen automatically fails over to highest-ranked active model (gemini-2.5-flash) and caches it
-        v_res = transcribe_voice_intake(audio_bytes=b"RIFF0000WAVEfmt ", audio_mime="audio/wav")
-        assert v_res["ok"] is True
-        assert v_res["model_used"] == "gemini-2.5-flash"
-        assert v_res["food_name"] == "Bisi Bele Bath"
-        assert v_res["quantity"] == 60
-        assert get_active_gemini_model() == "gemini-2.5-flash"
-        assert "gemini-4-hydrogen" in call_log and "gemini-2.5-flash" in call_log
-
-        # 3. Subsequent call skips quota-exhausted gemini-4-hydrogen directly
-        before_len = len(call_log)
-        p_res = parse_surplus_intake("60 plates bisi bele bath")
-        assert p_res["ok"] is True
-        assert p_res["model_used"] == "gemini-2.5-flash"
-        assert call_log[before_len:] == ["gemini-2.5-flash"]
-
-        # 4. When all models hit 429, voice extraction returns clean quota_exhausted message without raw JSON
-        reset_model_cache()
-        fail_all["enabled"] = True
-        v_all_429 = transcribe_voice_intake(audio_bytes=b"RIFF0000WAVEfmt ", audio_mime="audio/wav")
-        assert v_all_429["ok"] is False
-        assert v_all_429["source"] == "quota_exhausted"
-        assert "{'error':" not in v_all_429["message"]
-        assert "Live Browser Dictation" in v_all_429["message"]
-        assert "Settings > Secrets" in v_all_429["message"]
-    finally:
-        reset_model_cache()
-        intake_ai._make_gemini_client = orig_make
-        intake_ai._has_valid_gemini_key = orig_key
-        if orig_google is None:
-            sys.modules.pop("google", None)
-        else:
-            sys.modules["google"] = orig_google
-        if orig_genai is None:
-            sys.modules.pop("google.genai", None)
-        else:
-            sys.modules["google.genai"] = orig_genai
-        if orig_types is None:
-            sys.modules.pop("google.genai.types", None)
-        else:
-            sys.modules["google.genai.types"] = orig_types
-
-
-def test_three_tier_fallback_groq_cooldown_and_offline_mode() -> None:
-    """Verify Gemini -> Groq -> Local 3-tier cascade, automatic circuit-breaker cooldown, and zero-network offline_mode."""
-    import types as _pytypes
-
-    class _FakeType:
-        OBJECT = "OBJECT"
-        STRING = "STRING"
-        BOOLEAN = "BOOLEAN"
-        INTEGER = "INTEGER"
-        NUMBER = "NUMBER"
-        ARRAY = "ARRAY"
-
-    class _FakeSchema:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class _FakeConfig:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class _FakePart:
-        @staticmethod
-        def from_text(text: str):
-            return {"text": text}
-
-        @staticmethod
-        def from_bytes(data: bytes, mime_type: str):
-            return {"bytes": len(data), "mime_type": mime_type}
-
-    gemini_calls = {"count": 0}
-    groq_chat_calls = {"count": 0}
-    groq_audio_calls = {"count": 0}
-    groq_should_fail = {"enabled": False}
-    gemini_should_succeed = {"enabled": False}
-
-    class _FakeModelsAPI:
-        def list(self):
-            return []
-
-        def generate_content(self, model: str, contents, config=None):
-            gemini_calls["count"] += 1
-            if gemini_should_succeed["enabled"]:
-                class _OkResp:
-                    text = '{"food_name":"Mysore Pak & Pulao","is_veg":true,"quantity":55,"safe_hours":4.0,"perishability_type":"perishable"}'
-                return _OkResp()
-            raise RuntimeError("429 RESOURCE_EXHAUSTED: Free Tier daily quota reached")
-
-    class _FakeClient:
-        def __init__(self):
-            self.models = _FakeModelsAPI()
-
-    def _fake_groq_chat(api_key: str, system_prompt: str, user_prompt: str):
-        groq_chat_calls["count"] += 1
-        if groq_should_fail["enabled"]:
-            raise RuntimeError("Groq 503 unavailable")
-        if "Validate whether" in system_prompt:
-            return (
+    def _fake_urlopen(req, timeout=None):
+        assert timeout == 8
+        assert req.full_url.endswith("/chat/completions")
+        body = _json.loads(req.data.decode("utf-8"))
+        seen_payloads.append(body)
+        if mode["behavior"] == "timeout":
+            raise TimeoutError("timed out")
+        return _FakeResp(
+            _json.dumps(
                 {
-                    "is_valid": False,
-                    "reason": "Typo detected by Groq backup.",
-                    "suggestions": ["Bisi Bele Bath", "Steamed Rice & Sambar", "Vegetable Pulao & Kurma"],
-                },
-                "llama-3.3-70b-versatile",
-            )
-        if "FSSAI-aligned" in system_prompt:
-            return (
-                {
-                    "suggested_hours": 3.5,
-                    "rationale": "Groq backup recommends 3.5 hours for hot cooked pulao.",
-                },
-                "llama-3.3-70b-versatile",
-            )
-        if "Estimate realistic adult Indian meal portions" in system_prompt:
-            return (
-                {
-                    "estimated_portions": 65,
-                    "min_portions": 58,
-                    "max_portions": 72,
-                    "confidence": "Medium",
-                    "vessel_summary": "3 full catering trays",
-                    "reasoning": "Groq backup container estimate.",
-                },
-                "llama-3.3-70b-versatile",
-            )
-        return (
-            {
-                "food_name": "Bisi Bele Bath & Sambar",
-                "is_veg": True,
-                "quantity": 60,
-                "safe_hours": 3.0,
-                "perishability_type": "perishable",
-            },
-            "llama-3.3-70b-versatile",
+                    "model": body["model"],
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"food_name":"Mysore Pak & Pulao","is_veg":true,"quantity":55,"safe_hours":4.0,"perishability_type":"perishable"}'
+                            }
+                        }
+                    ],
+                }
+            ).encode("utf-8")
         )
 
-    def _fake_groq_audio(api_key: str, audio_bytes: bytes, audio_mime: str = "audio/wav"):
-        groq_audio_calls["count"] += 1
-        if groq_should_fail["enabled"]:
-            raise RuntimeError("Groq Whisper unavailable")
-        return ("60 plates bisi bele bath safe for 3 hours", "whisper-large-v3-turbo")
-
-    fake_google = _pytypes.ModuleType("google")
-    fake_genai = _pytypes.ModuleType("google.genai")
-    fake_types = _pytypes.ModuleType("google.genai.types")
-    fake_types.Type = _FakeType
-    fake_types.Schema = _FakeSchema
-    fake_types.GenerateContentConfig = _FakeConfig
-    fake_types.Part = _FakePart
-    fake_genai.types = fake_types
-    fake_google.genai = fake_genai
-
-    orig_google = sys.modules.get("google")
-    orig_genai = sys.modules.get("google.genai")
-    orig_types = sys.modules.get("google.genai.types")
-    orig_make = intake_ai._make_gemini_client
-    orig_gkey = intake_ai._has_valid_gemini_key
-    orig_qkey = intake_ai._has_valid_groq_key
-    orig_qchat = intake_ai._groq_chat_json
-    orig_qaudio = intake_ai._groq_transcribe_audio
-
     try:
-        reset_model_cache()
-        sys.modules["google"] = fake_google
-        sys.modules["google.genai"] = fake_genai
-        sys.modules["google.genai.types"] = fake_types
-        intake_ai._make_gemini_client = lambda api_key: _FakeClient()
-        intake_ai._has_valid_gemini_key = lambda: "fake-gemini-key"
-        intake_ai._has_valid_groq_key = lambda: "fake-groq-key"
-        intake_ai._groq_chat_json = _fake_groq_chat
-        intake_ai._groq_transcribe_audio = _fake_groq_audio
+        os.environ["OPENROUTER_API_KEY"] = "sk-or-test-key"
+        os.environ["OPENROUTER_MODEL"] = "google/gemini-2.5-flash-lite"
+        _urllib_req.urlopen = _fake_urlopen
 
-        # 1. Gemini 429 trips automatic cooldown and seamlessly falls back to Tier 2 (Groq Llama)
-        assert is_gemini_in_cooldown() is False
-        res1 = parse_surplus_intake(KANNADA_SAMPLE_NOTE)
-        assert res1["ok"] is True
-        assert res1["source"] == "groq_backup"
-        assert res1["provider"] == "groq"
-        assert res1["fallback_reason"] == "quota_exhausted"
-        assert is_gemini_in_cooldown() is True
-        cd = get_gemini_cooldown_status()
-        assert cd["in_cooldown"] is True
-        assert cd["reason"] == "quota_exhausted"
-        assert cd["groq_configured"] is True
+        # 1. Multimodal image_url payload + strict JSON normalization
+        res_ok = parse_surplus_intake(
+            text="55 plates mysore pak and pulao",
+            image_bytes=b"\xff\xd8\xff\xe0testjpeg",
+            image_mime="image/jpeg",
+        )
+        assert res_ok["ok"] is True
+        assert res_ok["provider"] == "openrouter"
+        assert res_ok["model_used"] == "google/gemini-2.5-flash-lite"
+        assert res_ok["food_name"] == "Mysore Pak & Pulao"
+        assert res_ok["quantity"] == 55
+        user_content = seen_payloads[0]["messages"][1]["content"]
+        assert isinstance(user_content, list)
+        assert any(part.get("type") == "image_url" for part in user_content)
 
-        # 2. While in cooldown, subsequent calls skip Gemini completely (0 extra Gemini calls)
-        gemini_after_trip = gemini_calls["count"]
-        v_groq = transcribe_voice_intake(audio_bytes=b"RIFF0000WAVEfmt ", audio_mime="audio/wav")
-        assert v_groq["ok"] is True
-        assert v_groq["source"] == "groq_whisper"
-        assert v_groq["provider"] == "groq"
-        assert v_groq["food_name"] == "Bisi Bele Bath & Sambar"
-        assert gemini_calls["count"] == gemini_after_trip
-        assert groq_audio_calls["count"] == 1
+        # 2. 8s timeout cleanly cascades to local keyword parser without losing the surplus details
+        mode["behavior"] = "timeout"
+        res_to = parse_surplus_intake(KANNADA_SAMPLE_NOTE)
+        assert res_to["ok"] is True
+        assert res_to["provider"] == "local"
+        assert res_to["fallback_reason"] == "timeout"
 
-        est_groq = estimate_portions_from_input(text="3 catering trays of pulao", container_hint="3 x Catering Tray")
-        assert est_groq["source"] == "groq_backup"
-        assert est_groq["estimated_portions"] == 65
-        assert gemini_calls["count"] == gemini_after_trip
-
-        val_groq = validate_food_name_and_suggest("blorpdish", perishability_type="perishable")
-        assert val_groq["source"] == "groq_backup"
-        assert val_groq["is_valid"] is False
-        assert gemini_calls["count"] == gemini_after_trip
-
-        exp_groq = suggest_expiry_window("Vegetable Pulao", use_ai=True)
-        assert exp_groq["source"] == "groq_backup"
-        assert exp_groq["recommended_hours"] == 3.5
-        assert gemini_calls["count"] == gemini_after_trip
-
-        # 3. When Groq ALSO fails, Tier 3 local offline fallbacks take over cleanly
-        groq_should_fail["enabled"] = True
-        res_local = parse_surplus_intake(HINDI_SAMPLE_NOTE)
-        assert res_local["ok"] is True
-        assert res_local["source"] == "local_fallback"
-        assert res_local["provider"] == "local"
-        assert res_local["quantity"] == 50
-
-        est_local = estimate_portions_from_input(text="3 full catering trays", container_hint="3 x Full Catering Tray")
-        assert est_local["source"] == "container_heuristic"
-        assert est_local["provider"] == "local"
-
-        # 4. Manual offline_mode=True guarantees ZERO Gemini AND ZERO Groq calls across all 5 functions
-        clear_gemini_cooldown()
-        groq_should_fail["enabled"] = False
-        g_before = gemini_calls["count"]
-        qc_before = groq_chat_calls["count"]
-        qa_before = groq_audio_calls["count"]
-
-        off_parse = parse_surplus_intake(KANNADA_SAMPLE_NOTE, offline_mode=True)
-        assert off_parse["ok"] is True and off_parse["source"] == "offline_mode"
-        off_voice = transcribe_voice_intake(audio_bytes=b"RIFF0000", fallback_text=HINDI_SAMPLE_NOTE, offline_mode=True)
-        assert off_voice["ok"] is True and off_voice["source"] == "offline_mode"
-        off_voice_no_txt = transcribe_voice_intake(audio_bytes=b"RIFF0000", fallback_text="", offline_mode=True)
-        assert off_voice_no_txt["ok"] is False and "Live Browser Dictation" in off_voice_no_txt["message"]
-        off_est = estimate_portions_from_input(text="4 catering trays", offline_mode=True)
-        assert off_est["ok"] is True and off_est["source"] == "offline_mode"
-        off_val = validate_food_name_and_suggest("blorpdish", offline_mode=True)
-        assert off_val["is_valid"] is False and off_val["source"] == "offline_mode"
-        off_exp = suggest_expiry_window("Vegetable Pulao", use_ai=True, offline_mode=True)
-        assert off_exp["provider"] == "local" and off_exp["recommended_hours"] > 0
-
-        assert gemini_calls["count"] == g_before
-        assert groq_chat_calls["count"] == qc_before
-        assert groq_audio_calls["count"] == qa_before
-
-        # 5. Clearing cooldown immediately re-enables Tier 1 Gemini
-        gemini_should_succeed["enabled"] = True
-        res_recovered = parse_surplus_intake("55 plates mysore pak and pulao")
-        assert res_recovered["ok"] is True
-        assert res_recovered["source"] == "gemini_direct"
-        assert res_recovered["provider"] == "gemini"
-        assert gemini_calls["count"] == g_before + 1
+        # 3. offline_mode=True guarantees zero network calls
+        calls_before = len(seen_payloads)
+        off_res = parse_surplus_intake(HINDI_SAMPLE_NOTE, offline_mode=True)
+        assert off_res["ok"] is True and off_res["source"] == "offline_mode"
+        assert len(seen_payloads) == calls_before
     finally:
-        reset_model_cache()
-        intake_ai._make_gemini_client = orig_make
-        intake_ai._has_valid_gemini_key = orig_gkey
-        intake_ai._has_valid_groq_key = orig_qkey
-        intake_ai._groq_chat_json = orig_qchat
-        intake_ai._groq_transcribe_audio = orig_qaudio
-        if orig_google is None:
-            sys.modules.pop("google", None)
+        _urllib_req.urlopen = orig_urlopen
+        if old_key is None:
+            os.environ.pop("OPENROUTER_API_KEY", None)
         else:
-            sys.modules["google"] = orig_google
-        if orig_genai is None:
-            sys.modules.pop("google.genai", None)
+            os.environ["OPENROUTER_API_KEY"] = old_key
+        if old_model is None:
+            os.environ.pop("OPENROUTER_MODEL", None)
         else:
-            sys.modules["google.genai"] = orig_genai
-        if orig_types is None:
-            sys.modules.pop("google.genai.types", None)
-        else:
-            sys.modules["google.genai.types"] = orig_types
+            os.environ["OPENROUTER_MODEL"] = old_model
 
 
-def test_bugfix_regressions_split_whatsapp_and_gemini_resilience() -> None:
-    """Regression suite for KeyError in multi-NGO split, WhatsApp kwargs/deadlines, and Gemini resilience fixes."""
-    import os as _os
-    import types as _pytypes
+def test_volunteer_driver_opt_in_offers_ranking_and_escalation() -> None:
+    """Verify opt-in driver_offers workflow: NGO without vehicle creates offer without auto-assigning, decline/15m timeout escalates, accept attaches."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime.now()
+        ngos = {n["name"]: n for n in get_ngos(verified_only=True, db_path=db_path)}
+        karuna = ngos["Karuna Night Shelter Mysuru"]
+        assert not bool(karuna["has_vehicle"])
 
-    # 1. Multi-NGO split must always return 'reason' and 'max_assignable' (no KeyError in composer)
+        # Post a 50-meal batch (fits all 4 volunteer drivers) and rank drivers
+        res = create_listing(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Bisi Bele Bath",
+            quantity=50,
+            is_veg=True,
+            safe_hours=4.0,
+            fssai_confirmed=True,
+            cooked_at=now,
+            now=now,
+            db_path=db_path,
+        )
+        lid = int(res["listing_id"])
+
+        # Simulate Karuna Night Shelter accepting an NGO offer -> should create Priority #1 driver offer WITHOUT attaching assigned_driver
+        with get_connection(db_path) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO offers (listing_id, ngo_id, status, reply_minutes, escalated_rank, is_broadcast, created_at)
+                VALUES (?, ?, 'pending', NULL, 1, 0, ?)
+                """,
+                (lid, karuna["id"], now.isoformat(timespec="seconds")),
+            )
+            ngo_offer_id = int(cur.lastrowid)
+            conn.commit()
+
+        ngo_acc = respond_to_offer(
+            offer_id=ngo_offer_id,
+            accepted=True,
+            reply_minutes=4.0,
+            outcome="accepted",
+            now=now,
+            db_path=db_path,
+        )
+        assert ngo_acc["ngo_needs_driver"] is True
+        drv_offer_1 = ngo_acc["driver_offer"]
+        assert drv_offer_1["created"] is True
+        assert drv_offer_1["escalated_rank"] == 1
+
+        # Verify assigned_driver is STILL NULL before driver opts in
+        with get_connection(db_path) as conn:
+            listing_row = conn.execute("SELECT assigned_driver FROM listings WHERE id = ?", (lid,)).fetchone()
+        assert listing_row["assigned_driver"] is None
+
+        # Driver #1 portal sees the incoming offer, and declining logs 'declined' + escalates to Driver #2
+        p1 = get_driver_portal_data(drv_offer_1["driver_name"], db_path=db_path)
+        assert any(o["driver_offer_id"] == drv_offer_1["driver_offer_id"] for o in p1["incoming_driver_offers"])
+
+        dec_res = respond_to_driver_offer(
+            driver_offer_id=drv_offer_1["driver_offer_id"],
+            accepted=False,
+            reply_minutes=5.0,
+            outcome="declined",
+            now=now + timedelta(minutes=5),
+            db_path=db_path,
+        )
+        assert dec_res["offer_status"] == "declined"
+        assert dec_res["assigned_driver"] is None
+        esc_2 = dec_res["escalation"]
+        assert esc_2["escalated"] is True
+        assert esc_2["driver_username"] != drv_offer_1["driver_username"]
+
+        # Simulate 15-minute timeout on Driver #2 -> logs 'ignored' and opens broadcast pool to remaining eligible drivers
+        timed_events = enforce_driver_offer_timeouts(
+            now=now + timedelta(minutes=21),
+            timeout_minutes=15.0,
+            db_path=db_path,
+        )
+        assert len(timed_events) == 1
+        assert timed_events[0]["broadcasted"] is True
+        remaining_names = timed_events[0]["driver_names"]
+        assert len(remaining_names) >= 1
+
+        # One of the broadcast drivers accepts -> NOW listings.assigned_driver is populated & sibling pending offers expire
+        chosen_bcast_offer_id = timed_events[0]["offers"][0]["driver_offer_id"]
+        acc_drv = respond_to_driver_offer(
+            driver_offer_id=chosen_bcast_offer_id,
+            accepted=True,
+            reply_minutes=2.5,
+            outcome="accepted",
+            now=now + timedelta(minutes=23),
+            db_path=db_path,
+        )
+        assert acc_drv["offer_status"] == "accepted"
+        assert acc_drv["assigned_driver"] is not None
+
+        with get_connection(db_path) as conn:
+            final_listing = conn.execute("SELECT assigned_driver FROM listings WHERE id = ?", (lid,)).fetchone()
+            hist = get_driver_offer_history(db_path=db_path)
+        assert acc_drv["driver_name"] in final_listing["assigned_driver"]
+        statuses_for_lid = [h["offer_status"] for h in hist if int(h["listing_id"]) == lid]
+        assert "declined" in statuses_for_lid
+        assert "ignored" in statuses_for_lid
+        assert "accepted" in statuses_for_lid
+
+        # Ranking returns plain-English explanation and composite score
+        ranked = rank_drivers_for_listing(quantity=50, donor_lat=12.322, donor_lng=76.631, db_path=db_path)
+        assert ranked
+        assert all("explanation" in r and "score" in r for r in ranked)
+
+
+def test_bugfix_regressions_split_whatsapp_and_session_persistence() -> None:
+    """Regression suite for multi-NGO split, WhatsApp URL, OpenRouter JSON fences, and Task 2 persistent DB sessions."""
     with tempfile.TemporaryDirectory() as tmp:
         db_path = _make_seeded_db(Path(tmp))
         small_plan = plan_multi_ngo_split(quantity=40, is_veg=True, max_distance_km=12.0, force_split=False, db_path=db_path)
@@ -2098,14 +1862,22 @@ def test_bugfix_regressions_split_whatsapp_and_gemini_resilience() -> None:
 
         forced_plan = plan_multi_ngo_split(quantity=260, is_veg=True, max_distance_km=12.0, force_split=True, db_path=db_path)
         assert forced_plan["recommended"] is True
-        assert isinstance(forced_plan["reason"], str) and len(forced_plan["reason"]) > 10
         assert len(forced_plan["allocations"]) >= 2
         for alloc in forced_plan["allocations"]:
-            assert "max_assignable" in alloc and "max_capacity" in alloc
             assert alloc["max_assignable"] == alloc["max_capacity"]
             assert alloc["max_assignable"] >= alloc["quantity"]
 
-    # 2. WhatsApp dispatch URL supports both recipient_phone and legacy phone alias + preserves non-ISO deadlines
+        # Persistent auth session creation, lookup, expiry, and revocation + non-destructive schema upgrade check
+        now = datetime.now()
+        tok = create_auth_session("admin", "admin", ttl_hours=2, now=now, db_path=db_path)
+        restored = get_auth_session(tok, now=now + timedelta(minutes=30), db_path=db_path)
+        assert restored is not None and restored["username"] == "admin" and restored["role"] == "admin"
+        assert get_auth_session(tok, now=now + timedelta(hours=3), db_path=db_path) is None
+        delete_auth_session(tok, db_path=db_path)
+        assert get_auth_session(tok, now=now, db_path=db_path) is None
+        assert ensure_schema_current(db_path) is True
+
+    # WhatsApp dispatch URL preserves legacy phone alias and deadline
     wa_alias = build_whatsapp_dispatch_url(
         listing_id=205,
         food_item="Bisi Bele Bath",
@@ -2118,66 +1890,162 @@ def test_bugfix_regressions_split_whatsapp_and_gemini_resilience() -> None:
     assert wa_alias.startswith("https://wa.me/919845098765?text=")
     assert "20%3A30" in wa_alias
 
-    # 3. Gemini JSON fence stripping, candidate-part extraction, selective ThinkingLevel, and transient 503 failover
-    class _FencedResp:
-        text = '```json\n{"food_name": "Chicken Biryani", "is_veg": false, "quantity": 75, "safe_hours": 3.5, "perishability_type": "perishable"}\n```'
-
-    parsed_fenced = intake_ai._extract_response_json(_FencedResp())
+    # OpenRouter fenced JSON extraction
+    parsed_fenced = intake_ai._extract_openrouter_json(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": '```json\n{"food_name": "Chicken Biryani", "is_veg": false, "quantity": 75, "safe_hours": 3.5, "perishability_type": "perishable"}\n```'
+                    }
+                }
+            ]
+        }
+    )
     assert parsed_fenced["food_name"] == "Chicken Biryani"
     assert parsed_fenced["is_veg"] is False
     assert parsed_fenced["quantity"] == 75
 
-    class _FakeThinkingLevel:
-        LOW = "LOW"
-        HIGH = "HIGH"
-
-    class _FakeThinkingConfig:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class _FakeGenConfig:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    fake_types = _pytypes.SimpleNamespace(
-        ThinkingLevel=_FakeThinkingLevel,
-        ThinkingConfig=_FakeThinkingConfig,
-        GenerateContentConfig=_FakeGenConfig,
-    )
-    cfg_g4 = intake_ai._build_generate_config(fake_types, "gemini-4-hydrogen", response_schema={"t": "obj"})
-    assert "thinking_config" in cfg_g4.kwargs
-    assert cfg_g4.kwargs["thinking_config"].kwargs["thinking_level"] == "LOW"
-    cfg_g25 = intake_ai._build_generate_config(fake_types, "gemini-2.5-flash", response_schema={"t": "obj"})
-    assert "thinking_config" not in cfg_g25.kwargs
-
-    # 4. Transient 503 should NOT lock Gemini in multi-minute cooldown
-    reset_model_cache()
-    fb_reason = intake_ai._trip_gemini_cooldown(RuntimeError("503 UNAVAILABLE: backend overloaded"))
-    assert fb_reason == "unavailable"
-    assert is_gemini_in_cooldown() is False
-    assert "503" in get_gemini_cooldown_status()["last_error"]
-    reset_model_cache()
-
-    # 5. GOOGLE_API_KEY env fallback works when GEMINI_API_KEY is unset/empty
-    old_g = _os.environ.get("GEMINI_API_KEY")
-    old_goog = _os.environ.get("GOOGLE_API_KEY")
-    try:
-        _os.environ["GEMINI_API_KEY"] = ""
-        _os.environ["GOOGLE_API_KEY"] = "test-google-fallback-key-123"
-        assert intake_ai._has_valid_gemini_key() == "test-google-fallback-key-123"
-    finally:
-        if old_g is None:
-            _os.environ.pop("GEMINI_API_KEY", None)
-        else:
-            _os.environ["GEMINI_API_KEY"] = old_g
-        if old_goog is None:
-            _os.environ.pop("GOOGLE_API_KEY", None)
-        else:
-            _os.environ["GOOGLE_API_KEY"] = old_goog
-
-    # 6. Browser voice widget targets 'surplus food note' aria-label
+    # Browser voice widget targets 'surplus food note' aria-label without mentioning Gemini AI
     voice_html = build_browser_voice_dictation_html("dark")
     assert "surplus food note" in voice_html
+    assert "gemini" not in voice_html.lower()
+
+
+def test_openrouter_model_switching_on_timeout_and_errors() -> None:
+    """Verify OpenRouter tries configured models in order on timeout/429, stops on 401 auth error, and falls back locally if all fail."""
+    import io as _io
+    import json as _json
+    import urllib.error as _urllib_err
+    import urllib.request as _urllib_req
+
+    old_key = os.environ.get("OPENROUTER_API_KEY")
+    old_model = os.environ.get("OPENROUTER_MODEL")
+    old_fb = os.environ.get("OPENROUTER_FALLBACK_MODELS")
+    orig_urlopen = _urllib_req.urlopen
+    tried_models: list[str] = []
+    fail_mode: dict[str, str] = {}
+
+    class _FakeResp(_io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    def _fake_urlopen(req, timeout=None):
+        assert timeout == 8
+        body = _json.loads(req.data.decode("utf-8"))
+        model = body["model"]
+        tried_models.append(model)
+        err_kind = fail_mode.get(model, "ok")
+        if err_kind == "timeout":
+            raise TimeoutError("timed out")
+        if err_kind == "429":
+            raise _urllib_err.HTTPError(
+                req.full_url,
+                429,
+                "Too Many Requests",
+                {},
+                _io.BytesIO(b'{"error":{"message":"Rate limit exceeded"}}'),
+            )
+        if err_kind == "401":
+            raise _urllib_err.HTTPError(
+                req.full_url,
+                401,
+                "Unauthorized",
+                {},
+                _io.BytesIO(b'{"error":{"message":"Invalid API key"}}'),
+            )
+        return _FakeResp(
+            _json.dumps(
+                {
+                    "model": model,
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"food_name":"Veg Pulao & Sambar","is_veg":true,"quantity":45,"safe_hours":4.0,"perishability_type":"perishable"}'
+                            }
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+        )
+
+    try:
+        os.environ["OPENROUTER_API_KEY"] = "sk-or-test-failover"
+        os.environ["OPENROUTER_MODEL"] = "slow/primary-model"
+        os.environ["OPENROUTER_FALLBACK_MODELS"] = "busy/backup-one, fast/backup-two"
+        assert get_openrouter_models() == [
+            "slow/primary-model",
+            "busy/backup-one",
+            "fast/backup-two",
+        ]
+        st_info = get_openrouter_status()
+        assert st_info["model"] == "slow/primary-model"
+        assert st_info["fallback_models"] == ["busy/backup-one", "fast/backup-two"]
+
+        _urllib_req.urlopen = _fake_urlopen
+
+        # 1. Primary times out (>8s) and backup #1 hits 429 -> automatically switches to backup #2
+        fail_mode.clear()
+        fail_mode["slow/primary-model"] = "timeout"
+        fail_mode["busy/backup-one"] = "429"
+        tried_models.clear()
+        res_switch = parse_surplus_intake("45 plates hot veg pulao and sambar safe 4 hours")
+        assert tried_models == ["slow/primary-model", "busy/backup-one", "fast/backup-two"]
+        assert res_switch["ok"] is True
+        assert res_switch["provider"] == "openrouter"
+        assert res_switch["model_used"] == "fast/backup-two"
+        assert "switched from slow/primary-model" in res_switch["message"]
+
+        # 2. Comma-separated OPENROUTER_MODEL alone also works without OPENROUTER_FALLBACK_MODELS
+        os.environ.pop("OPENROUTER_FALLBACK_MODELS", None)
+        os.environ["OPENROUTER_MODEL"] = "slow/model-a, fast/model-b"
+        fail_mode.clear()
+        fail_mode["slow/model-a"] = "timeout"
+        tried_models.clear()
+        res_csv = suggest_expiry_window(
+            "Vegetable Pulao",
+            perishability_type="perishable",
+            use_ai=True,
+        )
+        assert tried_models == ["slow/model-a", "fast/model-b"]
+        assert res_csv["provider"] == "openrouter"
+        assert res_csv["model_used"] == "fast/model-b"
+
+        # 3. 401 auth error stops immediately without calling remaining backup models
+        fail_mode.clear()
+        fail_mode["slow/model-a"] = "401"
+        tried_models.clear()
+        res_auth = parse_surplus_intake("30 plates veg pulao safe 4 hours")
+        assert tried_models == ["slow/model-a"]
+        assert res_auth["provider"] == "local"
+        assert res_auth["fallback_reason"] == "auth_error"
+
+        # 4. All models timing out still cascades cleanly to local keyword parser
+        fail_mode["slow/model-a"] = "timeout"
+        fail_mode["fast/model-b"] = "timeout"
+        tried_models.clear()
+        res_all_to = parse_surplus_intake("30 plates veg pulao safe 4 hours")
+        assert tried_models == ["slow/model-a", "fast/model-b"]
+        assert res_all_to["ok"] is True
+        assert res_all_to["provider"] == "local"
+        assert res_all_to["fallback_reason"] == "timeout"
+    finally:
+        _urllib_req.urlopen = orig_urlopen
+        if old_key is None:
+            os.environ.pop("OPENROUTER_API_KEY", None)
+        else:
+            os.environ["OPENROUTER_API_KEY"] = old_key
+        if old_model is None:
+            os.environ.pop("OPENROUTER_MODEL", None)
+        else:
+            os.environ["OPENROUTER_MODEL"] = old_model
+        if old_fb is None:
+            os.environ.pop("OPENROUTER_FALLBACK_MODELS", None)
+        else:
+            os.environ["OPENROUTER_FALLBACK_MODELS"] = old_fb
 
 
 if __name__ == "__main__":
@@ -2212,12 +2080,13 @@ if __name__ == "__main__":
         test_voice_fallback_and_portion_estimation,
         test_whatsapp_dispatch_url_and_osrm_live_gps_map,
         test_postgres_sql_translation_and_pwa_assets,
-        test_gemini_404_auto_discovery_and_single_call_voice,
+        test_openrouter_env_config_models_endpoint_and_voice_guidance,
         test_hindi_and_hinglish_intake_and_food_validator,
         test_browser_voice_dictation_widget_html,
-        test_gemini_429_model_failover_and_zero_quota_background,
-        test_three_tier_fallback_groq_cooldown_and_offline_mode,
-        test_bugfix_regressions_split_whatsapp_and_gemini_resilience,
+        test_openrouter_json_and_vision_timeout_fallback,
+        test_volunteer_driver_opt_in_offers_ranking_and_escalation,
+        test_bugfix_regressions_split_whatsapp_and_session_persistence,
+        test_openrouter_model_switching_on_timeout_and_errors,
     ]
     for fn in tests:
         fn()

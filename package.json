@@ -1,0 +1,16 @@
+{
+  "name": "surpluslink-mysuru",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "SurplusLink Mysuru AI Studio preview server bridged to SurplusLink Python/SQLite core",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "build": "node --check server.js",
+    "lint": "node --check server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
