@@ -9,7 +9,11 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 import json
 import os
 import re
+import time
 from typing import Any
+import urllib.error
+import urllib.request
+import uuid
 
 TIMEOUT_SECONDS = 12
 GEMINI_MODEL = "gemini-4-hydrogen"
@@ -20,6 +24,15 @@ GEMINI_MODEL_CHAIN: tuple[str, ...] = (
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 )
+
+GROQ_API_BASE = "https://api.groq.com/openai/v1"
+GROQ_TEXT_MODEL = "llama-3.3-70b-versatile"
+GROQ_AUDIO_MODEL = "whisper-large-v3-turbo"
+GROQ_TIMEOUT_SECONDS = 8
+
+COOLDOWN_QUOTA_SECONDS = 600
+COOLDOWN_AUTH_SECONDS = 900
+COOLDOWN_TRANSIENT_SECONDS = 180
 
 _DISALLOWED_MODEL_SUBSTRINGS: tuple[str, ...] = (
     "gemini-1.5",
@@ -44,6 +57,9 @@ _DISALLOWED_MODEL_SUBSTRINGS: tuple[str, ...] = (
 _WORKING_MODEL_CACHE: dict[str, str] = {}
 _DISCOVERED_MODELS_CACHE: list[str] | None = None
 _QUOTA_EXHAUSTED_MODELS: set[str] = set()
+_GEMINI_COOLDOWN_UNTIL: float = 0.0
+_GEMINI_COOLDOWN_REASON: str = ""
+_GEMINI_COOLDOWN_DETAIL: str = ""
 
 KANNADA_SAMPLE_NOTE = (
     "ನಮ್ಮ ಹೋಟೆಲ್‌ನಲ್ಲಿ 60 ಊಟ ಬಿಸಿ ಬಿಸಿ ಬಿಸಿಬೇಳೆ ಬಾತ್ ಮತ್ತು ಅನ್ನ ಸಾಂಬಾರ್ ಇದೆ, 3 ಗಂಟೆ ಸುರಕ್ಷಿತ"
@@ -326,12 +342,112 @@ def _has_valid_gemini_key() -> str:
     return ""
 
 
+def _has_valid_groq_key() -> str:
+    key = _get_secret("GROQ_API_KEY")
+    if key and "YOUR_GROQ" not in key and "MY_GROQ" not in key:
+        return key
+    return ""
+
+
+def get_groq_text_model() -> str:
+    """Return configured Groq JSON/text backup model name."""
+    return _get_secret("GROQ_TEXT_MODEL") or GROQ_TEXT_MODEL
+
+
+def get_groq_audio_model() -> str:
+    """Return configured Groq Whisper audio transcription backup model name."""
+    return _get_secret("GROQ_AUDIO_MODEL") or GROQ_AUDIO_MODEL
+
+
+def clear_gemini_cooldown() -> None:
+    """Reset Gemini cooldown circuit breaker and exhausted-model tracking so Tier 1 retries immediately."""
+    global _GEMINI_COOLDOWN_UNTIL, _GEMINI_COOLDOWN_REASON, _GEMINI_COOLDOWN_DETAIL
+    _GEMINI_COOLDOWN_UNTIL = 0.0
+    _GEMINI_COOLDOWN_REASON = ""
+    _GEMINI_COOLDOWN_DETAIL = ""
+    _QUOTA_EXHAUSTED_MODELS.clear()
+
+
+def is_gemini_in_cooldown() -> bool:
+    """Return True while the Gemini circuit breaker is actively paused after a failure."""
+    global _GEMINI_COOLDOWN_UNTIL, _GEMINI_COOLDOWN_REASON, _GEMINI_COOLDOWN_DETAIL
+    if _GEMINI_COOLDOWN_UNTIL <= 0.0:
+        return False
+    if time.monotonic() >= _GEMINI_COOLDOWN_UNTIL:
+        _GEMINI_COOLDOWN_UNTIL = 0.0
+        _GEMINI_COOLDOWN_REASON = ""
+        _GEMINI_COOLDOWN_DETAIL = ""
+        return False
+    return True
+
+
+def get_gemini_cooldown_status() -> dict[str, Any]:
+    """Return human-readable circuit-breaker status for the donor intake UI."""
+    active = is_gemini_in_cooldown()
+    remaining = max(0, int(round(_GEMINI_COOLDOWN_UNTIL - time.monotonic()))) if active else 0
+    return {
+        "in_cooldown": active,
+        "remaining_seconds": remaining,
+        "reason": _GEMINI_COOLDOWN_REASON if active else "",
+        "detail": _GEMINI_COOLDOWN_DETAIL if active else "",
+        "groq_configured": bool(_has_valid_groq_key()),
+    }
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "api_key_invalid",
+            "api key not valid",
+            "permission_denied",
+            "403",
+            "401",
+            "unauthorized",
+            "invalid api key",
+        )
+    )
+
+
+def _trip_gemini_cooldown(exc: Exception) -> str:
+    """Enter timed cooldown after Gemini fails across models so subsequent clicks stay instantaneous."""
+    global _GEMINI_COOLDOWN_UNTIL, _GEMINI_COOLDOWN_REASON, _GEMINI_COOLDOWN_DETAIL
+    if isinstance(exc, FuturesTimeoutError) or "timed out" in str(exc).lower():
+        reason = "timeout"
+        duration = COOLDOWN_TRANSIENT_SECONDS
+        detail = f"Gemini timed out (>{TIMEOUT_SECONDS}s) — paused for {duration // 60} min while backup/local engines handle intake instantly."
+    elif _is_quota_exhausted_error(exc):
+        reason = "quota_exhausted"
+        duration = COOLDOWN_QUOTA_SECONDS
+        detail = (
+            "Gemini Free Tier daily quota reached across active models (429) — paused for "
+            f"{duration // 60} min. Backup/local engines are active; upgrade or select a billing-enabled key in Settings > Secrets for higher limits."
+        )
+    elif _is_auth_error(exc):
+        reason = "auth_error"
+        duration = COOLDOWN_AUTH_SECONDS
+        detail = (
+            "Gemini API key check failed (403/invalid key) — paused for "
+            f"{duration // 60} min. Check GEMINI_API_KEY in Settings > Secrets; backup/local engines remain active."
+        )
+    else:
+        reason = "unavailable"
+        duration = COOLDOWN_TRANSIENT_SECONDS
+        detail = f"Gemini temporarily unreachable — paused for {duration // 60} min while backup/local engines keep intake instant."
+
+    _GEMINI_COOLDOWN_UNTIL = time.monotonic() + duration
+    _GEMINI_COOLDOWN_REASON = reason
+    _GEMINI_COOLDOWN_DETAIL = detail
+    return reason
+
+
 def reset_model_cache() -> None:
-    """Clear cached active, discovered, and quota-exhausted Gemini models."""
+    """Clear cached active, discovered, quota-exhausted models and circuit-breaker cooldown."""
     global _DISCOVERED_MODELS_CACHE
     _WORKING_MODEL_CACHE.clear()
     _DISCOVERED_MODELS_CACHE = None
-    _QUOTA_EXHAUSTED_MODELS.clear()
+    clear_gemini_cooldown()
 
 
 def get_active_gemini_model() -> str:
@@ -521,6 +637,112 @@ def _run_with_model_fallback(
     if last_exc is not None:
         raise last_exc
     raise RuntimeError("No active Gemini models available for this API key.")
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _groq_chat_json(
+    api_key: str,
+    system_prompt: str,
+    user_prompt: str,
+) -> tuple[dict[str, Any], str]:
+    """Call Groq OpenAI-compatible chat completions endpoint (stdlib urllib, zero extra deps)."""
+    model_name = get_groq_text_model()
+    payload = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+    }
+    req = urllib.request.Request(
+        f"{GROQ_API_BASE}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "SurplusLink-Mysuru/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=GROQ_TIMEOUT_SECONDS) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    choices = body.get("choices") or []
+    content = ""
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        content = str(msg.get("content") or "")
+    parsed = json.loads(_strip_json_fences(content) or "{}")
+    if not isinstance(parsed, dict):
+        raise ValueError("Groq returned non-object JSON payload.")
+    return parsed, model_name
+
+
+def _groq_transcribe_audio(
+    api_key: str,
+    audio_bytes: bytes,
+    audio_mime: str = "audio/wav",
+) -> tuple[str, str]:
+    """Transcribe recorded audio via Groq Whisper REST endpoint using stdlib multipart/form-data."""
+    model_name = get_groq_audio_model()
+    ext_map = {
+        "audio/wav": "wav",
+        "audio/x-wav": "wav",
+        "audio/mpeg": "mp3",
+        "audio/mp3": "mp3",
+        "audio/webm": "webm",
+        "audio/ogg": "ogg",
+        "audio/mp4": "m4a",
+        "audio/m4a": "m4a",
+    }
+    ext = ext_map.get((audio_mime or "").lower(), "wav")
+    boundary = f"----SurplusLinkBoundary{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+
+    def _add_field(name: str, value: str) -> None:
+        chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+        chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(f"{value}\r\n".encode("utf-8"))
+
+    _add_field("model", model_name)
+    _add_field("response_format", "json")
+    _add_field(
+        "prompt",
+        "Surplus food donation in Mysuru, India. May include English, Kannada, or Hindi dish names and meal counts.",
+    )
+
+    chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+    chunks.append(
+        f'Content-Disposition: form-data; name="file"; filename="voice_note.{ext}"\r\n'.encode("utf-8")
+    )
+    chunks.append(f"Content-Type: {audio_mime or 'audio/wav'}\r\n\r\n".encode("utf-8"))
+    chunks.append(audio_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+    req = urllib.request.Request(
+        f"{GROQ_API_BASE}/audio/transcriptions",
+        data=b"".join(chunks),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "SurplusLink-Mysuru/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=GROQ_TIMEOUT_SECONDS + 4) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    transcript = str(body.get("text") or "").strip()
+    if not transcript:
+        raise ValueError("Groq Whisper returned an empty transcript.")
+    return transcript, model_name
 
 
 def _detect_input_language(text: str) -> str:
@@ -763,8 +985,9 @@ def parse_surplus_intake(
     text: str,
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
+    offline_mode: bool = False,
 ) -> dict[str, Any]:
-    """Parse donor text/photo (English, Kannada, or Kanglish) via Gemini (8s timeout) or offline parser."""
+    """Parse donor text/photo (EN/KN/HI) via 3-tier cascade: Gemini -> optional Groq backup -> instant local parser."""
     cleaned_text = (text or "").strip()
     detected_lang = _detect_input_language(cleaned_text) if cleaned_text else "Photo"
     if not cleaned_text and not image_bytes:
@@ -776,80 +999,129 @@ def parse_surplus_intake(
             "safe_hours": 4.0,
             "perishability_type": "perishable",
             "detected_language": "None",
+            "provider": "local",
+            "fallback_reason": "",
             "source": "manual_fallback",
-            "message": "Enter a food description (English or Kannada), record a voice note, or upload a photo.",
+            "message": "Enter a food description (English, Kannada, or Hindi), use Live Browser Dictation, or upload a photo.",
         }
 
-    gemini_key = _has_valid_gemini_key()
-    if gemini_key:
-        try:
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(
-                    _call_gemini_direct,
-                    gemini_key,
-                    cleaned_text,
-                    image_bytes,
-                    image_mime,
-                )
-                gemini_data, used_model = future.result(timeout=TIMEOUT_SECONDS)
-
+    # Manual Offline / Local Mode skips all external cloud API calls immediately
+    if offline_mode:
+        local = _local_keyword_parse(cleaned_text)
+        if local:
             out = _normalize_payload(
-                gemini_data,
-                source="gemini_direct",
+                local,
+                source="offline_mode",
                 detected_language=detected_lang,
-                message=f"Auto-filled via Google Gemini ({used_model} · {detected_lang} intake). Review details and confirm safety below.",
+                message=f"Offline / Local Mode — auto-filled instantly via built-in {detected_lang} parser. Review details and confirm safety below.",
             )
-            out["model_used"] = used_model
+            out["provider"] = "local"
+            out["fallback_reason"] = "offline_mode"
             return out
-        except FuturesTimeoutError:
-            local = _local_keyword_parse(cleaned_text)
-            if local:
-                return _normalize_payload(
-                    local,
-                    source="local_fallback",
-                    detected_language=detected_lang,
-                    message=f"Gemini timed out (>{TIMEOUT_SECONDS}s) — auto-filled via offline {detected_lang} fallback parser. Review and confirm safety below.",
-                )
-            return {
-                "ok": False,
-                "food_name": "",
-                "is_veg": True,
-                "quantity": 40,
-                "safe_hours": 4.0,
-                "perishability_type": "perishable",
-                "detected_language": detected_lang,
-                "source": "manual_fallback",
-                "message": "Gemini timed out (>8s). Complete the manual confirmation form below.",
-            }
-        except Exception as exc:
-            local = _local_keyword_parse(cleaned_text)
-            if local:
-                return _normalize_payload(
-                    local,
-                    source="local_fallback",
-                    detected_language=detected_lang,
-                    message=f"Gemini unavailable ({exc}) — auto-filled via offline {detected_lang} fallback parser. Review and confirm safety below.",
-                )
-            return {
-                "ok": False,
-                "food_name": "",
-                "is_veg": True,
-                "quantity": 40,
-                "safe_hours": 4.0,
-                "perishability_type": "perishable",
-                "detected_language": detected_lang,
-                "source": "manual_fallback",
-                "message": f"Gemini error: {exc}. Complete the manual confirmation form below.",
-            }
+        return {
+            "ok": False,
+            "food_name": "",
+            "is_veg": True,
+            "quantity": 40,
+            "safe_hours": 4.0,
+            "perishability_type": "perishable",
+            "detected_language": detected_lang,
+            "provider": "local",
+            "fallback_reason": "offline_mode",
+            "source": "manual_fallback",
+            "message": "Offline Mode is active (photo-only parsing requires cloud AI). Type a brief dish description or complete the form below.",
+        }
 
+    fallback_reason = ""
+    gemini_key = _has_valid_gemini_key()
+
+    # Tier 1: Google Gemini (skipped immediately when in circuit-breaker cooldown)
+    if gemini_key:
+        if is_gemini_in_cooldown():
+            fallback_reason = _GEMINI_COOLDOWN_REASON or "cooldown"
+        else:
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    future = executor.submit(
+                        _call_gemini_direct,
+                        gemini_key,
+                        cleaned_text,
+                        image_bytes,
+                        image_mime,
+                    )
+                    gemini_data, used_model = future.result(timeout=TIMEOUT_SECONDS)
+
+                out = _normalize_payload(
+                    gemini_data,
+                    source="gemini_direct",
+                    detected_language=detected_lang,
+                    message=f"Auto-filled via Google Gemini ({used_model} · {detected_lang} intake). Review details and confirm safety below.",
+                )
+                out["model_used"] = used_model
+                out["provider"] = "gemini"
+                out["fallback_reason"] = ""
+                return out
+            except Exception as exc:
+                fallback_reason = _trip_gemini_cooldown(exc)
+    else:
+        fallback_reason = "no_gemini_key"
+
+    # Tier 2: Optional Groq Backup (JSON extraction for text notes)
+    groq_key = _has_valid_groq_key()
+    if groq_key and cleaned_text:
+        try:
+            groq_data, groq_model = _groq_chat_json(
+                groq_key,
+                SYSTEM_PROMPT,
+                (
+                    "Extract surplus food details from this Mysuru donor note "
+                    "(English, Kannada, Kanglish, Hindi, or Hinglish) and return ONLY valid JSON:\n"
+                    f"{cleaned_text}"
+                ),
+            )
+            reason_note = (
+                "Gemini paused in cooldown"
+                if fallback_reason in ("quota_exhausted", "timeout", "auth_error", "unavailable", "cooldown")
+                else "Gemini unavailable"
+            )
+            out = _normalize_payload(
+                groq_data,
+                source="groq_backup",
+                detected_language=detected_lang,
+                message=(
+                    f"{reason_note} — auto-filled via Groq Backup ({groq_model} · {detected_lang}). "
+                    "Review details and confirm safety below."
+                ),
+            )
+            out["model_used"] = groq_model
+            out["provider"] = "groq"
+            out["fallback_reason"] = fallback_reason
+            return out
+        except Exception:
+            pass
+
+    # Tier 3: Instant Built-In Local Multilingual Parser
     local = _local_keyword_parse(cleaned_text)
     if local:
-        return _normalize_payload(
+        if fallback_reason == "quota_exhausted":
+            prefix_msg = "Gemini quota reached (429) — auto-filled instantly via built-in"
+        elif fallback_reason == "timeout":
+            prefix_msg = f"Gemini timed out (>{TIMEOUT_SECONDS}s) — auto-filled instantly via built-in"
+        elif fallback_reason == "auth_error":
+            prefix_msg = "Gemini key error — auto-filled instantly via built-in"
+        elif fallback_reason == "no_gemini_key":
+            prefix_msg = "Cloud AI key not configured — auto-filled via built-in"
+        else:
+            prefix_msg = "Gemini unavailable — auto-filled instantly via built-in"
+        out = _normalize_payload(
             local,
             source="local_fallback",
             detected_language=detected_lang,
-            message=f"Gemini API key not configured — auto-filled via offline {detected_lang} smart parser. Review and confirm safety below.",
+            message=f"{prefix_msg} {detected_lang} offline parser. Review details and confirm safety below.",
         )
+        out["provider"] = "local"
+        out["fallback_reason"] = fallback_reason
+        return out
 
     return {
         "ok": False,
@@ -859,8 +1131,13 @@ def parse_surplus_intake(
         "safe_hours": 4.0,
         "perishability_type": "perishable",
         "detected_language": detected_lang,
+        "provider": "local",
+        "fallback_reason": fallback_reason,
         "source": "manual_fallback",
-        "message": "Photo-only upload requires GEMINI_API_KEY in secrets. Complete the manual form below.",
+        "message": (
+            "Photo-only intake needs Gemini Vision (currently unavailable or paused). "
+            "Add a short dish note above or complete the confirmation form below."
+        ),
     }
 
 
@@ -1006,6 +1283,7 @@ def _call_gemini_validate_food(
 def validate_food_name_and_suggest(
     food_name: str,
     perishability_type: str = "perishable",
+    offline_mode: bool = False,
 ) -> dict[str, Any]:
     """Strictly validate a food item name, blocking gibberish and returning 3 clickable valid suggestions."""
     cleaned = (food_name or "").strip()
@@ -1018,6 +1296,7 @@ def validate_food_name_and_suggest(
             "is_valid": True,
             "reason": local_reason,
             "suggestions": local_suggestions[:3],
+            "provider": "local",
             "source": "local_validator",
         }
 
@@ -1033,41 +1312,71 @@ def validate_food_name_and_suggest(
             for tok in tokens
         )
     )
-    if obvious_mash:
+    if obvious_mash or offline_mode:
         return {
             "is_valid": False,
             "reason": local_reason,
             "suggestions": local_suggestions[:3],
-            "source": "strict_local_guard",
+            "provider": "local",
+            "source": "offline_mode" if offline_mode and not obvious_mash else "strict_local_guard",
         }
 
-    # Only spend a Gemini API call for ambiguous unrecognized dish names or nuanced typos
+    def _merge_suggestions(raw_list: Any) -> list[str]:
+        sugg = [str(s).strip() for s in (raw_list or []) if str(s).strip()][:3]
+        if len(sugg) < 3:
+            for fallback_item in local_suggestions:
+                if fallback_item not in sugg:
+                    sugg.append(fallback_item)
+                if len(sugg) == 3:
+                    break
+        return sugg[:3]
+
+    # Tier 1: Gemini for ambiguous unrecognized dish names or nuanced typos (skipped if in cooldown)
     gemini_key = _has_valid_gemini_key()
-    if gemini_key:
+    if gemini_key and not is_gemini_in_cooldown():
         try:
             with ThreadPoolExecutor(max_workers=1) as executor:
                 future = executor.submit(_call_gemini_validate_food, gemini_key, cleaned, perishability_type)
                 res = future.result(timeout=TIMEOUT_SECONDS)
-            sugg = [str(s).strip() for s in (res.get("suggestions") or []) if str(s).strip()][:3]
-            if len(sugg) < 3:
-                for fallback_item in local_suggestions:
-                    if fallback_item not in sugg:
-                        sugg.append(fallback_item)
-                    if len(sugg) == 3:
-                        break
             return {
                 "is_valid": bool(res.get("is_valid", False)),
                 "reason": str(res.get("reason") or ("Valid food item." if res.get("is_valid") else local_reason)),
-                "suggestions": sugg[:3],
+                "suggestions": _merge_suggestions(res.get("suggestions")),
+                "provider": "gemini",
                 "source": "gemini_direct",
+            }
+        except Exception as exc:
+            _trip_gemini_cooldown(exc)
+
+    # Tier 2: Optional Groq Backup for ambiguous food names
+    groq_key = _has_valid_groq_key()
+    if groq_key:
+        try:
+            res, _ = _groq_chat_json(
+                groq_key,
+                (
+                    "Validate whether an input is a genuine, clear food dish or packaged food item for Mysuru, India. "
+                    'Return ONLY JSON: {"is_valid": boolean, "reason": string, "suggestions": [string, string, string]}. '
+                    "Reject gibberish, keyboard mash, placeholders, or non-food items and always provide 3 valid Mysuru food suggestions."
+                ),
+                f"Category: {perishability_type}\nInput food name: '{cleaned}'",
+            )
+            return {
+                "is_valid": bool(res.get("is_valid", False)),
+                "reason": str(res.get("reason") or ("Valid food item." if res.get("is_valid") else local_reason)),
+                "suggestions": _merge_suggestions(res.get("suggestions")),
+                "provider": "groq",
+                "source": "groq_backup",
             }
         except Exception:
             pass
 
+    # Tier 3: Built-in local fuzzy validator
     return {
         "is_valid": local_ok,
         "reason": local_reason,
         "suggestions": local_suggestions[:3],
+        "provider": "local",
         "source": "local_validator",
     }
 
@@ -1175,16 +1484,24 @@ def suggest_expiry_window(
     storage_mode: str = "Hot Held (>60°C)",
     is_veg: bool = True,
     use_ai: bool = False,
+    offline_mode: bool = False,
 ) -> dict[str, Any]:
     """Recommend a safe expiry window (hours) with rationale for explicit human approval.
 
-    Uses the zero-quota FSSAI rule advisor by default so rendering the form never burns Free Tier quota;
-    pass use_ai=True when the donor explicitly clicks 'Refine with Gemini AI'.
+    Uses the zero-quota FSSAI rule advisor by default; when use_ai=True (and not offline_mode),
+    cascades Gemini -> optional Groq backup -> FSSAI rule advisor.
     """
     fallback = _local_expiry_advice(food_name, perishability_type, storage_mode, is_veg)
     fallback["recommended_hours"] = fallback["suggested_hours"]
-    gemini_key = _has_valid_gemini_key() if use_ai else ""
-    if use_ai and gemini_key and (food_name or "").strip():
+    fallback["provider"] = "local"
+    fallback["fallback_reason"] = "offline_mode" if offline_mode else ""
+
+    if not use_ai or offline_mode or not (food_name or "").strip():
+        return fallback
+
+    fallback_reason = ""
+    gemini_key = _has_valid_gemini_key()
+    if gemini_key and not is_gemini_in_cooldown():
         try:
             with ThreadPoolExecutor(max_workers=1) as executor:
                 future = executor.submit(
@@ -1203,10 +1520,48 @@ def suggest_expiry_window(
                 "suggested_hours": clamped,
                 "recommended_hours": clamped,
                 "rationale": str(res.get("rationale") or fallback["rationale"]),
+                "provider": "gemini",
+                "fallback_reason": "",
                 "source": "gemini_direct",
+            }
+        except Exception as exc:
+            fallback_reason = _trip_gemini_cooldown(exc)
+    elif gemini_key:
+        fallback_reason = _GEMINI_COOLDOWN_REASON or "cooldown"
+
+    groq_key = _has_valid_groq_key()
+    if groq_key:
+        try:
+            res, groq_model = _groq_chat_json(
+                groq_key,
+                (
+                    "Recommend a conservative FSSAI-aligned safe-to-eat/pickup window in hours for a Mysuru food donation. "
+                    'Return ONLY JSON: {"suggested_hours": number, "rationale": string}. '
+                    "Perishable cooked food: 1.5 to 6.0 hours. Non-perishable sealed dry goods: 24.0 to 72.0 hours."
+                ),
+                (
+                    f"Dish/Item: {food_name.strip()}\n"
+                    f"Category: {perishability_type}\n"
+                    f"Diet: {'Vegetarian' if is_veg else 'Non-Vegetarian'}\n"
+                    f"Storage Mode: {storage_mode}"
+                ),
+            )
+            raw_h = float(res.get("suggested_hours", fallback["suggested_hours"]))
+            clamped = round(max(fallback["min_hours"], min(fallback["max_hours"], raw_h)) * 2.0) / 2.0
+            return {
+                **fallback,
+                "suggested_hours": clamped,
+                "recommended_hours": clamped,
+                "rationale": str(res.get("rationale") or fallback["rationale"]),
+                "provider": "groq",
+                "model_used": groq_model,
+                "fallback_reason": fallback_reason,
+                "source": "groq_backup",
             }
         except Exception:
             pass
+
+    fallback["fallback_reason"] = fallback_reason
     return fallback
 
 
@@ -1277,8 +1632,9 @@ def transcribe_voice_intake(
     audio_bytes: bytes | None,
     audio_mime: str = "audio/wav",
     fallback_text: str = "",
+    offline_mode: bool = False,
 ) -> dict[str, Any]:
-    """Transcribe English/Kannada/Hindi audio and extract structured surplus fields in one multimodal call."""
+    """Transcribe EN/KN/HI audio via 3-tier cascade: Gemini -> optional Groq Whisper + Llama -> local fallback."""
     if not audio_bytes and not fallback_text.strip():
         return {
             "ok": False,
@@ -1290,68 +1646,152 @@ def transcribe_voice_intake(
             "perishability_type": "perishable",
             "detected_language": "None",
             "model_used": None,
+            "provider": "local",
+            "fallback_reason": "",
             "parsed": None,
             "source": "no_audio",
-            "message": "Record a short English, Kannada, or Hindi voice note first, or use Live Browser Dictation.",
+            "message": "Use the free Live Browser Dictation button above (English / Kannada / Hindi) or record an audio clip first.",
         }
 
     transcript = fallback_text.strip()
 
+    if offline_mode:
+        if transcript:
+            parsed = parse_surplus_intake(text=transcript, offline_mode=True)
+            return {
+                **parsed,
+                "transcript": transcript,
+                "parsed": parsed,
+                "model_used": None,
+                "provider": "local",
+                "fallback_reason": "offline_mode",
+                "source": "offline_mode",
+                "message": (
+                    f"Offline / Local Mode — parsed \"{transcript}\" ({parsed.get('detected_language', 'Local')}) instantly."
+                    if parsed.get("ok")
+                    else f"Offline Mode: \"{transcript}\" — review and complete the fields below."
+                ),
+            }
+        return {
+            "ok": False,
+            "transcript": "",
+            "food_name": "",
+            "is_veg": True,
+            "quantity": 40,
+            "safe_hours": 4.0,
+            "perishability_type": "perishable",
+            "detected_language": "Voice",
+            "model_used": None,
+            "provider": "local",
+            "fallback_reason": "offline_mode",
+            "parsed": None,
+            "source": "offline_mode",
+            "message": (
+                "Offline / Local Mode is active — recorded audio clips require cloud transcription. "
+                "Use the primary Live Browser Dictation button above (English / Kannada / Hindi — zero API quota) or switch off Offline Mode."
+            ),
+        }
+
+    fallback_reason = ""
     if audio_bytes:
+        # Tier 1: Google Gemini single-call multimodal audio-to-JSON
         gemini_key = _has_valid_gemini_key()
         if gemini_key:
-            try:
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(_call_gemini_voice_extract, gemini_key, audio_bytes, audio_mime)
-                    raw_voice, used_model = future.result(timeout=TIMEOUT_SECONDS)
+            if is_gemini_in_cooldown():
+                fallback_reason = _GEMINI_COOLDOWN_REASON or "cooldown"
+            else:
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        future = executor.submit(_call_gemini_voice_extract, gemini_key, audio_bytes, audio_mime)
+                        raw_voice, used_model = future.result(timeout=TIMEOUT_SECONDS)
 
-                transcript_out = str(raw_voice.get("transcript") or transcript).strip()
-                detected_lang = _detect_input_language(transcript_out) if transcript_out else "Voice"
-                normalized = _normalize_payload(
-                    raw_voice,
-                    source="gemini_voice",
-                    detected_language=detected_lang,
-                    message=(
-                        f"Transcribed & auto-filled via Google Gemini ({used_model} · {detected_lang}): "
-                        f"\"{transcript_out}\""
-                        if transcript_out
-                        else f"Voice note auto-filled via Google Gemini ({used_model})."
-                    ),
-                )
-                normalized["model_used"] = used_model
-                return {
-                    **normalized,
-                    "transcript": transcript_out,
-                    "parsed": normalized,
-                }
-            except Exception as exc:
-                if not transcript:
-                    if _is_quota_exhausted_error(exc):
-                        err_msg = (
-                            "Gemini Free Tier daily request quota was reached across active models (429). "
-                            "Use the free Live Browser Dictation button above (English / Kannada / Hindi — zero API quota), "
-                            "or upgrade to a billing-enabled Gemini API key in Settings > Secrets."
-                        )
-                    else:
-                        err_msg = (
-                            f"Gemini voice extraction could not complete ({exc}). "
-                            "Use the free Live Browser Dictation button (English / Kannada / Hindi) or type your note below."
-                        )
+                    transcript_out = str(raw_voice.get("transcript") or transcript).strip()
+                    detected_lang = _detect_input_language(transcript_out) if transcript_out else "Voice"
+                    normalized = _normalize_payload(
+                        raw_voice,
+                        source="gemini_voice",
+                        detected_language=detected_lang,
+                        message=(
+                            f"Transcribed & auto-filled via Google Gemini ({used_model} · {detected_lang}): "
+                            f"\"{transcript_out}\""
+                            if transcript_out
+                            else f"Voice note auto-filled via Google Gemini ({used_model})."
+                        ),
+                    )
+                    normalized["model_used"] = used_model
+                    normalized["provider"] = "gemini"
+                    normalized["fallback_reason"] = ""
                     return {
-                        "ok": False,
-                        "transcript": "",
-                        "food_name": "",
-                        "is_veg": True,
-                        "quantity": 40,
-                        "safe_hours": 4.0,
-                        "perishability_type": "perishable",
-                        "detected_language": "Voice",
-                        "model_used": None,
-                        "parsed": None,
-                        "source": "quota_exhausted" if _is_quota_exhausted_error(exc) else "transcribe_error",
-                        "message": err_msg,
+                        **normalized,
+                        "transcript": transcript_out,
+                        "parsed": normalized,
                     }
-        elif not transcript:
+                except Exception as exc:
+                    fallback_reason = _trip_gemini_cooldown(exc)
+        else:
+            fallback_reason = "no_gemini_key"
+
+        # Tier 2: Optional Groq Whisper audio transcription + Llama/Local structured extraction
+        groq_key = _has_valid_groq_key()
+        if groq_key:
+            try:
+                groq_transcript, whisper_model = _groq_transcribe_audio(groq_key, audio_bytes, audio_mime)
+                parsed_groq = parse_surplus_intake(text=groq_transcript, offline_mode=False)
+                if parsed_groq.get("ok"):
+                    detected_lang = parsed_groq.get("detected_language") or _detect_input_language(groq_transcript)
+                    msg = (
+                        f"Transcribed via Groq Whisper Backup ({whisper_model} · {detected_lang}): "
+                        f"\"{groq_transcript}\" — form auto-filled."
+                    )
+                    out = {
+                        **parsed_groq,
+                        "transcript": groq_transcript,
+                        "parsed": parsed_groq,
+                        "model_used": whisper_model,
+                        "provider": "groq",
+                        "fallback_reason": fallback_reason,
+                        "source": "groq_whisper",
+                        "message": msg,
+                    }
+                    return out
+            except Exception:
+                pass
+
+        # Tier 3: If no fallback_text was supplied, return clean non-protobuf guidance toward Live Browser Dictation
+        if not transcript:
+            if fallback_reason == "quota_exhausted":
+                err_msg = (
+                    "Gemini Free Tier daily request quota was reached across active models (429). "
+                    "Use the primary Live Browser Dictation button above (English / Kannada / Hindi — zero API quota), "
+                    "add GROQ_API_KEY for cloud audio backup, or select a billing-enabled Gemini API key in Settings > Secrets."
+                )
+                src = "quota_exhausted"
+            elif fallback_reason == "no_gemini_key":
+                err_msg = (
+                    "Audio captured, but no cloud audio API key is configured. "
+                    "Use the primary Live Browser Dictation button above (English / Kannada / Hindi — zero API quota), "
+                    "or configure GEMINI_API_KEY / GROQ_API_KEY in Settings > Secrets."
+                )
+                src = "missing_api_key"
+            elif fallback_reason == "auth_error":
+                err_msg = (
+                    "Gemini API key check failed (403/invalid key). "
+                    "Use the primary Live Browser Dictation button above (zero API quota) or check your key in Settings > Secrets."
+                )
+                src = "auth_error"
+            elif fallback_reason == "timeout":
+                err_msg = (
+                    f"Cloud audio transcription timed out (>{TIMEOUT_SECONDS}s). "
+                    "Use the primary Live Browser Dictation button above (English / Kannada / Hindi) or type your note."
+                )
+                src = "transcribe_timeout"
+            else:
+                err_msg = (
+                    "Cloud audio transcription is temporarily paused. "
+                    "Use the primary Live Browser Dictation button above (English / Kannada / Hindi — zero API quota) or type your note."
+                )
+                src = "transcribe_error"
+
             return {
                 "ok": False,
                 "transcript": "",
@@ -1362,15 +1802,14 @@ def transcribe_voice_intake(
                 "perishability_type": "perishable",
                 "detected_language": "Voice",
                 "model_used": None,
+                "provider": "local",
+                "fallback_reason": fallback_reason,
                 "parsed": None,
-                "source": "missing_api_key",
-                "message": (
-                    "Audio captured! Configure GEMINI_API_KEY in secrets for server-side voice extraction, "
-                    "or use the free Live Browser Dictation (English / Kannada / Hindi) below."
-                ),
+                "source": src,
+                "message": err_msg,
             }
 
-    parsed = parse_surplus_intake(text=transcript)
+    parsed = parse_surplus_intake(text=transcript, offline_mode=False)
     msg = (
         f"Transcribed ({parsed.get('detected_language', 'English/Kannada/Hindi')}): \"{transcript}\" — form auto-filled."
         if parsed.get("ok")
@@ -1381,6 +1820,8 @@ def transcribe_voice_intake(
         "transcript": transcript,
         "parsed": parsed,
         "model_used": parsed.get("model_used"),
+        "provider": parsed.get("provider", "local"),
+        "fallback_reason": fallback_reason or parsed.get("fallback_reason", ""),
         "source": "fallback_text",
         "message": msg,
     }
@@ -1517,45 +1958,97 @@ def estimate_portions_from_input(
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
     perishability_type: str = "perishable",
+    offline_mode: bool = False,
 ) -> dict[str, Any]:
-    """Estimate meal portion count & confidence range from a dish/vessel photo and/or container description."""
+    """Estimate meal portion count & confidence range via 3-tier cascade: Gemini Vision -> Groq -> local vessel heuristic."""
     fallback = _local_portion_estimate(
         text=text,
         container_hint=container_hint,
         perishability_type=perishability_type,
     )
+    fallback["provider"] = "local"
+    fallback["fallback_reason"] = "offline_mode" if offline_mode else ""
+
+    if offline_mode:
+        fallback["source"] = "offline_mode"
+        return fallback
+
+    def _normalize_est(res: dict[str, Any], source: str, provider: str, model_used: str = "", fb_reason: str = "") -> dict[str, Any]:
+        est = max(5, min(600, int(res.get("estimated_portions", fallback["estimated_portions"]))))
+        lo = max(5, min(est, int(res.get("min_portions", max(5, int(est * 0.85))))))
+        hi = max(est, min(600, int(res.get("max_portions", min(600, int(est * 1.15))))))
+        conf = str(res.get("confidence", "Medium"))
+        if conf not in ("High", "Medium", "Estimated"):
+            conf = "Medium"
+        out_d: dict[str, Any] = {
+            "ok": True,
+            "estimated_portions": est,
+            "min_portions": lo,
+            "max_portions": hi,
+            "confidence": conf,
+            "vessel_summary": str(res.get("vessel_summary") or fallback["vessel_summary"]),
+            "reasoning": str(res.get("reasoning") or fallback["reasoning"]),
+            "source": source,
+            "provider": provider,
+            "fallback_reason": fb_reason,
+        }
+        if model_used:
+            out_d["model_used"] = model_used
+        return out_d
+
+    fallback_reason = ""
     gemini_key = _has_valid_gemini_key()
     if gemini_key and (image_bytes or text.strip() or container_hint.strip()):
-        try:
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(
-                    _call_gemini_portion_estimate,
-                    gemini_key,
-                    text.strip(),
-                    container_hint.strip(),
-                    image_bytes,
-                    image_mime,
-                    perishability_type,
+        if is_gemini_in_cooldown():
+            fallback_reason = _GEMINI_COOLDOWN_REASON or "cooldown"
+        else:
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    future = executor.submit(
+                        _call_gemini_portion_estimate,
+                        gemini_key,
+                        text.strip(),
+                        container_hint.strip(),
+                        image_bytes,
+                        image_mime,
+                        perishability_type,
+                    )
+                    res = future.result(timeout=TIMEOUT_SECONDS)
+                return _normalize_est(
+                    res,
+                    source="gemini_vision" if image_bytes else "gemini_direct",
+                    provider="gemini",
                 )
-                res = future.result(timeout=TIMEOUT_SECONDS)
-            est = max(5, min(600, int(res.get("estimated_portions", fallback["estimated_portions"]))))
-            lo = max(5, min(est, int(res.get("min_portions", max(5, int(est * 0.85))))))
-            hi = max(est, min(600, int(res.get("max_portions", min(600, int(est * 1.15))))))
-            conf = str(res.get("confidence", "Medium"))
-            if conf not in ("High", "Medium", "Estimated"):
-                conf = "Medium"
-            return {
-                "ok": True,
-                "estimated_portions": est,
-                "min_portions": lo,
-                "max_portions": hi,
-                "confidence": conf,
-                "vessel_summary": str(res.get("vessel_summary") or fallback["vessel_summary"]),
-                "reasoning": str(res.get("reasoning") or fallback["reasoning"]),
-                "source": "gemini_vision" if image_bytes else "gemini_direct",
-            }
+            except Exception as exc:
+                fallback_reason = _trip_gemini_cooldown(exc)
+
+    groq_key = _has_valid_groq_key()
+    if groq_key and (text.strip() or container_hint.strip()):
+        try:
+            res, groq_model = _groq_chat_json(
+                groq_key,
+                (
+                    "Estimate realistic adult Indian meal portions (1 cooked meal ~ 400g) from a surplus food description and container hint. "
+                    'Return ONLY JSON: {"estimated_portions": int, "min_portions": int, "max_portions": int, '
+                    '"confidence": "High"|"Medium"|"Estimated", "vessel_summary": string, "reasoning": string}.'
+                ),
+                (
+                    f"Category: {perishability_type}\n"
+                    f"Description: {text.strip() or 'Not provided'}\n"
+                    f"Container/Vessel Hint: {container_hint.strip() or 'Not provided'}"
+                ),
+            )
+            return _normalize_est(
+                res,
+                source="groq_backup",
+                provider="groq",
+                model_used=groq_model,
+                fb_reason=fallback_reason,
+            )
         except Exception:
             pass
+
+    fallback["fallback_reason"] = fallback_reason
     return fallback
 
 

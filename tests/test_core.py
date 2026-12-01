@@ -69,8 +69,11 @@ from intake_ai import (
     HINDI_SAMPLE_NOTE,
     KANNADA_SAMPLE_NOTE,
     build_browser_voice_dictation_html,
+    clear_gemini_cooldown,
     estimate_portions_from_input,
     get_active_gemini_model,
+    get_gemini_cooldown_status,
+    is_gemini_in_cooldown,
     parse_surplus_intake,
     reset_model_cache,
     suggest_expiry_window,
@@ -1848,6 +1851,239 @@ def test_gemini_429_model_failover_and_zero_quota_background() -> None:
             sys.modules["google.genai.types"] = orig_types
 
 
+def test_three_tier_fallback_groq_cooldown_and_offline_mode() -> None:
+    """Verify Gemini -> Groq -> Local 3-tier cascade, automatic circuit-breaker cooldown, and zero-network offline_mode."""
+    import types as _pytypes
+
+    class _FakeType:
+        OBJECT = "OBJECT"
+        STRING = "STRING"
+        BOOLEAN = "BOOLEAN"
+        INTEGER = "INTEGER"
+        NUMBER = "NUMBER"
+        ARRAY = "ARRAY"
+
+    class _FakeSchema:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakeConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakePart:
+        @staticmethod
+        def from_text(text: str):
+            return {"text": text}
+
+        @staticmethod
+        def from_bytes(data: bytes, mime_type: str):
+            return {"bytes": len(data), "mime_type": mime_type}
+
+    gemini_calls = {"count": 0}
+    groq_chat_calls = {"count": 0}
+    groq_audio_calls = {"count": 0}
+    groq_should_fail = {"enabled": False}
+    gemini_should_succeed = {"enabled": False}
+
+    class _FakeModelsAPI:
+        def list(self):
+            return []
+
+        def generate_content(self, model: str, contents, config=None):
+            gemini_calls["count"] += 1
+            if gemini_should_succeed["enabled"]:
+                class _OkResp:
+                    text = '{"food_name":"Mysore Pak & Pulao","is_veg":true,"quantity":55,"safe_hours":4.0,"perishability_type":"perishable"}'
+                return _OkResp()
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: Free Tier daily quota reached")
+
+    class _FakeClient:
+        def __init__(self):
+            self.models = _FakeModelsAPI()
+
+    def _fake_groq_chat(api_key: str, system_prompt: str, user_prompt: str):
+        groq_chat_calls["count"] += 1
+        if groq_should_fail["enabled"]:
+            raise RuntimeError("Groq 503 unavailable")
+        if "Validate whether" in system_prompt:
+            return (
+                {
+                    "is_valid": False,
+                    "reason": "Typo detected by Groq backup.",
+                    "suggestions": ["Bisi Bele Bath", "Steamed Rice & Sambar", "Vegetable Pulao & Kurma"],
+                },
+                "llama-3.3-70b-versatile",
+            )
+        if "FSSAI-aligned" in system_prompt:
+            return (
+                {
+                    "suggested_hours": 3.5,
+                    "rationale": "Groq backup recommends 3.5 hours for hot cooked pulao.",
+                },
+                "llama-3.3-70b-versatile",
+            )
+        if "Estimate realistic adult Indian meal portions" in system_prompt:
+            return (
+                {
+                    "estimated_portions": 65,
+                    "min_portions": 58,
+                    "max_portions": 72,
+                    "confidence": "Medium",
+                    "vessel_summary": "3 full catering trays",
+                    "reasoning": "Groq backup container estimate.",
+                },
+                "llama-3.3-70b-versatile",
+            )
+        return (
+            {
+                "food_name": "Bisi Bele Bath & Sambar",
+                "is_veg": True,
+                "quantity": 60,
+                "safe_hours": 3.0,
+                "perishability_type": "perishable",
+            },
+            "llama-3.3-70b-versatile",
+        )
+
+    def _fake_groq_audio(api_key: str, audio_bytes: bytes, audio_mime: str = "audio/wav"):
+        groq_audio_calls["count"] += 1
+        if groq_should_fail["enabled"]:
+            raise RuntimeError("Groq Whisper unavailable")
+        return ("60 plates bisi bele bath safe for 3 hours", "whisper-large-v3-turbo")
+
+    fake_google = _pytypes.ModuleType("google")
+    fake_genai = _pytypes.ModuleType("google.genai")
+    fake_types = _pytypes.ModuleType("google.genai.types")
+    fake_types.Type = _FakeType
+    fake_types.Schema = _FakeSchema
+    fake_types.GenerateContentConfig = _FakeConfig
+    fake_types.Part = _FakePart
+    fake_genai.types = fake_types
+    fake_google.genai = fake_genai
+
+    orig_google = sys.modules.get("google")
+    orig_genai = sys.modules.get("google.genai")
+    orig_types = sys.modules.get("google.genai.types")
+    orig_make = intake_ai._make_gemini_client
+    orig_gkey = intake_ai._has_valid_gemini_key
+    orig_qkey = intake_ai._has_valid_groq_key
+    orig_qchat = intake_ai._groq_chat_json
+    orig_qaudio = intake_ai._groq_transcribe_audio
+
+    try:
+        reset_model_cache()
+        sys.modules["google"] = fake_google
+        sys.modules["google.genai"] = fake_genai
+        sys.modules["google.genai.types"] = fake_types
+        intake_ai._make_gemini_client = lambda api_key: _FakeClient()
+        intake_ai._has_valid_gemini_key = lambda: "fake-gemini-key"
+        intake_ai._has_valid_groq_key = lambda: "fake-groq-key"
+        intake_ai._groq_chat_json = _fake_groq_chat
+        intake_ai._groq_transcribe_audio = _fake_groq_audio
+
+        # 1. Gemini 429 trips automatic cooldown and seamlessly falls back to Tier 2 (Groq Llama)
+        assert is_gemini_in_cooldown() is False
+        res1 = parse_surplus_intake(KANNADA_SAMPLE_NOTE)
+        assert res1["ok"] is True
+        assert res1["source"] == "groq_backup"
+        assert res1["provider"] == "groq"
+        assert res1["fallback_reason"] == "quota_exhausted"
+        assert is_gemini_in_cooldown() is True
+        cd = get_gemini_cooldown_status()
+        assert cd["in_cooldown"] is True
+        assert cd["reason"] == "quota_exhausted"
+        assert cd["groq_configured"] is True
+
+        # 2. While in cooldown, subsequent calls skip Gemini completely (0 extra Gemini calls)
+        gemini_after_trip = gemini_calls["count"]
+        v_groq = transcribe_voice_intake(audio_bytes=b"RIFF0000WAVEfmt ", audio_mime="audio/wav")
+        assert v_groq["ok"] is True
+        assert v_groq["source"] == "groq_whisper"
+        assert v_groq["provider"] == "groq"
+        assert v_groq["food_name"] == "Bisi Bele Bath & Sambar"
+        assert gemini_calls["count"] == gemini_after_trip
+        assert groq_audio_calls["count"] == 1
+
+        est_groq = estimate_portions_from_input(text="3 catering trays of pulao", container_hint="3 x Catering Tray")
+        assert est_groq["source"] == "groq_backup"
+        assert est_groq["estimated_portions"] == 65
+        assert gemini_calls["count"] == gemini_after_trip
+
+        val_groq = validate_food_name_and_suggest("blorpdish", perishability_type="perishable")
+        assert val_groq["source"] == "groq_backup"
+        assert val_groq["is_valid"] is False
+        assert gemini_calls["count"] == gemini_after_trip
+
+        exp_groq = suggest_expiry_window("Vegetable Pulao", use_ai=True)
+        assert exp_groq["source"] == "groq_backup"
+        assert exp_groq["recommended_hours"] == 3.5
+        assert gemini_calls["count"] == gemini_after_trip
+
+        # 3. When Groq ALSO fails, Tier 3 local offline fallbacks take over cleanly
+        groq_should_fail["enabled"] = True
+        res_local = parse_surplus_intake(HINDI_SAMPLE_NOTE)
+        assert res_local["ok"] is True
+        assert res_local["source"] == "local_fallback"
+        assert res_local["provider"] == "local"
+        assert res_local["quantity"] == 50
+
+        est_local = estimate_portions_from_input(text="3 full catering trays", container_hint="3 x Full Catering Tray")
+        assert est_local["source"] == "container_heuristic"
+        assert est_local["provider"] == "local"
+
+        # 4. Manual offline_mode=True guarantees ZERO Gemini AND ZERO Groq calls across all 5 functions
+        clear_gemini_cooldown()
+        groq_should_fail["enabled"] = False
+        g_before = gemini_calls["count"]
+        qc_before = groq_chat_calls["count"]
+        qa_before = groq_audio_calls["count"]
+
+        off_parse = parse_surplus_intake(KANNADA_SAMPLE_NOTE, offline_mode=True)
+        assert off_parse["ok"] is True and off_parse["source"] == "offline_mode"
+        off_voice = transcribe_voice_intake(audio_bytes=b"RIFF0000", fallback_text=HINDI_SAMPLE_NOTE, offline_mode=True)
+        assert off_voice["ok"] is True and off_voice["source"] == "offline_mode"
+        off_voice_no_txt = transcribe_voice_intake(audio_bytes=b"RIFF0000", fallback_text="", offline_mode=True)
+        assert off_voice_no_txt["ok"] is False and "Live Browser Dictation" in off_voice_no_txt["message"]
+        off_est = estimate_portions_from_input(text="4 catering trays", offline_mode=True)
+        assert off_est["ok"] is True and off_est["source"] == "offline_mode"
+        off_val = validate_food_name_and_suggest("blorpdish", offline_mode=True)
+        assert off_val["is_valid"] is False and off_val["source"] == "offline_mode"
+        off_exp = suggest_expiry_window("Vegetable Pulao", use_ai=True, offline_mode=True)
+        assert off_exp["provider"] == "local" and off_exp["recommended_hours"] > 0
+
+        assert gemini_calls["count"] == g_before
+        assert groq_chat_calls["count"] == qc_before
+        assert groq_audio_calls["count"] == qa_before
+
+        # 5. Clearing cooldown immediately re-enables Tier 1 Gemini
+        gemini_should_succeed["enabled"] = True
+        res_recovered = parse_surplus_intake("55 plates mysore pak and pulao")
+        assert res_recovered["ok"] is True
+        assert res_recovered["source"] == "gemini_direct"
+        assert res_recovered["provider"] == "gemini"
+        assert gemini_calls["count"] == g_before + 1
+    finally:
+        reset_model_cache()
+        intake_ai._make_gemini_client = orig_make
+        intake_ai._has_valid_gemini_key = orig_gkey
+        intake_ai._has_valid_groq_key = orig_qkey
+        intake_ai._groq_chat_json = orig_qchat
+        intake_ai._groq_transcribe_audio = orig_qaudio
+        if orig_google is None:
+            sys.modules.pop("google", None)
+        else:
+            sys.modules["google"] = orig_google
+        if orig_genai is None:
+            sys.modules.pop("google.genai", None)
+        else:
+            sys.modules["google.genai"] = orig_genai
+        if orig_types is None:
+            sys.modules.pop("google.genai.types", None)
+        else:
+            sys.modules["google.genai.types"] = orig_types
+
+
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
@@ -1884,6 +2120,7 @@ if __name__ == "__main__":
         test_hindi_and_hinglish_intake_and_food_validator,
         test_browser_voice_dictation_widget_html,
         test_gemini_429_model_failover_and_zero_quota_background,
+        test_three_tier_fallback_groq_cooldown_and_offline_mode,
     ]
     for fn in tests:
         fn()

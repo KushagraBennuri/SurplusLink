@@ -42,7 +42,9 @@ from db import (
 from intake_ai import (
     HINDI_SAMPLE_NOTE,
     KANNADA_SAMPLE_NOTE,
+    clear_gemini_cooldown,
     estimate_portions_from_input,
+    get_gemini_cooldown_status,
     parse_surplus_intake,
     suggest_expiry_window,
     transcribe_voice_intake,
@@ -262,6 +264,45 @@ def render_surplus_composer(
         '<div class="sl-section-title">1. Voice, Multilingual Text &amp; Photo Portion Intake (English / Kannada / Hindi)</div>',
         unsafe_allow_html=True,
     )
+
+    k_offline = f"{prefix}_offline_mode"
+    mode_c1, mode_c2 = st.columns([2.2, 1.4])
+    with mode_c1:
+        offline_mode = st.toggle(
+            "Offline / Local Mode (Zero Cloud API Calls — Instant Built-In Parser)",
+            value=bool(st.session_state.get(k_offline, False)),
+            key=k_offline,
+            help="Skip external Gemini and Groq cloud calls completely and use instant built-in English/Kannada/Hindi parsing, validation, FSSAI expiry rules, and container portion math.",
+        )
+    cd_status = get_gemini_cooldown_status()
+    with mode_c2:
+        if offline_mode:
+            st.caption("Active Engine: Local Offline (English / Kannada / Hindi)")
+        elif cd_status["in_cooldown"]:
+            mins_left = max(1, (cd_status["remaining_seconds"] + 59) // 60)
+            active_tier = "Groq Cloud Backup + Local" if cd_status["groq_configured"] else "Instant Local Offline"
+            st.caption(f"Gemini paused ({mins_left}m cooldown) · Active: {active_tier}")
+        else:
+            backup_note = "Groq + Local Backup" if cd_status["groq_configured"] else "Local Offline Backup"
+            st.caption(f"Active Engine: Gemini Primary -> {backup_note}")
+
+    if not offline_mode and cd_status["in_cooldown"]:
+        cd_b1, cd_b2 = st.columns([3.0, 1.0])
+        with cd_b1:
+            render_callout(
+                cd_status["detail"],
+                kind="warn",
+                title="Gemini Auto-Cooldown Active (Instant Fallback Running)",
+            )
+        with cd_b2:
+            if st.button("Retry Gemini Now", use_container_width=True, key=f"{prefix}_retry_gemini_cd"):
+                clear_gemini_cooldown()
+                st.session_state[k_status] = (
+                    "info",
+                    "Gemini cooldown cleared. The next AI action will retry Gemini first.",
+                )
+                st.rerun()
+
     sm1, sm2, sm3, sm4 = st.columns(4)
     if sm1.button("Kannada Sample (ಕನ್ನಡ)", use_container_width=True, key=f"{prefix}_load_kn"):
         st.session_state[k_note] = KANNADA_SAMPLE_NOTE
@@ -282,43 +323,54 @@ def render_surplus_composer(
 
     in_col, media_col = st.columns([1.6, 1.1])
     with in_col:
+        st.caption("Primary Voice Intake — Free Live Browser Dictation (English / Kannada / Hindi · Zero API Quota)")
+        render_browser_voice_dictation_widget(
+            theme_mode=st.session_state.get("theme_mode", "light"),
+        )
         donor_note = st.text_area(
-            "Describe surplus in English, Kannada (ಕನ್ನಡ), or Hindi (हिन्दी)",
+            "Surplus Food Note (Paste Dictated Speech or Type in English, Kannada, or Hindi)",
             key=k_note,
             placeholder="Example: 45 boxes of veg pulao ready now, OR 4 full catering trays of bisi bele bath",
             height=96,
         )
-        render_browser_voice_dictation_widget(
-            theme_mode=st.session_state.get("theme_mode", "light"),
-        )
-        if hasattr(st, "audio_input"):
-            audio_clip = st.audio_input(
-                "Or Record Audio Clip (Gemini Single-Call English / Kannada / Hindi)",
-                key=f"{prefix}_voice_in",
-            )
-            if audio_clip is not None:
-                if st.button("Transcribe Voice & Auto-Fill", type="secondary", use_container_width=True, key=f"{prefix}_voice_btn"):
-                    with st.spinner("Transcribing & extracting English/Kannada/Hindi voice note with Gemini..."):
-                        v_res = transcribe_voice_intake(
-                            audio_bytes=audio_clip.getvalue(),
-                            audio_mime=getattr(audio_clip, "type", "audio/wav") or "audio/wav",
-                            fallback_text=donor_note,
-                        )
-                    if v_res.get("ok"):
-                        v_data = v_res.get("parsed") if isinstance(v_res.get("parsed"), dict) else v_res
-                        st.session_state[k_note] = v_res.get("transcript") or donor_note
-                        st.session_state[k_food] = str(v_data.get("food_name") or v_res.get("food_name") or st.session_state[k_food])
-                        st.session_state[k_veg] = bool(v_data.get("is_veg", True))
-                        st.session_state[k_qty] = max(5, min(600, int(v_data.get("quantity", 40))))
-                        st.session_state[k_perish] = str(v_data.get("perishability_type", "perishable"))
-                        st.session_state[k_safe] = float(v_data.get("safe_hours", 4.0))
-                        st.session_state[k_expiry_ok] = False
-                        st.session_state[k_status] = ("success", v_res["message"])
-                    else:
-                        st.session_state[k_status] = ("warn", v_res.get("message", "Could not transcribe audio."))
-                    st.rerun()
-        else:
-            st.caption("Recorded audio requires Streamlit 1.40+; use Live Browser Dictation or type in English, Kannada, or Hindi above.")
+        with st.expander("Or Record Audio Clip (Cloud Backup: Gemini -> Groq Whisper)", expanded=False):
+            if hasattr(st, "audio_input"):
+                audio_clip = st.audio_input(
+                    "Record Voice Note (English / Kannada / Hindi)",
+                    key=f"{prefix}_voice_in",
+                )
+                if audio_clip is not None:
+                    if st.button(
+                        "Transcribe Recorded Audio & Auto-Fill",
+                        type="secondary",
+                        use_container_width=True,
+                        key=f"{prefix}_voice_btn",
+                    ):
+                        with st.spinner("Transcribing voice note (Gemini -> Groq Whisper -> Local)..."):
+                            v_res = transcribe_voice_intake(
+                                audio_bytes=audio_clip.getvalue(),
+                                audio_mime=getattr(audio_clip, "type", "audio/wav") or "audio/wav",
+                                fallback_text=donor_note,
+                                offline_mode=offline_mode,
+                            )
+                        if v_res.get("ok"):
+                            v_data = v_res.get("parsed") if isinstance(v_res.get("parsed"), dict) else v_res
+                            st.session_state[k_note] = v_res.get("transcript") or donor_note
+                            st.session_state[k_food] = str(v_data.get("food_name") or v_res.get("food_name") or st.session_state[k_food])
+                            st.session_state[k_veg] = bool(v_data.get("is_veg", True))
+                            st.session_state[k_qty] = max(5, min(600, int(v_data.get("quantity", 40))))
+                            st.session_state[k_perish] = str(v_data.get("perishability_type", "perishable"))
+                            st.session_state[k_safe] = float(v_data.get("safe_hours", 4.0))
+                            st.session_state[k_expiry_ok] = False
+                            st.session_state[k_status] = (
+                                "success" if v_res.get("provider") in ("gemini", "groq") else "info",
+                                v_res["message"],
+                            )
+                        else:
+                            st.session_state[k_status] = ("warn", v_res.get("message", "Could not transcribe audio."))
+                        st.rerun()
+            else:
+                st.caption("Recorded audio requires Streamlit 1.40+; use Live Browser Dictation or type in English, Kannada, or Hindi above.")
 
     with media_col:
         uploaded_photo = st.file_uploader(
@@ -341,14 +393,25 @@ def render_surplus_composer(
         )
 
     ai_b1, ai_b2 = st.columns(2)
-    if ai_b1.button("Auto-Fill Details with Gemini AI", type="secondary", use_container_width=True, key=f"{prefix}_ai_parse_btn"):
+    auto_fill_label = (
+        "Auto-Fill Details (Offline Local Parser)"
+        if offline_mode
+        else "Auto-Fill Details (Gemini / Backup / Local)"
+    )
+    if ai_b1.button(auto_fill_label, type="secondary", use_container_width=True, key=f"{prefix}_ai_parse_btn"):
         img_bytes = uploaded_photo.getvalue() if uploaded_photo is not None else None
         img_mime = uploaded_photo.type if uploaded_photo is not None else "image/jpeg"
-        with st.spinner("Extracting surplus details with Gemini AI..."):
+        spinner_msg = (
+            "Parsing surplus note with built-in offline parser..."
+            if offline_mode
+            else "Extracting surplus details (Gemini -> Backup -> Local)..."
+        )
+        with st.spinner(spinner_msg):
             parsed = parse_surplus_intake(
                 text=donor_note,
                 image_bytes=img_bytes,
                 image_mime=img_mime or "image/jpeg",
+                offline_mode=offline_mode,
             )
         if parsed["ok"]:
             st.session_state[k_food] = parsed["food_name"]
@@ -358,14 +421,19 @@ def render_surplus_composer(
             st.session_state[k_safe] = float(parsed["safe_hours"])
             st.session_state[k_expiry_ok] = False
             st.session_state[k_status] = (
-                "success" if parsed["source"] == "gemini_direct" else "info",
+                "success" if parsed["source"] in ("gemini_direct", "groq_backup") else "info",
                 parsed["message"],
             )
         else:
             st.session_state[k_status] = ("warn", parsed["message"])
         st.rerun()
 
-    if ai_b2.button("Estimate Portions from Photo / Containers", type="secondary", use_container_width=True, key=f"{prefix}_portion_btn"):
+    portion_btn_label = (
+        "Estimate Portions (Offline Vessel Calc)"
+        if offline_mode
+        else "Estimate Portions from Photo / Containers"
+    )
+    if ai_b2.button(portion_btn_label, type="secondary", use_container_width=True, key=f"{prefix}_portion_btn"):
         img_bytes = uploaded_photo.getvalue() if uploaded_photo is not None else None
         img_mime = uploaded_photo.type if uploaded_photo is not None else "image/jpeg"
         hint_str = (
@@ -380,12 +448,21 @@ def render_surplus_composer(
                 image_bytes=img_bytes,
                 image_mime=img_mime or "image/jpeg",
                 perishability_type=st.session_state[k_perish],
+                offline_mode=offline_mode,
             )
+        src_map = {
+            "gemini_vision": "Gemini Vision",
+            "gemini_direct": "Gemini AI",
+            "groq_backup": "Groq Backup",
+            "offline_mode": "Offline Vessel Math",
+            "container_heuristic": "Local Vessel Math",
+        }
+        est_engine = src_map.get(str(est.get("source", "")), "Local Estimator")
         st.session_state[k_pmin] = int(est["min_portions"])
         st.session_state[k_pmax] = int(est["max_portions"])
         st.session_state[k_pnote] = (
             f"Est. **{est['estimated_portions']} portions** (range **{est['min_portions']}–{est['max_portions']}**, "
-            f"confidence **{est['confidence']}**) · {est['vessel_summary']} — {est['reasoning']}"
+            f"confidence **{est['confidence']}** · {est_engine}) · {est['vessel_summary']} — {est['reasoning']}"
         )
         st.session_state[f"{prefix}_last_est_qty"] = int(est["estimated_portions"])
         st.rerun()
@@ -397,7 +474,7 @@ def render_surplus_composer(
     if st.session_state.get(k_pnote):
         est_c1, est_c2 = st.columns([3, 1.2])
         with est_c1:
-            render_callout(st.session_state[k_pnote], kind="info", title="AI Portion Estimate")
+            render_callout(st.session_state[k_pnote], kind="info", title="Portion Estimate")
         with est_c2:
             est_val = int(st.session_state.get(f"{prefix}_last_est_qty") or st.session_state[k_qty])
             if st.button(f"Apply {est_val} Portions", use_container_width=True, key=f"{prefix}_apply_est_qty"):
@@ -457,10 +534,14 @@ def render_surplus_composer(
 
     # Strict gibberish food-name gate + 3 clickable AI suggestions
     val_cache_key = f"{prefix}_food_val_cache"
-    val_sig = f"{food_item_val.strip().lower()}|{perish_choice}"
+    val_sig = f"{food_item_val.strip().lower()}|{perish_choice}|{int(offline_mode)}"
     cached_val = st.session_state.get(val_cache_key)
     if cached_val is None or cached_val.get("_sig") != val_sig:
-        validation_res = validate_food_name_and_suggest(food_item_val, perishability_type=perish_choice)
+        validation_res = validate_food_name_and_suggest(
+            food_item_val,
+            perishability_type=perish_choice,
+            offline_mode=offline_mode,
+        )
         validation_res["_sig"] = val_sig
         st.session_state[val_cache_key] = validation_res
     else:
@@ -535,6 +616,7 @@ def render_surplus_composer(
             perishability_type=perish_choice,
             storage_mode=storage_mode_val,
             is_veg=is_veg_val,
+            offline_mode=offline_mode,
         )
         expiry_advice["_sig"] = exp_sig
         st.session_state[exp_cache_key] = expiry_advice
@@ -548,11 +630,17 @@ def render_surplus_composer(
     if float(st.session_state[k_safe]) < min_h or float(st.session_state[k_safe]) > max_h:
         st.session_state[k_safe] = rec_hours
 
+    exp_src_label = {
+        "gemini_direct": "Gemini AI",
+        "groq_backup": "Groq Backup",
+        "fssai_rule_advisor": "FSSAI Rule Advisor",
+    }.get(str(expiry_advice.get("source", "")), "FSSAI Rule Advisor")
+
     ea1, ea2 = st.columns([2.4, 1.3])
     with ea1:
         render_callout(
             f"Recommended safe window: **{rec_hours:g} hours** "
-            f"(range {expiry_advice['min_hours']:g}–{expiry_advice['max_hours']:g}h). "
+            f"(range {expiry_advice['min_hours']:g}–{expiry_advice['max_hours']:g}h · {exp_src_label}). "
             f"{expiry_advice['rationale']}",
             kind="info",
             title="AI & FSSAI Expiry Advisor",
@@ -566,21 +654,23 @@ def render_surplus_composer(
         ):
             st.session_state[pending_safe_key] = rec_hours
             st.rerun()
-        if st.button(
-            "Refine with Gemini AI",
-            use_container_width=True,
-            key=f"{prefix}_refine_expiry_ai",
-        ):
-            ai_exp = suggest_expiry_window(
-                food_name=food_item_val,
-                perishability_type=perish_choice,
-                storage_mode=storage_mode_val,
-                is_veg=is_veg_val,
-                use_ai=True,
-            )
-            ai_exp["_sig"] = exp_sig
-            st.session_state[exp_cache_key] = ai_exp
-            st.rerun()
+        if not offline_mode:
+            if st.button(
+                "Refine with AI (Gemini / Backup)",
+                use_container_width=True,
+                key=f"{prefix}_refine_expiry_ai",
+            ):
+                ai_exp = suggest_expiry_window(
+                    food_name=food_item_val,
+                    perishability_type=perish_choice,
+                    storage_mode=storage_mode_val,
+                    is_veg=is_veg_val,
+                    use_ai=True,
+                    offline_mode=offline_mode,
+                )
+                ai_exp["_sig"] = exp_sig
+                st.session_state[exp_cache_key] = ai_exp
+                st.rerun()
 
     safe_hours_val = float(
         st.slider(
