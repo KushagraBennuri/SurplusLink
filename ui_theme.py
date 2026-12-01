@@ -12,37 +12,49 @@ import streamlit as st
 THEMES: dict[str, dict[str, str]] = {
     "light": {
         "name": "Light",
-        "bg_canvas": "#FFFFFF",
-        "bg_surface": "#F8FAFC",
-        "bg_elevated": "#F1F5F9",
+        "bg_canvas": "#F0F5EA",
+        "bg_surface": "#FFFFFF",
+        "bg_elevated": "#E6EFDD",
         "bg_input": "#FFFFFF",
-        "bg_sidebar": "#F8FAFC",
-        "border": "#E2E8F0",
-        "border_strong": "#CBD5E1",
-        "text_primary": "#111827",
-        "text_secondary": "#475569",
-        "text_muted": "#64748B",
-        "accent": "#059669",
-        "accent_hover": "#047857",
+        "bg_sidebar": "#FFFFFF",
+        "border": "#DCE6D2",
+        "border_strong": "#C3D3B6",
+        "text_primary": "#123D24",
+        "text_secondary": "#2F5A40",
+        "text_muted": "#4F6B59",
+        "accent": "#17542F",
+        "accent_hover": "#0F3D22",
         "accent_text": "#FFFFFF",
-        "accent_soft": "#ECFDF5",
-        "accent_border": "#A7F3D0",
-        "warn": "#D97706",
-        "warn_soft": "#FFFBEB",
-        "warn_border": "#FDE68A",
-        "warn_text": "#92400E",
+        "accent_soft": "#DCEFD3",
+        "accent_border": "#B5DAA4",
+        "cta": "#F4B400",
+        "cta_hover": "#DFA300",
+        "cta_text": "#123D24",
+        "hero_bg": "#17542F",
+        "hero_ink": "#FFFFFF",
+        "hero_sub": "#CDEBC0",
+        "tile_hi": "#F4B400",
+        "tile_hi_ink": "#123D24",
+        "pill_ok_bg": "#DCEFD3",
+        "pill_ok_ink": "#2F6B3A",
+        "pill_wait_bg": "#FFE9A8",
+        "pill_wait_ink": "#7A5A00",
+        "warn": "#B7791F",
+        "warn_soft": "#FFF6D6",
+        "warn_border": "#F1D77A",
+        "warn_text": "#6B4A00",
         "danger": "#DC2626",
         "danger_soft": "#FEF2F2",
         "danger_border": "#FECACA",
         "danger_text": "#991B1B",
-        "info_soft": "#F8FAFC",
-        "info_border": "#CBD5E1",
-        "info_text": "#1E293B",
-        "chart_primary": "#059669",
-        "chart_secondary": "#0F172A",
-        "chart_baseline": "#94A3B8",
-        "chart_grid": "#E2E8F0",
-        "chart_axis": "#475569",
+        "info_soft": "#F7FAF3",
+        "info_border": "#C3D3B6",
+        "info_text": "#123D24",
+        "chart_primary": "#17542F",
+        "chart_secondary": "#F4B400",
+        "chart_baseline": "#9DB08F",
+        "chart_grid": "#DCE6D2",
+        "chart_axis": "#4F6B59",
     },
     "dark": {
         "name": "Dark",
@@ -77,8 +89,29 @@ THEMES: dict[str, dict[str, str]] = {
         "chart_baseline": "#475569",
         "chart_grid": "#1E293B",
         "chart_axis": "#94A3B8",
+        "cta": "#0284C7",
+        "cta_hover": "#0369A1",
+        "cta_text": "#FFFFFF",
+        "hero_bg": "#0C2538",
+        "hero_ink": "#F8FAFC",
+        "hero_sub": "#CBD5E1",
+        "tile_hi": "#2A1F0D",
+        "tile_hi_ink": "#FCD34D",
+        "pill_ok_bg": "#0C2538",
+        "pill_ok_ink": "#7DD3FC",
+        "pill_wait_bg": "#2A1F0D",
+        "pill_wait_ink": "#FCD34D",
     },
 }
+
+# Typography defined once; every CSS rule below references these variables.
+FONT_DISPLAY = "'Fraunces', Georgia, 'Times New Roman', serif"
+FONT_BODY = "'Figtree', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+FONT_MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace"
+# Shape tokens (rounded cards with one oversized corner, as in the mockup)
+RADIUS_CARD = "24px"
+RADIUS_BLOB = "72px"
+RADIUS_CONTROL = "12px"
 
 
 def get_theme(mode: str) -> dict[str, str]:
@@ -95,7 +128,7 @@ def inject_theme_css(mode: str) -> None:
 
     css = f"""
     <style>
-      @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap');
+      @import url('https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500;600&display=swap');
 
       :root {{
         color-scheme: {color_scheme};
@@ -115,13 +148,31 @@ def inject_theme_css(mode: str) -> None:
         --sl-accent-text: {t['accent_text']};
         --sl-warn: {t['warn']};
         --sl-danger: {t['danger']};
+        --sl-cta: {t['cta']};
+        --sl-cta-hover: {t['cta_hover']};
+        --sl-cta-text: {t['cta_text']};
+        --sl-hero-bg: {t['hero_bg']};
+        --sl-hero-ink: {t['hero_ink']};
+        --sl-hero-sub: {t['hero_sub']};
+        --sl-tile-hi: {t['tile_hi']};
+        --sl-tile-hi-ink: {t['tile_hi_ink']};
+        --sl-pill-ok-bg: {t['pill_ok_bg']};
+        --sl-pill-ok-ink: {t['pill_ok_ink']};
+        --sl-pill-wait-bg: {t['pill_wait_bg']};
+        --sl-pill-wait-ink: {t['pill_wait_ink']};
+        --sl-font-display: {FONT_DISPLAY};
+        --sl-font-body: {FONT_BODY};
+        --sl-font-mono: {FONT_MONO};
+        --sl-radius-card: {RADIUS_CARD};
+        --sl-radius-blob: {RADIUS_BLOB};
+        --sl-radius-control: {RADIUS_CONTROL};
       }}
 
       html, body, [data-testid="stAppViewContainer"], [data-testid="stMain"], .stApp {{
         background-color: var(--sl-canvas) !important;
         color: var(--sl-ink) !important;
         color-scheme: {color_scheme};
-        font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
+        font-family: var(--sl-font-body) !important;
       }}
 
       [data-testid="stHeader"], [data-testid="stToolbar"] {{
@@ -160,7 +211,7 @@ def inject_theme_css(mode: str) -> None:
       }}
 
       h1, h2, h3, h4, .sl-display {{
-        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif !important;
+        font-family: var(--sl-font-display) !important;
         color: var(--sl-ink) !important;
         letter-spacing: -0.02em;
         text-wrap: balance;
@@ -183,7 +234,7 @@ def inject_theme_css(mode: str) -> None:
       }}
 
       .sl-mono, [data-testid="stMetricValue"] {{
-        font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace !important;
+        font-family: var(--sl-font-mono) !important;
         font-variant-numeric: tabular-nums !important;
       }}
 
@@ -194,7 +245,7 @@ def inject_theme_css(mode: str) -> None:
         margin-bottom: 1rem;
       }}
       .sl-brand-title {{
-        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-family: var(--sl-font-display);
         font-size: 1.25rem;
         font-weight: 700;
         color: var(--sl-ink);
@@ -214,7 +265,7 @@ def inject_theme_css(mode: str) -> None:
         margin-bottom: 0.75rem;
       }}
       .sl-user-role {{
-        font-family: 'JetBrains Mono', monospace;
+        font-family: var(--sl-font-mono);
         font-size: 0.68rem;
         font-weight: 600;
         text-transform: uppercase;
@@ -222,14 +273,14 @@ def inject_theme_css(mode: str) -> None:
         color: var(--sl-accent-hi);
       }}
       .sl-user-name {{
-        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-family: var(--sl-font-display);
         font-size: 0.92rem;
         font-weight: 600;
         color: var(--sl-ink);
         margin-top: 0.15rem;
       }}
       .sl-user-handle {{
-        font-family: 'JetBrains Mono', monospace;
+        font-family: var(--sl-font-mono);
         font-size: 0.72rem;
         color: var(--sl-ink-muted);
         margin-top: 0.1rem;
@@ -253,7 +304,7 @@ def inject_theme_css(mode: str) -> None:
         margin-bottom: 0.35rem;
       }}
       .sl-page-title {{
-        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-family: var(--sl-font-display);
         font-size: 1.75rem;
         font-weight: 700;
         color: var(--sl-ink);
@@ -267,7 +318,7 @@ def inject_theme_css(mode: str) -> None:
         max-width: 68ch;
       }}
       .sl-header-context {{
-        font-family: 'JetBrains Mono', monospace;
+        font-family: var(--sl-font-mono);
         font-size: 0.76rem;
         color: var(--sl-ink-muted);
         text-align: right;
@@ -299,22 +350,31 @@ def inject_theme_css(mode: str) -> None:
       .sl-kpi-card {{
         background: var(--sl-surface);
         border: 1px solid var(--sl-border);
-        border-radius: 10px;
-        padding: 1rem 1.1rem;
+        border-radius: var(--sl-radius-card) var(--sl-radius-card) var(--sl-radius-blob) var(--sl-radius-card);
+        padding: 1.1rem 1.35rem 1.2rem 1.35rem;
+      }}
+      .sl-kpi-card-hi {{
+        background: var(--sl-tile-hi);
+        border-color: var(--sl-tile-hi);
+      }}
+      .sl-kpi-card-hi .sl-kpi-label,
+      .sl-kpi-card-hi .sl-kpi-value,
+      .sl-kpi-card-hi .sl-kpi-sub {{
+        color: var(--sl-tile-hi-ink) !important;
       }}
       .sl-kpi-label {{
-        font-size: 0.78rem;
+        font-size: 0.9rem;
         font-weight: 500;
-        color: var(--sl-ink-muted);
-        margin-bottom: 0.45rem;
+        color: var(--sl-ink-secondary);
+        margin-bottom: 0.3rem;
       }}
       .sl-kpi-value {{
-        font-family: 'JetBrains Mono', monospace;
+        font-family: var(--sl-font-display);
         font-variant-numeric: tabular-nums;
-        font-size: 1.5rem;
-        font-weight: 600;
-        color: var(--sl-ink);
-        line-height: 1.15;
+        font-size: 2.15rem;
+        font-weight: 700;
+        color: var(--sl-accent-hi);
+        line-height: 1.1;
       }}
       .sl-kpi-sub {{
         font-size: 0.75rem;
@@ -341,21 +401,26 @@ def inject_theme_css(mode: str) -> None:
         }}
       }}
       .sl-loop-step {{
-        background: var(--sl-surface);
-        border: 1px solid var(--sl-border);
-        border-radius: 8px;
-        padding: 0.8rem 0.9rem;
+        background: transparent;
+        border-top: 5px solid var(--sl-accent);
+        padding: 0.7rem 0.1rem 0.4rem 0;
       }}
+      .sl-loop-step:nth-child(1) {{ border-top-color: #17542F; }}
+      .sl-loop-step:nth-child(2) {{ border-top-color: #2E7D32; }}
+      .sl-loop-step:nth-child(3) {{ border-top-color: #5AA02C; }}
+      .sl-loop-step:nth-child(4) {{ border-top-color: #8FBF3F; }}
+      .sl-loop-step:nth-child(5) {{ border-top-color: #BFCB3A; }}
+      .sl-loop-step:nth-child(6) {{ border-top-color: #F4B400; }}
       .sl-loop-num {{
-        font-family: 'JetBrains Mono', monospace;
+        font-family: var(--sl-font-mono);
         font-size: 0.72rem;
         font-weight: 600;
         color: var(--sl-accent-hi);
       }}
       .sl-loop-name {{
-        font-family: 'Plus Jakarta Sans', sans-serif;
-        font-size: 0.88rem;
-        font-weight: 600;
+        font-family: var(--sl-font-display);
+        font-size: 1.05rem;
+        font-weight: 700;
         color: var(--sl-ink);
         margin-top: 0.2rem;
       }}
@@ -400,7 +465,7 @@ def inject_theme_css(mode: str) -> None:
 
       /* Section titles */
       .sl-section-title {{
-        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-family: var(--sl-font-display);
         font-size: 1.05rem;
         font-weight: 600;
         color: var(--sl-ink);
@@ -422,7 +487,7 @@ def inject_theme_css(mode: str) -> None:
         border-bottom: none;
       }}
       .sl-feed-head {{
-        font-family: 'JetBrains Mono', monospace;
+        font-family: var(--sl-font-mono);
         font-size: 0.7rem;
         color: var(--sl-ink-muted);
         display: flex;
@@ -451,8 +516,8 @@ def inject_theme_css(mode: str) -> None:
         width: 100%;
         overflow-x: auto;
         background: var(--sl-surface);
-        border: 1px solid var(--sl-border-strong);
-        border-radius: 10px;
+        border: 1px solid var(--sl-border);
+        border-radius: var(--sl-radius-card);
         margin: 0.5rem 0 1rem 0;
       }}
       .sl-table {{
@@ -463,16 +528,14 @@ def inject_theme_css(mode: str) -> None:
         background: var(--sl-surface);
       }}
       .sl-table thead th {{
-        background: var(--sl-elevated);
-        color: var(--sl-ink-muted);
-        font-family: 'DM Sans', sans-serif;
-        font-weight: 600;
-        font-size: 0.75rem;
-        text-transform: uppercase;
-        letter-spacing: 0.03em;
+        background: var(--sl-surface);
+        color: var(--sl-ink);
+        font-family: var(--sl-font-body);
+        font-weight: 700;
+        font-size: 0.85rem;
         text-align: left;
-        padding: 0.65rem 0.85rem;
-        border-bottom: 1px solid var(--sl-border-strong);
+        padding: 0.8rem 0.95rem;
+        border-bottom: 2px solid var(--sl-accent);
         white-space: nowrap;
       }}
       .sl-table tbody td {{
@@ -487,8 +550,17 @@ def inject_theme_css(mode: str) -> None:
       .sl-table tbody tr:hover td {{
         background: var(--sl-elevated);
       }}
+      .sl-pill {{
+        display: inline-block;
+        padding: 0.12rem 0.7rem;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 500;
+      }}
+      .sl-pill-ok {{ background: var(--sl-pill-ok-bg); color: var(--sl-pill-ok-ink); }}
+      .sl-pill-wait {{ background: var(--sl-pill-wait-bg); color: var(--sl-pill-wait-ink); }}
       .sl-td-num {{
-        font-family: 'JetBrains Mono', ui-monospace, monospace;
+        font-family: var(--sl-font-mono);
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
       }}
@@ -508,8 +580,8 @@ def inject_theme_css(mode: str) -> None:
         background-color: var(--sl-surface) !important;
         color: var(--sl-ink) !important;
         border: 1px solid var(--sl-border-strong) !important;
-        border-radius: 8px !important;
-        font-family: 'DM Sans', sans-serif !important;
+        border-radius: 999px !important;
+        font-family: var(--sl-font-body) !important;
         font-weight: 500 !important;
         font-size: 0.86rem !important;
         padding: 0.45rem 0.95rem !important;
@@ -541,9 +613,10 @@ def inject_theme_css(mode: str) -> None:
       button[data-testid="stBaseButton-primaryFormSubmit"],
       button[data-testid="baseButton-primary"],
       button[data-testid="baseButton-primaryFormSubmit"] {{
-        background-color: var(--sl-accent) !important;
-        color: var(--sl-accent-text) !important;
-        border: 1px solid var(--sl-accent) !important;
+        background-color: var(--sl-cta) !important;
+        color: var(--sl-cta-text) !important;
+        border: 1px solid var(--sl-cta) !important;
+        border-radius: 999px !important;
       }}
       .stButton > button[kind="primary"] p,
       .stFormSubmitButton > button[kind="primary"] p,
@@ -551,7 +624,7 @@ def inject_theme_css(mode: str) -> None:
       button[data-testid="stBaseButton-primaryFormSubmit"] p,
       button[data-testid="baseButton-primary"] p,
       button[data-testid="baseButton-primaryFormSubmit"] p {{
-        color: var(--sl-accent-text) !important;
+        color: var(--sl-cta-text) !important;
       }}
       .stButton > button[kind="primary"]:hover,
       .stFormSubmitButton > button[kind="primary"]:hover,
@@ -559,8 +632,8 @@ def inject_theme_css(mode: str) -> None:
       button[data-testid="stBaseButton-primaryFormSubmit"]:hover,
       button[data-testid="baseButton-primary"]:hover,
       button[data-testid="baseButton-primaryFormSubmit"]:hover {{
-        background-color: var(--sl-accent-hover) !important;
-        border-color: var(--sl-accent-hover) !important;
+        background-color: var(--sl-cta-hover) !important;
+        border-color: var(--sl-cta-hover) !important;
       }}
       button:disabled {{
         opacity: 0.55 !important;
@@ -574,7 +647,7 @@ def inject_theme_css(mode: str) -> None:
       [data-baseweb="textarea"] {{
         background-color: var(--sl-input) !important;
         border: 1px solid var(--sl-border-strong) !important;
-        border-radius: 8px !important;
+        border-radius: var(--sl-radius-control) !important;
         color: var(--sl-ink) !important;
       }}
       [data-baseweb="input"] > div,
@@ -753,6 +826,49 @@ def inject_theme_css(mode: str) -> None:
         background-color: var(--sl-input) !important;
         border-color: var(--sl-border-strong) !important;
       }}
+      /* Pill-style radios: only radios immediately preceded by a .sl-pills marker */
+      .stElementContainer:has(.sl-pills),
+      .element-container:has(.sl-pills) {{
+        display: none !important;
+      }}
+      .stElementContainer:has(.sl-pills) + .stElementContainer [role="radiogroup"],
+      .element-container:has(.sl-pills) + .element-container [role="radiogroup"] {{
+        gap: 0.45rem !important;
+        flex-wrap: wrap;
+      }}
+      .stElementContainer:has(.sl-pills) + .stElementContainer label[data-baseweb="radio"],
+      .element-container:has(.sl-pills) + .element-container label[data-baseweb="radio"] {{
+        background: transparent;
+        border: 1px solid var(--sl-accent-hi);
+        border-radius: 999px;
+        padding: 0.3rem 1rem !important;
+        margin: 0 !important;
+        min-height: 40px;
+        display: flex;
+        align-items: center;
+        cursor: pointer;
+        transition: background-color 150ms ease;
+      }}
+      .stElementContainer:has(.sl-pills) + .stElementContainer label[data-baseweb="radio"] > div:first-child,
+      .element-container:has(.sl-pills) + .element-container label[data-baseweb="radio"] > div:first-child {{
+        display: none !important;
+      }}
+      .stElementContainer:has(.sl-pills) + .stElementContainer label[data-baseweb="radio"] p,
+      .element-container:has(.sl-pills) + .element-container label[data-baseweb="radio"] p {{
+        font-weight: 600;
+        font-size: 0.88rem;
+        color: var(--sl-accent-hi) !important;
+        margin: 0;
+      }}
+      .stElementContainer:has(.sl-pills) + .stElementContainer label[data-baseweb="radio"]:has(input:checked),
+      .element-container:has(.sl-pills) + .element-container label[data-baseweb="radio"]:has(input:checked) {{
+        background: var(--sl-accent) !important;
+        border-color: var(--sl-accent) !important;
+      }}
+      .stElementContainer:has(.sl-pills) + .stElementContainer label[data-baseweb="radio"]:has(input:checked) p,
+      .element-container:has(.sl-pills) + .element-container label[data-baseweb="radio"]:has(input:checked) p {{
+        color: var(--sl-accent-text) !important;
+      }}
       [data-testid="stSidebar"] .stRadio > div {{
         gap: 0.25rem;
       }}
@@ -818,7 +934,7 @@ def inject_theme_css(mode: str) -> None:
         border: 1px solid {'#10B981' if is_dark else '#047857'};
         color: #FFFFFF !important;
         text-decoration: none !important;
-        font-family: 'DM Sans', sans-serif;
+        font-family: var(--sl-font-body);
         font-weight: 600;
         font-size: 0.85rem;
         text-align: center;
@@ -884,6 +1000,94 @@ def inject_theme_css(mode: str) -> None:
         }}
       }}
 
+      /* ===== Redesign layout blocks (hero, sign-in card, top bar, cards) ===== */
+      .sl-topbar-brand {{
+        font-family: var(--sl-font-display);
+        font-size: 2rem;
+        font-weight: 700;
+        color: var(--sl-accent-hi);
+        letter-spacing: -0.02em;
+        line-height: 1.2;
+      }}
+      .sl-topbar-user {{
+        text-align: right;
+        font-size: 0.78rem;
+        color: var(--sl-ink-secondary);
+        line-height: 1.3;
+      }}
+      .sl-topbar-user strong {{
+        display: block;
+        font-size: 1rem;
+        color: var(--sl-ink);
+      }}
+      [data-testid="stHorizontalBlock"]:has(.sl-hero-marker) {{
+        background: var(--sl-hero-bg);
+        border-radius: 200px var(--sl-radius-card) 200px var(--sl-radius-card);
+        padding: 3rem 3.25rem;
+        align-items: center;
+        margin: 0.5rem 0 1rem 0;
+      }}
+      .sl-hero-title {{
+        font-family: var(--sl-font-display);
+        font-size: clamp(2.3rem, 5vw, 4.3rem);
+        font-weight: 700;
+        line-height: 1.05;
+        color: var(--sl-hero-ink) !important;
+        margin: 0 0 1rem 0;
+        padding: 0;
+      }}
+      .sl-hero-sub {{
+        font-size: 1.2rem;
+        color: var(--sl-hero-sub) !important;
+      }}
+      [data-testid="stColumn"]:has(.sl-signin-marker),
+      [data-testid="column"]:has(.sl-signin-marker) {{
+        background: var(--sl-surface);
+        border-radius: 32px;
+        padding: 1.75rem 1.75rem 1.5rem 1.75rem;
+      }}
+      .sl-signin-title {{
+        font-family: var(--sl-font-display);
+        font-size: 1.9rem;
+        font-weight: 700;
+        color: var(--sl-accent-hi);
+      }}
+      [data-testid="stColumn"]:has(.sl-signin-marker) [data-testid="stForm"],
+      [data-testid="column"]:has(.sl-signin-marker) [data-testid="stForm"] {{
+        border: none !important;
+        background: transparent !important;
+        padding: 0 !important;
+      }}
+      [data-testid="stVerticalBlockBorderWrapper"] {{
+        background: var(--sl-surface);
+        border-color: var(--sl-border) !important;
+        border-radius: var(--sl-radius-card) !important;
+      }}
+      .sl-card-title {{
+        font-family: var(--sl-font-display);
+        font-size: 1.5rem;
+        font-weight: 700;
+        color: var(--sl-accent-hi);
+        margin-bottom: 0.5rem;
+      }}
+      .sl-section-title {{
+        font-size: 1.45rem !important;
+        font-weight: 700 !important;
+        color: var(--sl-accent-hi) !important;
+      }}
+      @media (max-width: 768px) {{
+        [data-testid="stHorizontalBlock"]:has(.sl-hero-marker) {{
+          border-radius: 56px var(--sl-radius-card) 56px var(--sl-radius-card);
+          padding: 1.75rem 1.25rem;
+        }}
+        .sl-hero-sub {{
+          font-size: 1rem;
+        }}
+        .sl-topbar-brand {{
+          font-size: 1.6rem;
+        }}
+      }}
+
       footer {{
         visibility: hidden;
       }}
@@ -925,13 +1129,14 @@ def render_kpi_grid(items: list[dict[str, str]]) -> None:
     for item in items:
         tone = item.get("tone", "")
         tone_cls = f" {tone}" if tone in ("positive", "warn") else ""
+        card_cls = "sl-kpi-card sl-kpi-card-hi" if item.get("highlight") else "sl-kpi-card"
         sub_html = (
             f'<div class="sl-kpi-sub{tone_cls}">{html.escape(item["sub"])}</div>'
             if item.get("sub")
             else ""
         )
         cards.append(
-            '<div class="sl-kpi-card">'
+            f'<div class="{card_cls}">'
             f'<div class="sl-kpi-label">{html.escape(item["label"])}</div>'
             f'<div class="sl-kpi-value">{html.escape(item["value"])}</div>'
             f"{sub_html}"
@@ -943,6 +1148,9 @@ def render_kpi_grid(items: list[dict[str, str]]) -> None:
     elif len(items) == 4:
         grid_cls = "sl-kpi-grid sl-kpi-grid-4"
     st.markdown(f'<div class="{grid_cls}">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+
+_STATUS_PILLS = {"Verified": "sl-pill-ok", "Pending": "sl-pill-wait"}
 
 
 def render_styled_table(data: Any, empty_message: str = "No records to display.") -> None:
@@ -976,7 +1184,11 @@ def render_styled_table(data: Any, empty_message: str = "No records to display."
             is_num = isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool)
             val_str = "—" if raw_val is None or raw_val == "" else str(raw_val)
             cls = ' class="sl-td-num"' if (is_num or val_str.startswith("#") or val_str.endswith("%") or val_str.endswith(" km")) else ""
-            cells.append(f"<td{cls}>{html.escape(val_str)}</td>")
+            pill_cls = _STATUS_PILLS.get(val_str)
+            if pill_cls:
+                cells.append(f'<td><span class="sl-pill {pill_cls}">{html.escape(val_str)}</span></td>')
+            else:
+                cells.append(f"<td{cls}>{html.escape(val_str)}</td>")
         body_rows.append(f"<tr>{''.join(cells)}</tr>")
 
     table_html = (
@@ -1006,17 +1218,16 @@ def render_callout(text: str, kind: str = "info", title: str = "") -> None:
 def render_loop_strip() -> None:
     """Render the 6-step closed-loop intelligent system strip from Slide 4."""
     steps = [
-        ("01", "Perceive", "Multimodal photo or sentence intake with human FSSAI confirmation."),
-        ("02", "Predict", "Logistic Regression scores NGO acceptance; weekday model forecasts volume."),
-        ("03", "Decide", "Ranks verified NGOs in radius by reliability, reply speed, and vehicle."),
-        ("04", "Act", "Dispatches timed 15-min priority offers, then broadcasts to all remaining NGOs."),
-        ("05", "Learn", "Every accept, decline, or timeout updates NGO history and rankings live."),
-        ("06", "Explain", "Plain-English ranking reasons, forecast back-tests, and 400-batch proof."),
+        ("1", "Perceive", "Photo or sentence intake, confirmed by a human."),
+        ("2", "Predict", "Scores NGO acceptance and forecasts volume."),
+        ("3", "Decide", "Ranks NGOs by reliability, speed and vehicle."),
+        ("4", "Act", "15-minute priority offers, then a broadcast."),
+        ("5", "Learn", "Every reply updates NGO rankings live."),
+        ("6", "Explain", "Plain-English reasons for every match."),
     ]
     blocks = "".join(
         '<div class="sl-loop-step">'
-        f'<div class="sl-loop-num">{num}</div>'
-        f'<div class="sl-loop-name">{name}</div>'
+        f'<div class="sl-loop-name">{num} {name}</div>'
         f'<div class="sl-loop-desc">{desc}</div>'
         "</div>"
         for num, name, desc in steps
@@ -1086,7 +1297,7 @@ def build_altair_bar_chart(
             labelColor=t["chart_axis"],
             titleColor=t["text_secondary"],
             labelFont="JetBrains Mono, monospace",
-            titleFont="DM Sans, sans-serif",
+            titleFont="Figtree, sans-serif",
             labelFontSize=11,
             titleFontSize=12,
         )

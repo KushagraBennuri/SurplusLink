@@ -185,7 +185,7 @@ LOGIN_ROLE_OPTIONS = (
     ("admin", "Admin"),
     ("donor", "Donor"),
     ("ngo", "NGO"),
-    ("driver", "Volunteer Driver"),
+    ("driver", "Driver"),
 )
 
 
@@ -592,20 +592,11 @@ def _render_login_screen() -> None:
         st.markdown("---")
         render_pwa_install_and_offline_widget(st.session_state["theme_label"].lower())
 
-    render_page_header(
-        section="Sign In",
-        title="SurplusLink Mysuru — Role Portal Login",
-        subtitle="Authenticate into your role workspace (Admin, Donor Kitchen, Verified/Pending NGO, or Volunteer Driver) or use 1-click Demo Autofill for live walkthroughs.",
-        context_text="Mysuru District · OpenStreetMap · ML Dispatch",
-    )
-
-    if st.session_state.get("login_feedback"):
-        l_kind, l_msg = st.session_state["login_feedback"]
-        render_callout(l_msg, kind=l_kind)
-
-    left_col, right_col = st.columns([1.15, 1], gap="large")
-
-    with left_col:
+    # ---- Top bar: brand + portal-mode pills (same radio and key as before) ----
+    bar_l, bar_r = st.columns([1, 1], gap="large")
+    bar_l.markdown('<div class="sl-topbar-brand">SurplusLink</div>', unsafe_allow_html=True)
+    with bar_r:
+        st.markdown('<div class="sl-pills"></div>', unsafe_allow_html=True)
         auth_mode = st.radio(
             "Portal Access",
             options=["Sign In", "Apply for Account"],
@@ -613,12 +604,40 @@ def _render_login_screen() -> None:
             key="login_portal_mode",
             label_visibility="collapsed",
         )
-        role_keys = [r[0] for r in LOGIN_ROLE_OPTIONS]
-        role_display = dict(LOGIN_ROLE_OPTIONS)
-        selected_role = st.session_state.get("login_role_choice", "admin")
 
-        if auth_mode == "Sign In":
-            st.markdown('<div class="sl-section-title">1. Select Role & Sign In</div>', unsafe_allow_html=True)
+    if st.session_state.get("login_feedback"):
+        l_kind, l_msg = st.session_state["login_feedback"]
+        render_callout(l_msg, kind=l_kind)
+
+    role_keys = [r[0] for r in LOGIN_ROLE_OPTIONS]
+    role_display = dict(LOGIN_ROLE_OPTIONS)
+    selected_role = st.session_state.get("login_role_choice", "admin")
+
+    # ---- Hero (headline) with sign-in card; apply mode shows the hero headline only ----
+    if auth_mode == "Sign In":
+        hero_l, hero_r = st.columns([1.3, 1], gap="large")
+    else:
+        (hero_l,) = st.columns(1)
+        hero_r = None
+    with hero_l:
+        st.markdown(
+            '<div class="sl-hero-marker"></div>'
+            '<h1 class="sl-hero-title">Cooked food has hours, not days.</h1>'
+            '<div class="sl-hero-sub">Served fresh from Mysuru kitchens to the people who need it today.</div>',
+            unsafe_allow_html=True,
+        )
+    st.caption(
+        "Authenticate into your role workspace (Admin, Donor Kitchen, Verified/Pending NGO, or Volunteer Driver) "
+        "or use 1-click Demo Autofill for live walkthroughs."
+    )
+
+    if auth_mode == "Sign In":
+        with hero_r:
+            st.markdown(
+                '<div class="sl-signin-marker"></div><div class="sl-signin-title">Sign in</div>',
+                unsafe_allow_html=True,
+            )
+            st.markdown('<div class="sl-pills"></div>', unsafe_allow_html=True)
             selected_role = st.radio(
                 "Account Role",
                 options=role_keys,
@@ -632,7 +651,7 @@ def _render_login_screen() -> None:
                 username_in = st.text_input(
                     "Username",
                     key="login_username",
-                    placeholder="Enter username or click a demo account on the right",
+                    placeholder="Enter username or pick a demo account below",
                 )
                 passcode_in = st.text_input(
                     "Passcode",
@@ -688,122 +707,124 @@ def _render_login_screen() -> None:
                     )
                     _sync_query_params()
                     st.rerun()
-        else:
-            st.markdown('<div class="sl-section-title">Apply for a Mysuru Partner Account</div>', unsafe_allow_html=True)
-            apply_role_map = {
-                "donor": "Donor Kitchen",
-                "ngo": "NGO Partner",
-                "driver": "Volunteer Driver",
-            }
-            apply_role = st.radio(
-                "Applying As",
-                options=list(apply_role_map.keys()),
-                format_func=lambda rk: apply_role_map[rk],
-                horizontal=True,
-                key="signup_role_choice",
-            )
-            with st.form("surpluslink_signup_form"):
-                s1, s2 = st.columns(2)
-                reg_name = s1.text_input(
-                    "Kitchen / NGO / Full Name",
-                    placeholder="e.g., Chamundi Banquet Kitchen",
-                )
-                reg_user = s2.text_input(
-                    "Desired Username",
-                    placeholder="e.g., chamundi_kitchen",
-                )
-
-                s3, s4 = st.columns(2)
-                reg_pass = s3.text_input("Create Passcode (min 4 chars)", type="password")
-                reg_loc = s4.selectbox("Mysuru Neighborhood", options=list(MYSURU_NEIGHBORHOOD_OPTIONS))
-
-                reg_cap = 120
-                reg_has_veh = True
-                reg_veg_only = False
-                reg_id = ""
-                reg_vtype = "Hatchback Carrier"
-                reg_vcap = 80
-
-                if apply_role == "ngo":
-                    n1, n2 = st.columns(2)
-                    reg_cap = int(n1.number_input("Meal Capacity per Pickup", min_value=20, max_value=600, value=120, step=10))
-                    reg_id = n2.text_input("NGO Registration ID", placeholder="NGO-MYS-8801")
-                    n3, n4 = st.columns(2)
-                    reg_has_veh = n3.checkbox("Operates own pickup vehicle", value=True)
-                    reg_veg_only = n4.checkbox("Veg-Only dietary policy", value=False)
-                elif apply_role == "driver":
-                    d1, d2 = st.columns(2)
-                    reg_vtype = d1.selectbox(
-                        "Vehicle Type",
-                        options=["Two-Wheeler Insulated Crate", "Auto-Rickshaw Carrier", "Hatchback Carrier", "Mini-Van"],
-                        index=2,
-                    )
-                    reg_vcap = int(d2.number_input("Vehicle Meal Capacity", min_value=15, max_value=250, value=80, step=10))
-
-                reg_notes = st.text_input(
-                    "Verification / Compliance Notes",
-                    placeholder="FSSAI license, Trust Deed, or driving permit details...",
-                )
-                apply_submit = st.form_submit_button(
-                    f"Submit {apply_role_map[apply_role]} Application for Admin Approval",
-                    type="primary",
-                    use_container_width=True,
-                )
-
-            if apply_submit:
-                try:
-                    created_app = register_pending_account(
-                        username=reg_user,
-                        role=apply_role,
-                        display_name=reg_name,
-                        passcode=reg_pass,
-                        location=reg_loc,
-                        notes=reg_notes,
-                        capacity=reg_cap,
-                        has_vehicle=reg_has_veh,
-                        veg_only=reg_veg_only,
-                        registration_id=reg_id,
-                        vehicle_type=reg_vtype,
-                        vehicle_capacity=reg_vcap,
-                        db_path=DEFAULT_DB_PATH,
-                    )
-                    st.session_state["login_feedback"] = (
-                        "success",
-                        f"Application submitted for **{created_app['display_name']}** (`@{created_app['username']}`). "
-                        "Account login stays locked until an Admin approves it under **Admin → NGO Management**.",
-                    )
-                    st.rerun()
-                except ValueError as exc:
-                    render_callout(str(exc), kind="danger", title="Registration Error")
-
-    with right_col:
-        st.markdown('<div class="sl-section-title">2. Quick Demo Sign-In (1-Click Autofill)</div>', unsafe_allow_html=True)
-        demo_accounts = get_demo_accounts(role=selected_role, db_path=DEFAULT_DB_PATH)
-        st.caption(
-            f"Click any Mysuru {role_display[selected_role]} account below to autofill its username & demo passcode, then click Sign In."
+    else:
+        st.markdown('<div class="sl-section-title">Apply for a Mysuru Partner Account</div>', unsafe_allow_html=True)
+        apply_role_map = {
+            "donor": "Donor Kitchen",
+            "ngo": "NGO Partner",
+            "driver": "Volunteer Driver",
+        }
+        st.markdown('<div class="sl-pills"></div>', unsafe_allow_html=True)
+        apply_role = st.radio(
+            "Applying As",
+            options=list(apply_role_map.keys()),
+            format_func=lambda rk: apply_role_map[rk],
+            horizontal=True,
+            key="signup_role_choice",
         )
-
-        for acc in demo_accounts[:6]:
-            tag = ""
-            if acc["role"] == "ngo":
-                v_status = str(acc.get("verification_status", "verified")).title()
-                tag = f" · {v_status}"
-            elif acc["role"] == "driver":
-                drv_info = next(
-                    (d for d in get_volunteer_driver_statuses(db_path=DEFAULT_DB_PATH) if d["name"] == acc["entity_ref"]),
-                    None,
-                )
-                if drv_info:
-                    tag = f" · Cap {drv_info['capacity_meals']} ({'Busy' if drv_info['is_busy'] else 'Available'})"
-
-            btn_text = f"Autofill: {acc['display_name']} (@{acc['username']}){tag}"
-            st.button(
-                btn_text,
-                key=f"autofill_{acc['role']}_{acc['username']}",
-                use_container_width=True,
-                on_click=_autofill_demo_account,
-                args=(acc["role"], acc["username"], acc["display_name"]),
+        with st.form("surpluslink_signup_form"):
+            s1, s2 = st.columns(2)
+            reg_name = s1.text_input(
+                "Kitchen / NGO / Full Name",
+                placeholder="e.g., Chamundi Banquet Kitchen",
             )
+            reg_user = s2.text_input(
+                "Desired Username",
+                placeholder="e.g., chamundi_kitchen",
+            )
+
+            s3, s4 = st.columns(2)
+            reg_pass = s3.text_input("Create Passcode (min 4 chars)", type="password")
+            reg_loc = s4.selectbox("Mysuru Neighborhood", options=list(MYSURU_NEIGHBORHOOD_OPTIONS))
+
+            reg_cap = 120
+            reg_has_veh = True
+            reg_veg_only = False
+            reg_id = ""
+            reg_vtype = "Hatchback Carrier"
+            reg_vcap = 80
+
+            if apply_role == "ngo":
+                n1, n2 = st.columns(2)
+                reg_cap = int(n1.number_input("Meal Capacity per Pickup", min_value=20, max_value=600, value=120, step=10))
+                reg_id = n2.text_input("NGO Registration ID", placeholder="NGO-MYS-8801")
+                n3, n4 = st.columns(2)
+                reg_has_veh = n3.checkbox("Operates own pickup vehicle", value=True)
+                reg_veg_only = n4.checkbox("Veg-Only dietary policy", value=False)
+            elif apply_role == "driver":
+                d1, d2 = st.columns(2)
+                reg_vtype = d1.selectbox(
+                    "Vehicle Type",
+                    options=["Two-Wheeler Insulated Crate", "Auto-Rickshaw Carrier", "Hatchback Carrier", "Mini-Van"],
+                    index=2,
+                )
+                reg_vcap = int(d2.number_input("Vehicle Meal Capacity", min_value=15, max_value=250, value=80, step=10))
+
+            reg_notes = st.text_input(
+                "Verification / Compliance Notes",
+                placeholder="FSSAI license, Trust Deed, or driving permit details...",
+            )
+            apply_submit = st.form_submit_button(
+                f"Submit {apply_role_map[apply_role]} Application for Admin Approval",
+                type="primary",
+                use_container_width=True,
+            )
+
+        if apply_submit:
+            try:
+                created_app = register_pending_account(
+                    username=reg_user,
+                    role=apply_role,
+                    display_name=reg_name,
+                    passcode=reg_pass,
+                    location=reg_loc,
+                    notes=reg_notes,
+                    capacity=reg_cap,
+                    has_vehicle=reg_has_veh,
+                    veg_only=reg_veg_only,
+                    registration_id=reg_id,
+                    vehicle_type=reg_vtype,
+                    vehicle_capacity=reg_vcap,
+                    db_path=DEFAULT_DB_PATH,
+                )
+                st.session_state["login_feedback"] = (
+                    "success",
+                    f"Application submitted for **{created_app['display_name']}** (`@{created_app['username']}`). "
+                    "Account login stays locked until an Admin approves it under **Admin → NGO Management**.",
+                )
+                st.rerun()
+            except ValueError as exc:
+                render_callout(str(exc), kind="danger", title="Registration Error")
+
+    # ---- Quick demo sign-in (same autofill buttons and keys) ----
+    st.markdown('<div class="sl-section-title">2. Quick Demo Sign-In (1-Click Autofill)</div>', unsafe_allow_html=True)
+    demo_accounts = get_demo_accounts(role=selected_role, db_path=DEFAULT_DB_PATH)
+    st.caption(
+        f"Click any Mysuru {role_display[selected_role]} account below to autofill its username & demo passcode, then click Sign In."
+    )
+
+    demo_cols = st.columns(2)
+    for acc_idx, acc in enumerate(demo_accounts[:6]):
+        tag = ""
+        if acc["role"] == "ngo":
+            v_status = str(acc.get("verification_status", "verified")).title()
+            tag = f" · {v_status}"
+        elif acc["role"] == "driver":
+            drv_info = next(
+                (d for d in get_volunteer_driver_statuses(db_path=DEFAULT_DB_PATH) if d["name"] == acc["entity_ref"]),
+                None,
+            )
+            if drv_info:
+                tag = f" · Cap {drv_info['capacity_meals']} ({'Busy' if drv_info['is_busy'] else 'Available'})"
+
+        btn_text = f"Autofill: {acc['display_name']} (@{acc['username']}){tag}"
+        demo_cols[acc_idx % 2].button(
+            btn_text,
+            key=f"autofill_{acc['role']}_{acc['username']}",
+            use_container_width=True,
+            on_click=_autofill_demo_account,
+            args=(acc["role"], acc["username"], acc["display_name"]),
+        )
 
     st.markdown("---")
     impact = get_impact_summary(db_path=DEFAULT_DB_PATH)
@@ -812,7 +833,7 @@ def _render_login_screen() -> None:
             {"label": "Mysuru Meals Rescued", "value": f"{impact['meals_delivered']:,}", "sub": f"{impact['deliveries']} verified transfers"},
             {"label": "Food Diverted", "value": f"{impact['food_rescued_kg']:,.1f} kg", "sub": "0.4 kg per meal"},
             {"label": "CO2e Avoided", "value": f"{impact['co2e_avoided_kg']:,.1f} kg", "sub": "FAO 2013 factor"},
-            {"label": "Avg Claim Time", "value": f"{impact['avg_time_to_claim_min']:.1f} min", "sub": "ML + 15m escalation + broadcast"},
+            {"label": "Avg Claim Time", "value": f"{impact['avg_time_to_claim_min']:.1f} min", "sub": "ML + 15m escalation + broadcast", "highlight": True},
         ]
     )
 
@@ -887,12 +908,7 @@ with st.sidebar:
             label_visibility="collapsed",
         )
     else:
-        st.radio(
-            "Admin Workspace",
-            options=list(ADMIN_NAV_SECTIONS),
-            key="nav_section",
-            label_visibility="collapsed",
-        )
+        # Admin navigation now lives in the top bar of the main area (same radio, same key).
         if pending_ngo_count > 0 or pending_signup_count > 0:
             st.caption(
                 f"Admin queue: {pending_ngo_count} NGO(s) · {pending_signup_count} signup(s) awaiting approval in NGO Management."
@@ -952,6 +968,26 @@ with st.sidebar:
             _sync_query_params()
             st.rerun()
 
+
+# ---- Admin top bar: brand, account, and section pills (key "nav_section" unchanged) ----
+if user_role == "admin":
+    topbar_l, topbar_r = st.columns([1, 1], gap="large")
+    topbar_l.markdown('<div class="sl-topbar-brand">SurplusLink</div>', unsafe_allow_html=True)
+    topbar_r.markdown(
+        '<div class="sl-topbar-user">'
+        f'{html.escape(ROLE_LABELS.get(user_role, user_role.title()).split(" / ")[0])}'
+        f'<strong>{html.escape(str(auth_user["display_name"]))}</strong>'
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown('<div class="sl-pills"></div>', unsafe_allow_html=True)
+    st.radio(
+        "Admin Workspace",
+        options=list(ADMIN_NAV_SECTIONS),
+        key="nav_section",
+        horizontal=True,
+        label_visibility="collapsed",
+    )
 
 current_section = st.session_state["nav_section"]
 current_mode = st.session_state["theme_label"].lower()
@@ -1029,7 +1065,12 @@ if current_section == "Overview & Map":
                 "value": f"{impact['avg_time_to_claim_min']:.1f} min",
                 "sub": "Includes escalation waits",
                 "tone": "positive" if impact["avg_time_to_claim_min"] <= 15.0 else "warn",
+                "highlight": True,
             },
+        ]
+    )
+    render_kpi_grid(
+        [
             {
                 "label": "Collected Before Expiry",
                 "value": f"{impact['rescued_before_expiry_pct']:.1f}%",
@@ -1039,6 +1080,63 @@ if current_section == "Overview & Map":
             {"label": "Confirmed Deliveries", "value": f"{impact['deliveries']:,}", "sub": "Audited transfers"},
         ]
     )
+
+    queue_col, feed_col = st.columns([2.1, 1], gap="large")
+    with feed_col:
+        with st.container(border=True):
+            st.markdown('<div class="sl-card-title">Recent activity</div>', unsafe_allow_html=True)
+            render_activity_feed(notifications)
+    with queue_col:
+        st.markdown('<div class="sl-section-title">Active Rescue Queue</div>', unsafe_allow_html=True)
+        open_listings = get_listings(status="open", db_path=DEFAULT_DB_PATH)
+        claimed_listings = get_listings(status="claimed", db_path=DEFAULT_DB_PATH)
+        active_pool = open_listings + claimed_listings
+
+        if not active_pool:
+            render_callout(
+                "No open or claimed surplus batches right now. Post a batch from Post Surplus or launch a 50-meal sample batch below.",
+                kind="info",
+            )
+            if st.button("Launch 50-Meal Sample Batch", type="primary"):
+                ok, msg, lid = _post_and_match_now(
+                    donor_name="Gokulam Grand Banquet",
+                    location=zone_cfg["default_area"],
+                    food_item="Vegetable Pulao & Kurma",
+                    quantity=50,
+                    is_veg=True,
+                    safe_hours=4.0,
+                )
+                st.session_state["last_feedback"] = ("success" if ok else "danger", msg)
+                if ok and lid is not None:
+                    _queue_nav("nav_section", "Match & Escalate")
+                st.rerun()
+        else:
+            now = datetime.now()
+            queue_rows = []
+            for item in active_pool:
+                safe_dt = datetime.fromisoformat(item["safe_until"])
+                _, rem_label = _format_remaining(safe_dt, now)
+                stage = "Broadcast Pool" if (item["status"] == "open" and item.get("broadcast_mode")) else item["status"].title()
+                pickup_col = (
+                    _format_pickup_deadline(item.get("pickup_deadline"), now)[1]
+                    if item["status"] == "claimed"
+                    else "Awaiting claim"
+                )
+                queue_rows.append(
+                    {
+                        "ID": f"#{item['id']}",
+                        "Donor Kitchen": item["donor_name"],
+                        "Food Item": item["food_item"],
+                        "Portions": item["quantity"],
+                        "Diet": "Veg" if item["is_veg"] else "Non-Veg",
+                        "Allergens": format_allergen_display(item.get("allergens"), item.get("allergen_notes"), empty_label="None"),
+                        "Stage": stage,
+                        "Pickup Limit": pickup_col,
+                        "Safe Window": rem_label,
+                        "FSSAI Check": "Confirmed" if item.get("fssai_confirmed") else "Missing",
+                    }
+                )
+            render_styled_table(queue_rows)
 
     st.markdown('<div class="sl-section-title">Interactive OpenStreetMap Coverage — Mysuru</div>', unsafe_allow_html=True)
     overlay = get_map_overlay_data(db_path=DEFAULT_DB_PATH)
@@ -1053,9 +1151,6 @@ if current_section == "Overview & Map":
         height_px=440,
         focus_label=st.session_state["mysuru_zone"],
     )
-
-    st.markdown('<div class="sl-section-title">Closed-Loop Intelligent Architecture</div>', unsafe_allow_html=True)
-    render_loop_strip()
 
     action_col1, action_col2, action_col3, action_col4 = st.columns(4)
     action_col1.button(
@@ -1084,56 +1179,8 @@ if current_section == "Overview & Map":
         args=("nav_section", "Analytics & Proof"),
     )
 
-    st.markdown('<div class="sl-section-title">Active Rescue Queue</div>', unsafe_allow_html=True)
-    open_listings = get_listings(status="open", db_path=DEFAULT_DB_PATH)
-    claimed_listings = get_listings(status="claimed", db_path=DEFAULT_DB_PATH)
-    active_pool = open_listings + claimed_listings
-
-    if not active_pool:
-        render_callout(
-            "No open or claimed surplus batches right now. Post a batch from Post Surplus or launch a 50-meal sample batch below.",
-            kind="info",
-        )
-        if st.button("Launch 50-Meal Sample Batch", type="primary"):
-            ok, msg, lid = _post_and_match_now(
-                donor_name="Gokulam Grand Banquet",
-                location=zone_cfg["default_area"],
-                food_item="Vegetable Pulao & Kurma",
-                quantity=50,
-                is_veg=True,
-                safe_hours=4.0,
-            )
-            st.session_state["last_feedback"] = ("success" if ok else "danger", msg)
-            if ok and lid is not None:
-                _queue_nav("nav_section", "Match & Escalate")
-            st.rerun()
-    else:
-        now = datetime.now()
-        queue_rows = []
-        for item in active_pool:
-            safe_dt = datetime.fromisoformat(item["safe_until"])
-            _, rem_label = _format_remaining(safe_dt, now)
-            stage = "Broadcast Pool" if (item["status"] == "open" and item.get("broadcast_mode")) else item["status"].title()
-            pickup_col = (
-                _format_pickup_deadline(item.get("pickup_deadline"), now)[1]
-                if item["status"] == "claimed"
-                else "Awaiting claim"
-            )
-            queue_rows.append(
-                {
-                    "ID": f"#{item['id']}",
-                    "Donor Kitchen": item["donor_name"],
-                    "Food Item": item["food_item"],
-                    "Portions": item["quantity"],
-                    "Diet": "Veg" if item["is_veg"] else "Non-Veg",
-                    "Allergens": format_allergen_display(item.get("allergens"), item.get("allergen_notes"), empty_label="None"),
-                    "Stage": stage,
-                    "Pickup Limit": pickup_col,
-                    "Safe Window": rem_label,
-                    "FSSAI Check": "Confirmed" if item.get("fssai_confirmed") else "Missing",
-                }
-            )
-        render_styled_table(queue_rows)
+    st.markdown('<div class="sl-section-title">How a batch moves</div>', unsafe_allow_html=True)
+    render_loop_strip()
 
 
 # =============================================================================
