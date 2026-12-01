@@ -132,7 +132,7 @@ def inject_theme_css(mode: str) -> None:
       }}
 
       .block-container {{
-        padding-top: 2.2rem !important;
+        padding-top: 3.75rem !important;
         padding-bottom: 3rem !important;
         max-width: 1240px !important;
       }}
@@ -214,9 +214,25 @@ def inject_theme_css(mode: str) -> None:
       /* KPI grid (single elevation, hairline divided) */
       .sl-kpi-grid {{
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-        gap: 0.85rem;
+        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        gap: 0.9rem;
         margin-bottom: 1.5rem;
+      }}
+      .sl-kpi-grid-3 {{
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }}
+      .sl-kpi-grid-4 {{
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }}
+      @media (max-width: 960px) {{
+        .sl-kpi-grid-3, .sl-kpi-grid-4 {{
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }}
+      }}
+      @media (max-width: 600px) {{
+        .sl-kpi-grid-3, .sl-kpi-grid-4 {{
+          grid-template-columns: 1fr;
+        }}
       }}
       .sl-kpi-card {{
         background: var(--sl-surface);
@@ -451,7 +467,8 @@ def inject_theme_css(mode: str) -> None:
       }}
     </style>
     """
-    st.markdown(css, unsafe_allow_html=True)
+    clean_css = "\n".join(line.strip() for line in css.splitlines() if line.strip())
+    st.markdown(clean_css, unsafe_allow_html=True)
 
 
 def render_page_header(
@@ -466,19 +483,17 @@ def render_page_header(
         if context_text
         else ""
     )
-    st.markdown(
-        f"""
-        <div class="sl-page-header">
-          <div>
-            <div class="sl-breadcrumb">SurplusLink / {html.escape(section)}</div>
-            <h1 class="sl-page-title">{html.escape(title)}</h1>
-            <div class="sl-page-sub">{html.escape(subtitle)}</div>
-          </div>
-          {right_html}
-        </div>
-        """,
-        unsafe_allow_html=True,
+    markup = (
+        '<div class="sl-page-header">'
+        "<div>"
+        f'<div class="sl-breadcrumb">SurplusLink / {html.escape(section)}</div>'
+        f'<h1 class="sl-page-title">{html.escape(title)}</h1>'
+        f'<div class="sl-page-sub">{html.escape(subtitle)}</div>'
+        "</div>"
+        f"{right_html}"
+        "</div>"
     )
+    st.markdown(markup, unsafe_allow_html=True)
 
 
 def render_kpi_grid(items: list[dict[str, str]]) -> None:
@@ -493,15 +508,18 @@ def render_kpi_grid(items: list[dict[str, str]]) -> None:
             else ""
         )
         cards.append(
-            f"""
-            <div class="sl-kpi-card">
-              <div class="sl-kpi-label">{html.escape(item['label'])}</div>
-              <div class="sl-kpi-value">{html.escape(item['value'])}</div>
-              {sub_html}
-            </div>
-            """
+            '<div class="sl-kpi-card">'
+            f'<div class="sl-kpi-label">{html.escape(item["label"])}</div>'
+            f'<div class="sl-kpi-value">{html.escape(item["value"])}</div>'
+            f"{sub_html}"
+            "</div>"
         )
-    st.markdown(f'<div class="sl-kpi-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
+    grid_cls = "sl-kpi-grid"
+    if len(items) == 6 or len(items) == 3:
+        grid_cls = "sl-kpi-grid sl-kpi-grid-3"
+    elif len(items) == 4:
+        grid_cls = "sl-kpi-grid sl-kpi-grid-4"
+    st.markdown(f'<div class="{grid_cls}">{"".join(cards)}</div>', unsafe_allow_html=True)
 
 
 def render_callout(text: str, kind: str = "info", title: str = "") -> None:
@@ -528,13 +546,11 @@ def render_loop_strip() -> None:
         ("06", "Explain", "Plain-English ranking reasons, forecast back-tests, and 400-batch proof."),
     ]
     blocks = "".join(
-        f"""
-        <div class="sl-loop-step">
-          <div class="sl-loop-num">{num}</div>
-          <div class="sl-loop-name">{name}</div>
-          <div class="sl-loop-desc">{desc}</div>
-        </div>
-        """
+        '<div class="sl-loop-step">'
+        f'<div class="sl-loop-num">{num}</div>'
+        f'<div class="sl-loop-name">{name}</div>'
+        f'<div class="sl-loop-desc">{desc}</div>'
+        "</div>"
         for num, name, desc in steps
     )
     st.markdown(f'<div class="sl-loop-grid">{blocks}</div>', unsafe_allow_html=True)
@@ -551,15 +567,13 @@ def render_activity_feed(events: list[dict[str, str]]) -> None:
         tag = item.get("tag", "EVENT")
         tag_cls = f"sl-feed-tag-{kind}" if kind in ("success", "warning", "info") else "sl-feed-tag-info"
         rows.append(
-            f"""
-            <div class="sl-feed-item">
-              <div class="sl-feed-head">
-                <span>{html.escape(item['timestamp'])}</span>
-                <span class="{tag_cls}">{html.escape(tag)}</span>
-              </div>
-              <div class="sl-feed-text">{html.escape(item['text'])}</div>
-            </div>
-            """
+            '<div class="sl-feed-item">'
+            '<div class="sl-feed-head">'
+            f'<span>{html.escape(item["timestamp"])}</span>'
+            f'<span class="{tag_cls}">{html.escape(tag)}</span>'
+            "</div>"
+            f'<div class="sl-feed-text">{html.escape(item["text"])}</div>'
+            "</div>"
         )
     st.markdown("".join(rows), unsafe_allow_html=True)
 

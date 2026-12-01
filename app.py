@@ -182,12 +182,10 @@ pending_ngo_count = sum(1 for n in all_ngos_sidebar if n.get("verification_statu
 
 with st.sidebar:
     st.markdown(
-        """
-        <div class="sl-brand">
-          <div class="sl-brand-title">SurplusLink</div>
-          <div class="sl-brand-meta">Byte Crew · Team 26NGB20260</div>
-        </div>
-        """,
+        '<div class="sl-brand">'
+        '<div class="sl-brand-title">SurplusLink</div>'
+        '<div class="sl-brand-meta">Byte Crew &middot; Team 26NGB20260</div>'
+        "</div>",
         unsafe_allow_html=True,
     )
 
