@@ -1,6 +1,6 @@
 {
-  "name": "SurplusLink Mysuru — Byte Crew",
-  "description": "Closed-loop surplus cooked food redistribution platform for Mysuru with Gemini AI intake, ML NGO ranking, 15-minute auto-escalation, weekday forecasting, and 400-donation simulation.",
+  "name": "SurplusLink — Byte Crew",
+  "description": "Closed-loop surplus cooked food redistribution platform with Gemini AI intake, ML NGO ranking, two-stage 15-minute auto-escalation and broadcast, FSSAI delivery logs, weekday forecasting, and 400-donation simulation.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
