@@ -8,7 +8,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PUBLIC_DIR = path.join(__dirname, "public");
-const STATIC_DIR = path.join(__dirname, "static");
 const BRIDGE_SCRIPT = path.join(__dirname, "web_bridge.py");
 
 // In AI Studio nodejs22 containers, PORT=8080 may belong to nginx while DEFAULT_APP_PORT=3000 is the applet target.
@@ -47,7 +46,6 @@ const MIME_TYPES = {
   ".js": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
-  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -119,17 +117,11 @@ function serveStaticFile(res, baseDir, relPath) {
   const stat = fs.statSync(fullPath);
   if (!stat.isFile()) return false;
   const ext = path.extname(fullPath).toLowerCase();
-  const baseName = path.basename(fullPath);
   const headers = {
     "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
     "Cache-Control":
-      ext === ".html" || ext === ".webmanifest" || baseName === "sw.js"
-        ? "no-cache, no-store, must-revalidate"
-        : "public, max-age=300",
+      ext === ".html" ? "no-cache, no-store, must-revalidate" : "public, max-age=300",
   };
-  if (baseName === "sw.js") {
-    headers["Service-Worker-Allowed"] = "/";
-  }
   res.writeHead(200, headers);
   fs.createReadStream(fullPath).pipe(res);
   return true;
@@ -211,25 +203,6 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    if (pathname === "/sw.js") {
-      if (serveStaticFile(res, STATIC_DIR, "sw.js")) return;
-    }
-    if (pathname === "/manifest.webmanifest") {
-      if (serveStaticFile(res, STATIC_DIR, "manifest.webmanifest")) return;
-    }
-    if (pathname.startsWith("/~/+/app/static/")) {
-      const rel = pathname.slice("/~/+/app/static/".length);
-      if (serveStaticFile(res, STATIC_DIR, rel)) return;
-    }
-    if (pathname.startsWith("/app/static/")) {
-      const rel = pathname.slice("/app/static/".length);
-      if (serveStaticFile(res, STATIC_DIR, rel)) return;
-    }
-    if (pathname.startsWith("/static/")) {
-      const rel = pathname.slice("/static/".length);
-      if (serveStaticFile(res, STATIC_DIR, rel)) return;
-    }
-
     if (pathname === "/" || pathname === "/index.html") {
       if (serveStaticFile(res, PUBLIC_DIR, "index.html")) return;
       const preview = await runBridge("render_preview_html", {});
@@ -242,6 +215,20 @@ const server = createServer(async (req, res) => {
     } else {
       const cleanRel = pathname.replace(/^\/+/, "");
       if (serveStaticFile(res, PUBLIC_DIR, cleanRel)) return;
+    }
+
+    if (
+      pathname === "/sw.js" ||
+      pathname === "/manifest.webmanifest" ||
+      pathname.startsWith("/app/static/") ||
+      pathname.startsWith("/~/+/app/static/")
+    ) {
+      res.writeHead(404, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end("Not Found");
+      return;
     }
 
     if (pathname.startsWith("/api/")) {

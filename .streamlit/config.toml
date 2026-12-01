@@ -7,7 +7,6 @@ textColor = "#123D24"
 font = "sans serif"
 
 [server]
-enableStaticServing = true
 headless = true
 enableWebsocketCompression = false
 

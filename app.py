@@ -51,6 +51,7 @@ if (
     or not hasattr(_intake_mod, "build_browser_voice_dictation_html")
     or not hasattr(_intake_mod, "_extract_openrouter_json")
     or not hasattr(_intake_mod, "infer_allergens_from_food")
+    or not hasattr(_intake_mod, "validate_portion_count")
 ):
     _intake_mod = importlib.reload(_intake_mod)
 if (
@@ -61,8 +62,7 @@ if (
 if not hasattr(_osm_mod, "build_osm_directions_url"):
     _osm_mod = importlib.reload(_osm_mod)
 if (
-    not hasattr(_ui_theme_mod, "render_pwa_install_and_offline_widget")
-    or not hasattr(_ui_theme_mod, "render_whatsapp_link_button")
+    not hasattr(_ui_theme_mod, "render_whatsapp_link_button")
     or not hasattr(_ui_theme_mod, "render_browser_voice_dictation_widget")
 ):
     _ui_theme_mod = importlib.reload(_ui_theme_mod)
@@ -150,7 +150,6 @@ from ui_theme import (
     render_kpi_grid,
     render_loop_strip,
     render_page_header,
-    render_pwa_install_and_offline_widget,
     render_styled_table,
     render_whatsapp_link_button,
 )
@@ -602,8 +601,6 @@ def _render_login_screen() -> None:
                 "Mysuru demo database and 4-role accounts reset cleanly.",
             )
             st.rerun()
-        st.markdown("---")
-        render_pwa_install_and_offline_widget(st.session_state["theme_label"].lower())
 
     # ---- Top bar: brand + portal-mode pills (same radio and key as before) ----
     bar_l, bar_r = st.columns([1, 1], gap="large")
@@ -949,7 +946,6 @@ with st.sidebar:
         render_activity_feed(notifications)
 
     st.markdown("---")
-    render_pwa_install_and_offline_widget(st.session_state["theme_label"].lower())
     db_engine_info = get_database_engine_info()
     st.caption(f"Storage Engine: {db_engine_info['label']}")
 

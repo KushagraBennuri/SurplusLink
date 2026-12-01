@@ -13,6 +13,7 @@ from db import (
     FSSAI_ALLERGENS,
     FSSAI_STORAGE_MODES,
     LARGE_ORDER_SPLIT_THRESHOLD,
+    MIN_SURPLUS_PORTIONS,
     MYSURU_NEIGHBORHOOD_OPTIONS,
     NON_PERISHABLE_STORAGE_MODES,
     PICKUP_WINDOW_MINUTES,
@@ -54,6 +55,7 @@ from intake_ai import (
     parse_surplus_intake,
     suggest_expiry_window,
     validate_food_name_and_suggest,
+    validate_portion_count,
 )
 from ml_engine import rank_drivers_with_ml
 from osm_map import render_mysuru_osm_map
@@ -234,6 +236,7 @@ def render_surplus_composer(
     k_allergen_notes = f"{prefix}_allergen_notes"
     k_offline = f"{prefix}_offline_mode"
     k_blocked = f"{prefix}_blocked_validation"
+    k_qty_error = f"{prefix}_qty_error"
     k_review_active = f"{prefix}_review_active"
     k_expiry_ai_h = f"{prefix}_expiry_ai_hours"
     k_expiry_reason = f"{prefix}_expiry_reason"
@@ -259,6 +262,7 @@ def render_surplus_composer(
         k_allergen_notes: "",
         k_offline: False,
         k_blocked: None,
+        k_qty_error: "",
         k_review_active: False,
         k_expiry_ai_h: 4.0,
         k_expiry_reason: "",
@@ -276,7 +280,7 @@ def render_surplus_composer(
         if "food" in queued:
             st.session_state[k_food] = str(queued["food"])
         if "qty" in queued:
-            new_qty = max(5, min(600, int(queued["qty"])))
+            new_qty = max(1, min(600, int(queued["qty"])))
             st.session_state[k_qty] = new_qty
             if new_qty > LARGE_ORDER_SPLIT_THRESHOLD:
                 st.session_state[k_enable_split] = True
@@ -448,6 +452,13 @@ def render_surplus_composer(
         render_callout(st_msg, kind=st_kind)
         st.session_state[k_status] = None
 
+    if st.session_state.get(k_qty_error):
+        render_callout(
+            str(st.session_state[k_qty_error]),
+            kind="danger",
+            title="Insufficient Portions",
+        )
+
     blocked = st.session_state.get(k_blocked)
     if isinstance(blocked, dict) and blocked.get("reason"):
         render_callout(
@@ -488,8 +499,11 @@ def render_surplus_composer(
         )
 
     if manual_clicked:
+        st.session_state[k_qty_error] = ""
+        manual_qty = int(st.session_state.get(k_qty) or 50)
         st.session_state[pending_apply_key] = {
             "food": str(st.session_state.get(k_food) or "Vegetable Pulao & Kurma"),
+            "qty": manual_qty if manual_qty >= MIN_SURPLUS_PORTIONS else 50,
             "ai_summary": "Manual entry mode — review and edit all fields below before posting.",
             "review_active": True,
         }
@@ -517,7 +531,7 @@ def render_surplus_composer(
             ext_food = str(parsed.get("food_name") or "").strip() or clean_note
             ext_perish = "non_perishable" if str(parsed.get("perishability_type")) == "non_perishable" else "perishable"
             ext_veg = bool(parsed.get("is_veg", True))
-            ext_qty = max(5, min(600, int(parsed.get("quantity") or 50)))
+            ext_qty = max(1, min(600, int(parsed.get("quantity") or 50)))
 
             p_min, p_max, p_note = None, None, ""
             if img_bytes is not None or not container_choice.startswith("Auto-detect"):
@@ -534,7 +548,17 @@ def render_surplus_composer(
                 p_max = int(est["max_portions"])
                 p_note = f"Est. {est['estimated_portions']} portions ({p_min}–{p_max}) · {est['vessel_summary']}"
                 if not parsed.get("quantity_explicit", False) and int(est["estimated_portions"]) > 0:
-                    ext_qty = max(5, min(600, int(est["estimated_portions"])))
+                    ext_qty = max(1, min(600, int(est["estimated_portions"])))
+
+            port_val = validate_portion_count(ext_qty, minimum=MIN_SURPLUS_PORTIONS)
+            if not port_val["is_valid"]:
+                st.session_state[pending_apply_key] = None
+                st.session_state[k_qty_error] = port_val["reason"]
+                st.session_state[k_blocked] = None
+                st.session_state[k_qty] = ext_qty
+                st.session_state[k_review_active] = False
+                st.rerun()
+                return
 
             val_res = validate_food_name_and_suggest(
                 ext_food,
@@ -542,6 +566,7 @@ def render_surplus_composer(
                 offline_mode=bool(offline_mode),
             )
             if not val_res.get("is_valid"):
+                st.session_state[k_qty_error] = ""
                 st.session_state[k_blocked] = val_res
                 st.session_state[k_qty] = ext_qty
                 st.session_state[k_veg] = ext_veg
@@ -550,6 +575,7 @@ def render_surplus_composer(
                 st.rerun()
                 return
 
+            st.session_state[k_qty_error] = ""
             st.session_state[k_blocked] = None
             default_storage = (
                 list(NON_PERISHABLE_STORAGE_MODES)[0]
@@ -638,11 +664,18 @@ def render_surplus_composer(
                 placeholder="Verified dish name",
             )
             quantity_override = int(
-                fc2.number_input("Portions", min_value=5, max_value=600, step=5, key=k_qty)
+                fc2.number_input("Portions", min_value=1, max_value=600, step=1, key=k_qty)
             )
             diet_label = fc3.selectbox("Diet Type", options=["Vegetarian", "Non-Vegetarian"], key=k_diet_sel)
             is_veg_override = diet_label == "Vegetarian"
             st.session_state[k_veg] = is_veg_override
+
+            if quantity_override < MIN_SURPLUS_PORTIONS:
+                render_callout(
+                    f"Insufficient portions: entered {quantity_override} portion(s). Minimum {MIN_SURPLUS_PORTIONS} portions required for surplus dispatch.",
+                    kind="danger",
+                    title="Insufficient Portions",
+                )
 
             if st.session_state.get(k_pnote):
                 st.caption(f"Portion estimate: {st.session_state[k_pnote]}")
@@ -769,6 +802,10 @@ def render_surplus_composer(
                 clean_food = (final_food_in or "").strip()
                 if not clean_food:
                     render_callout("Enter a dish name before posting.", kind="warn")
+                    return
+                port_post_val = validate_portion_count(quantity_override, minimum=MIN_SURPLUS_PORTIONS)
+                if not port_post_val["is_valid"]:
+                    render_callout(port_post_val["reason"], kind="danger", title="Insufficient Portions")
                     return
                 if not temp_valid:
                     render_callout(temp_err, kind="danger", title="Invalid Temperature")

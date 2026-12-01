@@ -45,7 +45,8 @@ COLD_START_EXPLORATION_BONUS = 0.10
 DEFAULT_COLD_START_ALPHA = 0.12
 TIE_BREAK_SCORE_TOLERANCE = 0.02
 
-# Large-order split threshold (meals) for recommending multi-NGO splits
+# Minimum and large-order split thresholds (meals)
+MIN_SURPLUS_PORTIONS = 5
 LARGE_ORDER_SPLIT_THRESHOLD = 150
 
 # Perishability categories & storage modes
@@ -1985,6 +1986,10 @@ def create_listing(
     """Validate safety window, perishability/FSSAI temperature, expiry approval, and attestation, then create listing."""
     if quantity <= 0:
         raise ValueError("Surplus listing quantity must be greater than zero.")
+    if int(quantity) < MIN_SURPLUS_PORTIONS:
+        raise ValueError(
+            f"Insufficient portions: entered {int(quantity)} portion(s). Minimum {MIN_SURPLUS_PORTIONS} portions required for surplus dispatch."
+        )
 
     allergen_csv, clean_allergen_notes = normalize_allergens(allergens, allergen_notes)
     perish = "non_perishable" if perishability_type == "non_perishable" else "perishable"
@@ -2254,7 +2259,28 @@ def create_and_dispatch_surplus(
     now: datetime | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Create surplus batch(es) with perishability/FSSAI safety gate, Urgency Auto-Broadcast (<60m), and Interactive/Auto Multi-NGO Splitting."""
+    """Create surplus batch(es) with minimum portion validation, perishability/FSSAI safety gate, Urgency Auto-Broadcast (<60m), and Interactive/Auto Multi-NGO Splitting."""
+    try:
+        qty_int = int(quantity)
+    except (TypeError, ValueError):
+        qty_int = 0
+    if qty_int < MIN_SURPLUS_PORTIONS:
+        return {
+            "accepted": False,
+            "reason": (
+                f"Insufficient portions: entered {qty_int} portion(s). "
+                f"Minimum {MIN_SURPLUS_PORTIONS} portions required for surplus dispatch."
+            ),
+            "was_split": False,
+            "urgency_broadcast": False,
+            "perishability_type": "non_perishable" if perishability_type == "non_perishable" else "perishable",
+            "allergens": "",
+            "allergen_notes": "",
+            "listing_ids": [],
+            "primary_listing_id": None,
+            "dispatches": [],
+        }
+
     allergen_csv, clean_allergen_notes = normalize_allergens(allergens, allergen_notes)
     perish = "non_perishable" if perishability_type == "non_perishable" else "perishable"
     effective_storage = (

@@ -12,6 +12,7 @@ from db import (
     DEFAULT_DB_PATH,
     FSSAI_ALLERGENS,
     FSSAI_STORAGE_MODES,
+    MIN_SURPLUS_PORTIONS,
     MYSURU_NEIGHBORHOOD_OPTIONS,
     MYSURU_ZONES,
     NON_PERISHABLE_STORAGE_MODES,
@@ -59,6 +60,7 @@ from intake_ai import (
     parse_surplus_intake,
     suggest_expiry_window,
     validate_food_name_and_suggest,
+    validate_portion_count,
 )
 from seed import DEMO_PASSCODES, SAMPLE_DONORS, seed_database
 
@@ -268,6 +270,18 @@ def _handle(action: str, payload: dict[str, Any]) -> dict[str, Any]:
             image_mime=image_mime,
             offline_mode=offline_mode,
         )
+        eff_qty = int(parsed.get("quantity") or 0)
+        if not parsed.get("quantity_explicit", True) and int(portion_res.get("estimated_portions") or 0) > 0:
+            eff_qty = int(portion_res["estimated_portions"])
+        port_val = validate_portion_count(eff_qty, minimum=MIN_SURPLUS_PORTIONS)
+        if not port_val["is_valid"]:
+            return {
+                "ok": False,
+                "error": port_val["reason"],
+                "code": "insufficient_portions",
+                "quantity": eff_qty,
+                "min_portions": MIN_SURPLUS_PORTIONS,
+            }
         inferred_all = infer_allergens_from_food(str(parsed.get("food_name") or sentence))
         if not parsed.get("allergens") and inferred_all:
             parsed["allergens"] = inferred_all
@@ -281,6 +295,17 @@ def _handle(action: str, payload: dict[str, Any]) -> dict[str, Any]:
 
     if action == "post_surplus":
         _ensure_ready()
+        try:
+            qty_val = int(payload.get("quantity") or 0)
+        except (TypeError, ValueError):
+            qty_val = 0
+        port_val = validate_portion_count(qty_val, minimum=MIN_SURPLUS_PORTIONS)
+        if not port_val["is_valid"]:
+            return {
+                "ok": False,
+                "error": port_val["reason"],
+                "code": "insufficient_portions",
+            }
         temp_raw = payload.get("temperature_c")
         temp_val = float(temp_raw) if temp_raw not in (None, "") else None
         max_dist_raw = payload.get("max_distance_km")
@@ -289,7 +314,7 @@ def _handle(action: str, payload: dict[str, Any]) -> dict[str, Any]:
             donor_name=str(payload.get("donor_name") or "Gokulam Grand Banquet"),
             location=str(payload.get("location") or "Gokulam 3rd Stage, Mysuru"),
             food_item=str(payload.get("food_item") or "").strip(),
-            quantity=int(payload.get("quantity") or 0),
+            quantity=qty_val,
             is_veg=bool(payload.get("is_veg", True)),
             safe_hours=float(payload.get("safe_hours") or 4.0),
             fssai_confirmed=bool(payload.get("fssai_confirmed", False)),
@@ -462,13 +487,6 @@ def _build_preview_html() -> str:
   <meta name="description" content="Closed-loop surplus cooked food redistribution platform with AI intake, ML NGO ranking, two-stage 15-minute auto-escalation and broadcast, FSSAI delivery logs, weekday forecasting, and 400-donation simulation." />
   <meta property="og:title" content="SurplusLink — Byte Crew" />
   <meta property="og:description" content="Closed-loop surplus cooked food redistribution platform with AI intake, ML NGO ranking, two-stage 15-minute auto-escalation and broadcast, FSSAI delivery logs, weekday forecasting, and 400-donation simulation." />
-  <meta name="theme-color" content="#059669" />
-  <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <meta name="apple-mobile-web-app-title" content="SurplusLink" />
-  <link rel="apple-touch-icon" sizes="180x180" href="/app/static/icons/apple-touch-icon.png" />
-  <link rel="manifest" href="/app/static/manifest.webmanifest" />
   <style>
     :root {
       --bg: #FAF9F6; --surface: #FFFFFF; --surface-2: #F4F1EA;
@@ -532,14 +550,11 @@ def _build_preview_html() -> str:
       <div class="brand">SurplusLink <small>Byte Crew · Mysuru Food Rescue</small></div>
       <div class="row">
         <span id="userPill" class="muted">Not signed in</span>
-        <button id="pwaInstallBtn" type="button" class="primary hidden">Install App</button>
-        <a id="pwaGuideLink" href="/app/static/pwa.html" class="hidden" style="text-decoration:none; font:inherit; border:1px solid var(--border); background:var(--surface); color:var(--ink); padding:8px 12px; border-radius:8px; font-weight:600; font-size:13px;">Mobile PWA</a>
         <button id="themeBtn" type="button">Dark Mode</button>
         <button id="signOutBtn" type="button" class="hidden">Sign Out</button>
       </div>
     </div>
 
-    <div id="offlineBanner" class="banner warn hidden">Offline Mode — Cached app shell active. Reconnect to sync live Mysuru dispatches.</div>
     <div id="feedback" class="banner hidden"></div>
 
     <div id="authView" class="card">
@@ -1481,6 +1496,11 @@ def _build_preview_html() -> str:
     $("confirmPostBtn").addEventListener("click", async () => {
       const foodItem = $("revFood").value.trim();
       if (!foodItem) { showFeedback("Enter a valid dish or food item before posting.", "warn"); return; }
+      const qtyVal = Number($("revQty").value || 0);
+      if (!Number.isFinite(qtyVal) || qtyVal < 5) {
+        showFeedback("Insufficient portions: entered " + qtyVal + " portion(s). Minimum 5 portions required for surplus food dispatch.", "err");
+        return;
+      }
       $("confirmPostBtn").disabled = true;
       try {
         const selectedAllergens = [];
@@ -1491,7 +1511,7 @@ def _build_preview_html() -> str:
           donor_name: $("revDonor").value,
           location: $("revLoc").value,
           food_item: foodItem,
-          quantity: Number($("revQty").value || 50),
+          quantity: qtyVal,
           is_veg: $("revDiet").value !== "nonveg",
           safe_hours: Number($("revSafeHours").value || 4),
           perishability_type: $("revPerish").value,
@@ -1541,60 +1561,6 @@ def _build_preview_html() -> str:
       rec.onerror = () => { rec = null; $("micBtn").textContent = "Speak"; };
       rec.start();
     });
-
-    // PWA connectivity indicator, service worker registration, and standalone-aware install trigger
-    (function initPwaShell() {
-      const offlineBanner = $("offlineBanner");
-      const installBtn = $("pwaInstallBtn");
-      const guideLink = $("pwaGuideLink");
-      let deferredPrompt = null;
-      const ua = navigator.userAgent || "";
-      const isStandalone = window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
-      const isMobileHint = /iphone|ipad|ipod|android/i.test(ua);
-
-      function syncOnline() {
-        offlineBanner.classList.toggle("hidden", navigator.onLine !== false);
-      }
-      window.addEventListener("online", syncOnline);
-      window.addEventListener("offline", syncOnline);
-      syncOnline();
-
-      if (!isStandalone && isMobileHint) {
-        guideLink.classList.remove("hidden");
-      }
-
-      if ("caches" in window) {
-        caches.delete("surpluslink-mysuru-v1").catch(() => {});
-      }
-      if ("serviceWorker" in navigator) {
-        navigator.serviceWorker.register("/sw.js", { scope: "/" })
-          .catch(() => navigator.serviceWorker.register("/app/static/sw.js", { scope: "/app/static/" }))
-          .catch(() => {});
-      }
-
-      window.addEventListener("beforeinstallprompt", (ev) => {
-        ev.preventDefault();
-        deferredPrompt = ev;
-        if (!isStandalone) {
-          installBtn.classList.remove("hidden");
-          guideLink.classList.add("hidden");
-        }
-      });
-
-      window.addEventListener("appinstalled", () => {
-        deferredPrompt = null;
-        installBtn.classList.add("hidden");
-        guideLink.classList.add("hidden");
-      });
-
-      installBtn.addEventListener("click", async () => {
-        if (!deferredPrompt) return;
-        await deferredPrompt.prompt();
-        await deferredPrompt.userChoice.catch(() => null);
-        deferredPrompt = null;
-        installBtn.classList.add("hidden");
-      });
-    })();
 
     loadBootstrap().catch(e => showFeedback(e.message, "err"));
   </script>

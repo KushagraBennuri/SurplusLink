@@ -99,6 +99,7 @@ from intake_ai import (
     suggest_expiry_window,
     transcribe_voice_intake,
     validate_food_name_and_suggest,
+    validate_portion_count,
 )
 from osm_map import build_mysuru_osm_html, build_osm_directions_url
 from seed import DEMO_PASSCODES, seed_database
@@ -1518,8 +1519,8 @@ def test_whatsapp_dispatch_url_and_osrm_live_gps_map() -> None:
         assert "innerHTML" not in map_html
 
 
-def test_postgres_sql_translation_and_pwa_assets() -> None:
-    """Verify PostgreSQL SQL dialect translation, engine diagnostics, and static PWA shell + icons."""
+def test_postgres_sql_translation_and_pwa_removal() -> None:
+    """Verify PostgreSQL SQL dialect translation, engine diagnostics, and complete removal of all PWA assets/hooks."""
     pg_ddl = translate_sql_to_postgres("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
     assert "SERIAL PRIMARY KEY" in pg_ddl
     assert "AUTOINCREMENT" not in pg_ddl
@@ -1531,73 +1532,39 @@ def test_postgres_sql_translation_and_pwa_assets() -> None:
     assert engine_info["engine"] in ("sqlite", "postgresql")
 
     root = Path(__file__).resolve().parent.parent
-    manifest_path = root / "static" / "manifest.webmanifest"
-    sw_path = root / "static" / "sw.js"
-    offline_path = root / "static" / "offline.html"
-    pwa_html_path = root / "static" / "pwa.html"
+    static_dir = root / "static"
+    assert not static_dir.exists(), "Static PWA directory should be completely removed"
+
     streamlit_cfg_path = root / ".streamlit" / "config.toml"
     server_js_path = root / "server.js"
-    assert manifest_path.exists()
-    assert sw_path.exists()
-    assert offline_path.exists()
-    assert pwa_html_path.exists()
     assert streamlit_cfg_path.exists()
     assert server_js_path.exists()
 
-    import json as _json
-    manifest_obj = _json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert manifest_obj["id"] == "/"
-    assert manifest_obj["start_url"] == "/"
-    assert manifest_obj["scope"] == "/"
-    assert manifest_obj["display"] == "standalone"
-    assert len(manifest_obj["short_name"]) <= 12
-    assert any(ic.get("purpose") == "any" and ic.get("sizes") == "192x192" and ic.get("src") == "./icons/pwa-192x192.png" for ic in manifest_obj["icons"])
-    assert any(ic.get("purpose") == "maskable" and ic.get("sizes") == "512x512" and ic.get("src") == "./icons/pwa-maskable-512x512.png" for ic in manifest_obj["icons"])
-
-    sw_text = sw_path.read_text(encoding="utf-8")
-    assert "surpluslink-mysuru-v3" in sw_text
-    assert "/_stcore/" in sw_text
-    assert "url.pathname.includes(seg)" in sw_text
-    assert "SW_BASE_PATH" in sw_text
-    assert "AbortController" in sw_text
-
-    pwa_text = pwa_html_path.read_text(encoding="utf-8")
-    assert "firefox" in pwa_text.lower()
-    assert "samsung" in pwa_text.lower()
-    assert "reset-pwa-btn" in pwa_text
-    assert "./manifest.webmanifest" in pwa_text
-    assert "./sw.js" in pwa_text
-    assert "/~/+/" in pwa_text
-
-    offline_text = offline_path.read_text(encoding="utf-8")
-    assert "./pwa.html" in offline_text
-
     cfg_text = streamlit_cfg_path.read_text(encoding="utf-8")
-    assert "enableStaticServing = true" in cfg_text
+    assert "enableStaticServing" not in cfg_text
     assert "enableWebsocketCompression = false" in cfg_text
     assert "headless = true" in cfg_text
 
     server_text = server_js_path.read_text(encoding="utf-8")
-    assert "Service-Worker-Allowed" in server_text
-    assert "/~/+/app/static/" in server_text
+    assert "Service-Worker-Allowed" not in server_text
+    assert "manifest+json" not in server_text
+    assert "STATIC_DIR" not in server_text
+    assert "res.writeHead(404" in server_text
 
     ui_theme_text = (root / "ui_theme.py").read_text(encoding="utf-8")
-    assert "/~/+/" in ui_theme_text
-    assert "pwa-toggle-btn" in ui_theme_text
-    assert "pwa-drawer" in ui_theme_text
-    assert "verifyInstallerLink" in ui_theme_text
+    assert "render_pwa_install_and_offline_widget" not in ui_theme_text
+    assert "pwa-toggle-btn" not in ui_theme_text
+
+    app_text = (root / "app.py").read_text(encoding="utf-8")
+    assert "render_pwa_install_and_offline_widget" not in app_text
 
     preview_html = web_bridge._handle("render_preview_html", {})["html"]
-    assert "pwaInstallBtn" in preview_html
-    assert "offlineBanner" in preview_html
-    assert "apple-touch-icon" in preview_html
+    assert "pwaInstallBtn" not in preview_html
+    assert "pwaGuideLink" not in preview_html
+    assert "offlineBanner" not in preview_html
+    assert "serviceWorker" not in preview_html
+    assert "manifest.webmanifest" not in preview_html
     assert "AbortController" in preview_html
-
-    for icon_name in ("pwa-192x192.png", "pwa-512x512.png", "pwa-maskable-512x512.png", "apple-touch-icon.png"):
-        icon_file = root / "static" / "icons" / icon_name
-        assert icon_file.exists(), f"Missing PWA icon {icon_name}"
-        header = icon_file.read_bytes()[:8]
-        assert header == b"\x89PNG\r\n\x1a\n", f"Invalid PNG header for {icon_name}"
 
 
 def test_openrouter_env_config_models_endpoint_and_voice_guidance() -> None:
@@ -2466,6 +2433,99 @@ def test_seeded_driver_offers_and_debiasing_features() -> None:
         assert infer_feat["is_broadcast"] == 0
 
 
+def test_insufficient_portions_rejected_without_clamping() -> None:
+    """Verify '1 portion of biryani' is never silently clamped to 5 and raises insufficient portions error across parser, UI rules, API, and DB."""
+    parsed = parse_surplus_intake("1 portion of biryani", offline_mode=True)
+    assert parsed["ok"] is True
+    assert parsed["quantity"] == 1
+    assert parsed["quantity_explicit"] is True
+    assert "biryani" in parsed["food_name"].lower()
+
+    est = estimate_portions_from_input(
+        text="1 portion of biryani",
+        container_hint="1 x Individual Meal Boxes (1 portion each)",
+        offline_mode=True,
+    )
+    assert est["estimated_portions"] == 1
+
+    bad_port = validate_portion_count(1)
+    assert bad_port["is_valid"] is False
+    assert bad_port["quantity"] == 1
+    assert "insufficient portions" in bad_port["reason"].lower()
+
+    ok_port = validate_portion_count(5)
+    assert ok_port["is_valid"] is True
+
+    root = Path(__file__).resolve().parent.parent
+    portal_text = (root / "portal_views.py").read_text(encoding="utf-8")
+    assert 'fc2.number_input("Portions", min_value=1, max_value=600, step=1, key=k_qty)' in portal_text
+    assert "validate_portion_count(ext_qty, minimum=MIN_SURPLUS_PORTIONS)" in portal_text
+    assert "validate_portion_count(quantity_override, minimum=MIN_SURPLUS_PORTIONS)" in portal_text
+
+    bridge_parse = web_bridge._handle(
+        "parse_intake",
+        {"sentence": "1 portion of biryani", "offline_mode": True},
+    )
+    assert bridge_parse["ok"] is False
+    assert bridge_parse["code"] == "insufficient_portions"
+    assert bridge_parse["quantity"] == 1
+    assert "insufficient portions" in bridge_parse["error"].lower()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_file = Path(tmpdir) / "test.db"
+        seed_database(db_file, reset=True)
+
+        raised_val = False
+        try:
+            create_listing(
+                donor_name="Gokulam Grand Banquet",
+                location="Gokulam 3rd Stage, Mysuru",
+                food_item="Biryani",
+                quantity=1,
+                is_veg=True,
+                db_path=db_file,
+            )
+        except ValueError as exc:
+            raised_val = True
+            assert "insufficient portions" in str(exc).lower()
+        assert raised_val is True
+
+        dispatch_res = create_and_dispatch_surplus(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Biryani",
+            quantity=1,
+            is_veg=True,
+            fssai_confirmed=True,
+            db_path=db_file,
+        )
+        assert dispatch_res["accepted"] is False
+        assert "insufficient portions" in dispatch_res["reason"].lower()
+
+    old_bridge_db = web_bridge.DEFAULT_DB_PATH
+    with tempfile.TemporaryDirectory() as tmpdir:
+        try:
+            tmp_db = Path(tmpdir) / "bridge_min_test.db"
+            seed_database(tmp_db, reset=True)
+            web_bridge.DEFAULT_DB_PATH = tmp_db
+            bridge_post = web_bridge._handle(
+                "post_surplus",
+                {
+                    "donor_name": "Gokulam Grand Banquet",
+                    "location": "Gokulam 3rd Stage, Mysuru",
+                    "food_item": "Biryani",
+                    "quantity": 1,
+                    "is_veg": True,
+                    "fssai_confirmed": True,
+                },
+            )
+            assert bridge_post["ok"] is False
+            assert bridge_post["code"] == "insufficient_portions"
+            assert "insufficient portions" in bridge_post["error"].lower()
+        finally:
+            web_bridge.DEFAULT_DB_PATH = old_bridge_db
+
+
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
@@ -2497,7 +2557,7 @@ if __name__ == "__main__":
         test_ucb_cold_start_and_deterministic_tie_breaker,
         test_voice_fallback_and_portion_estimation,
         test_whatsapp_dispatch_url_and_osrm_live_gps_map,
-        test_postgres_sql_translation_and_pwa_assets,
+        test_postgres_sql_translation_and_pwa_removal,
         test_openrouter_env_config_models_endpoint_and_voice_guidance,
         test_hindi_and_hinglish_intake_and_food_validator,
         test_browser_voice_dictation_widget_html,
@@ -2508,6 +2568,7 @@ if __name__ == "__main__":
         test_allergen_detection_propagation_and_exports,
         test_allergen_schema_migration_and_web_bridge,
         test_seeded_driver_offers_and_debiasing_features,
+        test_insufficient_portions_rejected_without_clamping,
     ]
     for fn in tests:
         fn()

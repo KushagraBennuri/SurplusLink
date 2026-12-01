@@ -790,6 +790,7 @@ def _normalize_payload(
         "food_name": food_name,
         "is_veg": is_veg,
         "quantity": quantity,
+        "quantity_explicit": bool(raw.get("quantity_explicit", False)),
         "safe_hours": safe_hours,
         "perishability_type": perish,
         "allergens": allergen_list,
@@ -916,6 +917,7 @@ def _local_keyword_parse(text: str) -> dict[str, Any] | None:
         "food_name": food_name,
         "is_veg": is_veg,
         "quantity": quantity,
+        "quantity_explicit": bool(qty_match),
         "safe_hours": safe_hours,
         "perishability_type": perish,
         "allergens": inferred_allergens,
@@ -1010,6 +1012,9 @@ def parse_surplus_intake(
                 if len(openrouter_models) > 1 and used_model != openrouter_models[0]
                 else ""
             )
+            has_explicit_num = bool(re.search(r"\d", cleaned_text.translate(INDIC_DIGITS)))
+            if isinstance(ai_data, dict) and "quantity_explicit" not in ai_data:
+                ai_data = {**ai_data, "quantity_explicit": has_explicit_num}
             out = _normalize_payload(
                 ai_data,
                 source="openrouter",
@@ -1507,20 +1512,20 @@ def _local_portion_estimate(
     elif m_kg:
         kg = float(m_kg.group(1))
         per_kg = 8.0 if perishability_type == "non_perishable" else 4.0
-        est = max(5, min(600, int(round(kg * per_kg))))
-        lo, hi = max(5, int(round(est * 0.85))), min(600, int(round(est * 1.15)))
+        est = max(1, min(600, int(round(kg * per_kg))))
+        lo, hi = max(1, int(round(est * 0.85))), min(600, int(round(est * 1.15)))
         vessel = f"{kg:g} kg ({'dry staples ~8 portions/kg' if perishability_type == 'non_perishable' else 'cooked food ~4 meals/kg'})"
         conf = "High"
     elif m_bag:
         cnt = int(m_bag.group(1))
         mult = 12 if perishability_type == "non_perishable" and any(w in lower for w in ("bag", "sack", "carton")) else 1
-        est = max(5, min(600, cnt * mult))
-        lo, hi = max(5, int(round(est * 0.9))), min(600, int(round(est * 1.1)))
+        est = max(1, min(600, cnt * mult))
+        lo, hi = max(1, int(round(est * 0.9))), min(600, int(round(est * 1.1)))
         vessel = f"{cnt} packed unit(s) ({'bulk bags/cartons' if mult > 1 else 'individual meal boxes/packs'})"
         conf = "High" if mult == 1 else "Medium"
     elif m_num:
-        est = max(5, min(600, int(m_num.group(1))))
-        lo, hi = max(5, int(round(est * 0.9))), min(600, int(round(est * 1.1)))
+        est = max(1, min(600, int(m_num.group(1))))
+        lo, hi = max(1, int(round(est * 0.9))), min(600, int(round(est * 1.1)))
         vessel = "Estimated from numeric count in note"
         conf = "Estimated"
     else:
@@ -1562,8 +1567,8 @@ def estimate_portions_from_input(
         return fallback
 
     def _normalize_est(res: dict[str, Any], source: str, provider: str, model_used: str = "", fb_reason: str = "") -> dict[str, Any]:
-        est = max(5, min(600, int(res.get("estimated_portions", fallback["estimated_portions"]))))
-        lo = max(5, min(est, int(res.get("min_portions", max(5, int(est * 0.85))))))
+        est = max(1, min(600, int(res.get("estimated_portions", fallback["estimated_portions"]))))
+        lo = max(1, min(est, int(res.get("min_portions", max(1, int(est * 0.85))))))
         hi = max(est, min(600, int(res.get("max_portions", min(600, int(est * 1.15))))))
         conf = str(res.get("confidence", "Medium"))
         if conf not in ("High", "Medium", "Estimated"):
@@ -1626,6 +1631,36 @@ def estimate_portions_from_input(
 
     fallback["fallback_reason"] = fallback_reason
     return fallback
+
+
+MIN_SURPLUS_PORTIONS = 5
+
+
+def validate_portion_count(
+    quantity: Any,
+    minimum: int = MIN_SURPLUS_PORTIONS,
+) -> dict[str, Any]:
+    """Validate that surplus portion count meets the minimum threshold without silently rounding up."""
+    try:
+        qty = int(float(quantity))
+    except (TypeError, ValueError):
+        qty = 0
+    if qty < int(minimum):
+        return {
+            "is_valid": False,
+            "quantity": qty,
+            "min_portions": int(minimum),
+            "reason": (
+                f"Insufficient portions: entered {qty} portion(s). "
+                f"Minimum {int(minimum)} portions required for surplus food dispatch."
+            ),
+        }
+    return {
+        "is_valid": True,
+        "quantity": qty,
+        "min_portions": int(minimum),
+        "reason": "",
+    }
 
 
 # =============================================================================
