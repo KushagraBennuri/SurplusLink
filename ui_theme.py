@@ -476,6 +476,7 @@ def render_page_header(
     title: str,
     subtitle: str,
     context_text: str = "",
+    breadcrumb_prefix: str = "SurplusLink",
 ) -> None:
     """Render a clean workspace header with breadcrumb, headline, and operating context."""
     right_html = (
@@ -486,7 +487,7 @@ def render_page_header(
     markup = (
         '<div class="sl-page-header">'
         "<div>"
-        f'<div class="sl-breadcrumb">SurplusLink / {html.escape(section)}</div>'
+        f'<div class="sl-breadcrumb">{html.escape(breadcrumb_prefix)} / {html.escape(section)}</div>'
         f'<h1 class="sl-page-title">{html.escape(title)}</h1>'
         f'<div class="sl-page-sub">{html.escape(subtitle)}</div>'
         "</div>"

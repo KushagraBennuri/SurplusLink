@@ -1421,3 +1421,202 @@ def get_recent_notifications(
         events.append({"timestamp": dt, "kind": kind, "tag": tag, "text": msg})
 
     return events[:limit]
+
+
+def get_donor_summary(
+    donor_name: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return Donor Portal KPIs, active open/claimed dispatches, and audit history for one kitchen."""
+    all_audit = get_donations_audit_log(db_path=db_path)
+    donor_records = [row for row in all_audit if row["donor_name"] == donor_name]
+
+    deliveries = sum(1 for r in donor_records if r["status"] in ("claimed", "delivered"))
+    meals_delivered = sum(int(r["quantity"]) for r in donor_records if r["status"] in ("claimed", "delivered"))
+    food_rescued_kg = round(meals_delivered * KG_PER_MEAL, 2)
+    co2e_avoided_kg = round(food_rescued_kg * CO2E_KG_PER_KG_FOOD, 2)
+    cancelled_batches = sum(1 for r in donor_records if r["status"] == "cancelled")
+
+    with get_connection(db_path) as conn:
+        active_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM listings
+                WHERE donor_name = ? AND status IN ('open', 'claimed')
+                ORDER BY cooked_at DESC, id DESC
+                """,
+                (donor_name,),
+            ).fetchall()
+        ]
+        for item in active_rows:
+            offer_rows = [
+                dict(o)
+                for o in conn.execute(
+                    """
+                    SELECT o.*, n.name AS ngo_name, n.has_vehicle, n.distance_km, n.location AS ngo_location
+                    FROM offers o
+                    JOIN ngos n ON n.id = o.ngo_id
+                    WHERE o.listing_id = ?
+                    ORDER BY o.id DESC
+                    """,
+                    (item["id"],),
+                ).fetchall()
+            ]
+            item["offers"] = offer_rows
+            item["pending_priority"] = next(
+                (o for o in offer_rows if o["status"] == "pending" and not o["is_broadcast"]),
+                None,
+            )
+            item["pending_broadcasts"] = [
+                o for o in offer_rows if o["status"] == "pending" and o["is_broadcast"]
+            ]
+            item["accepted_offer"] = next((o for o in offer_rows if o["status"] == "accepted"), None)
+
+    return {
+        "donor_name": donor_name,
+        "deliveries": deliveries,
+        "meals_delivered": meals_delivered,
+        "food_rescued_kg": food_rescued_kg,
+        "co2e_avoided_kg": co2e_avoided_kg,
+        "active_batches": len(active_rows),
+        "cancelled_batches": cancelled_batches,
+        "active_listings": active_rows,
+        "audit_records": donor_records,
+    }
+
+
+def get_ngo_portal_data(
+    ngo_id: int,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return NGO Portal profile, incoming Priority & Broadcast offers, claimed pickups, and personal metrics."""
+    stats_list = get_ngo_stats(db_path=db_path)
+    ngo_profile = next((s for s in stats_list if int(s["ngo_id"]) == int(ngo_id)), None)
+    if ngo_profile is None:
+        raise ValueError(f"NGO {ngo_id} not found.")
+
+    with get_connection(db_path) as conn:
+        incoming_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    o.id AS offer_id,
+                    o.listing_id,
+                    o.status AS offer_status,
+                    o.escalated_rank,
+                    o.is_broadcast,
+                    o.created_at AS offer_created_at,
+                    l.donor_name,
+                    l.location AS donor_location,
+                    l.food_item,
+                    l.quantity,
+                    l.is_veg,
+                    l.cooked_at,
+                    l.safe_until,
+                    l.fssai_confirmed
+                FROM offers o
+                JOIN listings l ON l.id = o.listing_id
+                WHERE o.ngo_id = ?
+                  AND o.status = 'pending'
+                  AND l.status = 'open'
+                ORDER BY o.is_broadcast ASC, o.created_at DESC
+                """,
+                (int(ngo_id),),
+            ).fetchall()
+        ]
+
+        claimed_pickups = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    o.id AS offer_id,
+                    o.listing_id,
+                    o.reply_minutes,
+                    o.is_broadcast,
+                    o.created_at AS offer_created_at,
+                    l.donor_name,
+                    l.location AS donor_location,
+                    l.food_item,
+                    l.quantity,
+                    l.is_veg,
+                    l.cooked_at,
+                    l.safe_until,
+                    l.pickup_deadline,
+                    l.assigned_driver
+                FROM offers o
+                JOIN listings l ON l.id = o.listing_id
+                WHERE o.ngo_id = ?
+                  AND o.status = 'accepted'
+                  AND l.status = 'claimed'
+                ORDER BY l.pickup_deadline ASC, l.id DESC
+                """,
+                (int(ngo_id),),
+            ).fetchall()
+        ]
+
+        impact_row = conn.execute(
+            """
+            SELECT
+                COUNT(DISTINCT l.id) AS deliveries_completed,
+                COALESCE(SUM(l.quantity), 0) AS meals_rescued
+            FROM offers o
+            JOIN listings l ON l.id = o.listing_id
+            WHERE o.ngo_id = ?
+              AND o.status = 'accepted'
+              AND l.status IN ('claimed', 'delivered')
+            """,
+            (int(ngo_id),),
+        ).fetchone()
+
+        recent_history = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT
+                    o.id AS offer_id,
+                    o.listing_id,
+                    o.status AS offer_status,
+                    o.reply_minutes,
+                    o.escalated_rank,
+                    o.is_broadcast,
+                    o.cancel_reason,
+                    o.created_at,
+                    l.donor_name,
+                    l.food_item,
+                    l.quantity,
+                    l.status AS listing_status,
+                    l.assigned_driver
+                FROM offers o
+                JOIN listings l ON l.id = o.listing_id
+                WHERE o.ngo_id = ?
+                ORDER BY o.id DESC
+                LIMIT 25
+                """,
+                (int(ngo_id),),
+            ).fetchall()
+        ]
+
+    priority_offers = [row for row in incoming_rows if not row["is_broadcast"]]
+    broadcast_offers = [row for row in incoming_rows if row["is_broadcast"]]
+    meals_rescued = int(impact_row["meals_rescued"] or 0) if impact_row else 0
+    deliveries_completed = int(impact_row["deliveries_completed"] or 0) if impact_row else 0
+    food_rescued_kg = round(meals_rescued * KG_PER_MEAL, 2)
+    co2e_avoided_kg = round(food_rescued_kg * CO2E_KG_PER_KG_FOOD, 2)
+
+    return {
+        "ngo": ngo_profile,
+        "is_verified": bool(ngo_profile["is_verified"]),
+        "verification_status": ngo_profile.get("verification_status", "verified" if ngo_profile["is_verified"] else "pending"),
+        "priority_offers": priority_offers,
+        "broadcast_offers": broadcast_offers,
+        "claimed_pickups": claimed_pickups,
+        "meals_rescued": meals_rescued,
+        "deliveries_completed": deliveries_completed,
+        "food_rescued_kg": food_rescued_kg,
+        "co2e_avoided_kg": co2e_avoided_kg,
+        "recent_history": recent_history,
+    }
+

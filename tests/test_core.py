@@ -21,7 +21,9 @@ from db import (
     expire_stale_listings,
     get_connection,
     get_donations_audit_log,
+    get_donor_summary,
     get_impact_summary,
+    get_ngo_portal_data,
     get_ngo_stats,
     get_ngos,
     get_weekday_surplus_average,
@@ -470,6 +472,49 @@ def test_same_weekday_average_and_offline_intake() -> None:
     assert parsed["is_veg"] is True
 
 
+def test_donor_and_ngo_portal_views_sync_live() -> None:
+    """Verify Donor Portal and NGO Portal share live state and enforce pending NGO verification gate."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 19, 15, 0)
+
+        # Pending Mysuru NGO must show is_verified=False and zero incoming offers
+        all_ngos = get_ngos(verified_only=False, db_path=db_path)
+        pending_ngo = next(n for n in all_ngos if n["verification_status"] == "pending")
+        pending_portal = get_ngo_portal_data(pending_ngo["id"], db_path=db_path)
+        assert pending_portal["is_verified"] is False
+        assert pending_portal["verification_status"] == "pending"
+        assert len(pending_portal["priority_offers"]) == 0
+
+        # Donor posts a batch -> immediately visible in Donor active list AND target NGO's Incoming Offers
+        listing = create_listing(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Vegetable Pulao & Kurma",
+            quantity=50,
+            is_veg=True,
+            cooked_at=now,
+            safe_hours=4.0,
+            now=now,
+            db_path=db_path,
+        )
+        offer1 = create_priority_offer(listing_id=listing["listing_id"], created_at=now, db_path=db_path)
+
+        donor_view = get_donor_summary("Gokulam Grand Banquet", db_path=db_path)
+        assert donor_view["active_batches"] == 1
+        assert donor_view["active_listings"][0]["pending_priority"]["ngo_id"] == offer1["ngo_id"]
+
+        ngo_view = get_ngo_portal_data(offer1["ngo_id"], db_path=db_path)
+        assert ngo_view["is_verified"] is True
+        assert any(o["listing_id"] == listing["listing_id"] for o in ngo_view["priority_offers"])
+
+        # NGO accepts -> moves from Incoming Offers to My Claimed Pickups with 30-min deadline
+        respond_to_offer(offer1["offer_id"], accepted=True, reply_minutes=3.5, now=now + timedelta(minutes=3), db_path=db_path)
+        ngo_after_claim = get_ngo_portal_data(offer1["ngo_id"], db_path=db_path)
+        assert not any(o["listing_id"] == listing["listing_id"] for o in ngo_after_claim["priority_offers"])
+        assert any(p["listing_id"] == listing["listing_id"] and p["pickup_deadline"] for p in ngo_after_claim["claimed_pickups"])
+
+
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
@@ -481,6 +526,7 @@ if __name__ == "__main__":
         test_donor_rescind_before_pickup_has_zero_ngo_penalty,
         test_admin_approval_and_expire_stale,
         test_same_weekday_average_and_offline_intake,
+        test_donor_and_ngo_portal_views_sync_live,
     ]
     for fn in tests:
         fn()

@@ -30,6 +30,7 @@ from db import (
     get_impact_summary,
     get_last_30_days_meals,
     get_listings,
+    get_ngo_portal_data,
     get_ngos,
     get_recent_notifications,
     handle_claimed_pickup_failure,
@@ -40,6 +41,12 @@ from db import (
 )
 from intake_ai import parse_surplus_intake
 from ml_engine import rank_ngos_with_ml, train_acceptance_model
+from portal_views import (
+    DONOR_NAV_SECTIONS,
+    NGO_NAV_SECTIONS,
+    render_donor_portal,
+    render_ngo_portal,
+)
 from seed import SAMPLE_DONORS, seed_database
 from simulation import forecast_tomorrow_and_backtest, run_400_listing_simulation
 from ui_theme import (
@@ -87,9 +94,21 @@ NGO_CANCEL_REASONS = (
 )
 
 
+PORTAL_ROLES = (
+    "Admin / Operations",
+    "Donor Portal",
+    "NGO Portal",
+)
+
+
 def _init_session_state() -> None:
     defaults = {
+        "portal_role": "Admin / Operations",
         "nav_section": "Overview",
+        "donor_nav_section": DONOR_NAV_SECTIONS[0],
+        "ngo_nav_section": NGO_NAV_SECTIONS[0],
+        "active_donor_name": SAMPLE_DONORS[0][0],
+        "active_ngo_id": None,
         "theme_mode": "light",
         "mysuru_zone": "Mysuru — All Zones",
         "max_radius_km": 10.0,
@@ -182,10 +201,15 @@ def _post_and_match_now(
         db_path=DEFAULT_DB_PATH,
     )
     st.session_state["selected_listing_id"] = int(res["listing_id"])
+    next_hint = (
+        f"Track live in Active Dispatches, or switch Portal Role to NGO Portal ({offer['ngo_name']}) to respond."
+        if st.session_state.get("portal_role") == "Donor Portal"
+        else "Open Match & Escalate to manage live responses, or switch to NGO Portal to respond as the NGO."
+    )
     return (
         True,
         f"Listing #{res['listing_id']} posted. Priority Offer #1 dispatched to **{offer['ngo_name']}** "
-        f"(within {radius_km:.0f} km radius). Open Match & Escalate to manage live responses.",
+        f"(within {radius_km:.0f} km radius). {next_hint}",
         int(res["listing_id"]),
     )
 
@@ -238,10 +262,22 @@ if auto_reassigned and not st.session_state.get("last_feedback"):
 inject_theme_css(st.session_state["theme_mode"])
 
 # =============================================================================
-# SIDEBAR: Navigation, Theme Switch, Operating Preset/Radius, Activity & Reset
+# SIDEBAR: Portal Role Switcher, Navigation, Theme, Mysuru Zone/Radius & Feed
 # =============================================================================
 all_ngos_sidebar = get_ngos(verified_only=False, db_path=DEFAULT_DB_PATH)
 pending_ngo_count = sum(1 for n in all_ngos_sidebar if n.get("verification_status") == "pending")
+donor_location_map = {name: loc for name, loc in SAMPLE_DONORS}
+
+# Default active NGO to Annadata Foundation Mysuru (or first verified NGO)
+if st.session_state["active_ngo_id"] is None or not any(
+    int(n["id"]) == int(st.session_state["active_ngo_id"]) for n in all_ngos_sidebar
+):
+    preferred = next(
+        (n for n in all_ngos_sidebar if "Annadata" in n["name"]),
+        all_ngos_sidebar[0] if all_ngos_sidebar else None,
+    )
+    if preferred is not None:
+        st.session_state["active_ngo_id"] = int(preferred["id"])
 
 with st.sidebar:
     st.markdown(
@@ -252,18 +288,90 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
 
-    chosen_nav = st.radio(
-        "Workspace",
-        options=list(NAV_SECTIONS),
-        index=NAV_SECTIONS.index(st.session_state["nav_section"]),
-        label_visibility="collapsed",
+    chosen_role = st.selectbox(
+        "Portal Role",
+        options=list(PORTAL_ROLES),
+        index=PORTAL_ROLES.index(st.session_state["portal_role"])
+        if st.session_state["portal_role"] in PORTAL_ROLES
+        else 0,
     )
-    if chosen_nav != st.session_state["nav_section"]:
-        st.session_state["nav_section"] = chosen_nav
+    if chosen_role != st.session_state["portal_role"]:
+        st.session_state["portal_role"] = chosen_role
         st.rerun()
 
-    if pending_ngo_count > 0:
-        st.caption(f"Admin queue: {pending_ngo_count} NGO registration(s) awaiting approval in Donations Log.")
+    if chosen_role == "Donor Portal":
+        donor_names = [d[0] for d in SAMPLE_DONORS]
+        selected_donor = st.selectbox(
+            "Active Mysuru Kitchen",
+            options=donor_names,
+            index=donor_names.index(st.session_state["active_donor_name"])
+            if st.session_state["active_donor_name"] in donor_names
+            else 0,
+        )
+        if selected_donor != st.session_state["active_donor_name"]:
+            st.session_state["active_donor_name"] = selected_donor
+            st.rerun()
+
+        chosen_donor_nav = st.radio(
+            "Donor Workspace",
+            options=list(DONOR_NAV_SECTIONS),
+            index=DONOR_NAV_SECTIONS.index(st.session_state["donor_nav_section"]),
+            label_visibility="collapsed",
+        )
+        if chosen_donor_nav != st.session_state["donor_nav_section"]:
+            st.session_state["donor_nav_section"] = chosen_donor_nav
+            st.rerun()
+
+    elif chosen_role == "NGO Portal":
+        ngo_id_list = [int(n["id"]) for n in all_ngos_sidebar]
+        ngo_label_map = {
+            int(n["id"]): (
+                f"{n['name']} ({n.get('verification_status', 'pending').title()})"
+                if not n["is_verified"]
+                else n["name"]
+            )
+            for n in all_ngos_sidebar
+        }
+        selected_ngo_id = st.selectbox(
+            "Active Mysuru NGO",
+            options=ngo_id_list,
+            index=ngo_id_list.index(int(st.session_state["active_ngo_id"]))
+            if st.session_state["active_ngo_id"] in ngo_id_list
+            else 0,
+            format_func=lambda nid: ngo_label_map.get(nid, f"NGO #{nid}"),
+        )
+        if int(selected_ngo_id) != int(st.session_state["active_ngo_id"]):
+            st.session_state["active_ngo_id"] = int(selected_ngo_id)
+            st.rerun()
+
+        chosen_ngo_nav = st.radio(
+            "NGO Workspace",
+            options=list(NGO_NAV_SECTIONS),
+            index=NGO_NAV_SECTIONS.index(st.session_state["ngo_nav_section"]),
+            label_visibility="collapsed",
+        )
+        if chosen_ngo_nav != st.session_state["ngo_nav_section"]:
+            st.session_state["ngo_nav_section"] = chosen_ngo_nav
+            st.rerun()
+
+        ngo_badge = get_ngo_portal_data(int(st.session_state["active_ngo_id"]), db_path=DEFAULT_DB_PATH)
+        inbox_cnt = len(ngo_badge["priority_offers"]) + len(ngo_badge["broadcast_offers"])
+        pk_cnt = len(ngo_badge["claimed_pickups"])
+        st.caption(f"Inbox: {inbox_cnt} pending offer(s) · {pk_cnt} active pickup(s)")
+
+    else:
+        chosen_nav = st.radio(
+            "Admin Workspace",
+            options=list(NAV_SECTIONS),
+            index=NAV_SECTIONS.index(st.session_state["nav_section"]),
+            label_visibility="collapsed",
+        )
+        if chosen_nav != st.session_state["nav_section"]:
+            st.session_state["nav_section"] = chosen_nav
+            st.rerun()
+
+        if pending_ngo_count > 0:
+            st.caption(f"Admin queue: {pending_ngo_count} NGO registration(s) awaiting approval in Donations Log.")
 
     st.markdown("---")
     theme_label = st.radio(
@@ -306,10 +414,9 @@ with st.sidebar:
 
     with st.expander("Demo Walkthrough", expanded=False):
         st.markdown(
-            "1. **Post Surplus**: Load a Mysuru kitchen sample or photo, run AI auto-fill, confirm the FSSAI checklist, and dispatch Offer #1.\n"
-            "2. **Match & Escalate**: Show why **Hope Kitchen (1.0 km)** ranks below dependable Mysuru NGOs, test 15-min escalation into **Broadcast Pool**, or test **30-min pickup no-show / NGO cancel / donor rescind**.\n"
-            "3. **Donations Log**: Inspect the audited delivery, cancellation, and FSSAI log and approve a pending Mysuru NGO.\n"
-            "4. **Analytics & Proof**: Inspect the 30-day chart, weekday forecast back-test, and 400-donation simulation."
+            "1. **Donor Portal**: Select a Mysuru kitchen, post surplus with Gemini AI + FSSAI check, and track live pickups or rescind.\n"
+            "2. **NGO Portal**: Switch to **Annadata Foundation Mysuru** to accept/decline real incoming offers, manage the 30-min pickup timer, or switch to a **Pending** NGO to see the verification gate.\n"
+            "3. **Admin / Operations**: Inspect ML ranking (**Hope Kitchen** demotion), trigger 15-min timeouts into **Broadcast Pool**, approve pending NGOs, and run the 400-donation proof."
         )
 
     st.markdown("---")
@@ -319,18 +426,42 @@ with st.sidebar:
         st.session_state["assigned_volunteers"] = {}
         st.session_state["ai_status_msg"] = ""
         st.session_state["selected_listing_id"] = None
+        st.session_state["active_ngo_id"] = None
         st.session_state["last_feedback"] = ("success", "Mysuru demo dataset restored with fresh historical records and pending NGO queue.")
         st.rerun()
 
 
+current_role = st.session_state["portal_role"]
 current_section = st.session_state["nav_section"]
 current_mode = st.session_state["theme_mode"]
 current_radius = float(st.session_state["max_radius_km"])
 header_ctx = f"{st.session_state['mysuru_zone']} · Radius <= {current_radius:.1f} km"
 
+# Route directly to dedicated Donor Portal or NGO Portal when selected
+if current_role == "Donor Portal":
+    active_donor = st.session_state["active_donor_name"]
+    render_donor_portal(
+        donor_name=active_donor,
+        donor_location=donor_location_map.get(active_donor, MYSURU_ZONES[st.session_state["mysuru_zone"]]["default_area"]),
+        section=st.session_state["donor_nav_section"],
+        current_radius=current_radius,
+        header_ctx=header_ctx,
+        post_and_match_fn=_post_and_match_now,
+    )
+    st.stop()
+
+if current_role == "NGO Portal":
+    render_ngo_portal(
+        ngo_id=int(st.session_state["active_ngo_id"]),
+        section=st.session_state["ngo_nav_section"],
+        current_radius=current_radius,
+        header_ctx=header_ctx,
+    )
+    st.stop()
+
 
 # =============================================================================
-# VIEW 1: OVERVIEW
+# ADMIN / OPERATIONS — VIEW 1: OVERVIEW
 # =============================================================================
 if current_section == "Overview":
     render_page_header(
