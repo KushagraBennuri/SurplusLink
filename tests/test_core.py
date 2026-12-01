@@ -2084,6 +2084,102 @@ def test_three_tier_fallback_groq_cooldown_and_offline_mode() -> None:
             sys.modules["google.genai.types"] = orig_types
 
 
+def test_bugfix_regressions_split_whatsapp_and_gemini_resilience() -> None:
+    """Regression suite for KeyError in multi-NGO split, WhatsApp kwargs/deadlines, and Gemini resilience fixes."""
+    import os as _os
+    import types as _pytypes
+
+    # 1. Multi-NGO split must always return 'reason' and 'max_assignable' (no KeyError in composer)
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        small_plan = plan_multi_ngo_split(quantity=40, is_veg=True, max_distance_km=12.0, force_split=False, db_path=db_path)
+        assert small_plan["recommended"] is False
+        assert isinstance(small_plan["reason"], str) and len(small_plan["reason"]) > 10
+
+        forced_plan = plan_multi_ngo_split(quantity=260, is_veg=True, max_distance_km=12.0, force_split=True, db_path=db_path)
+        assert forced_plan["recommended"] is True
+        assert isinstance(forced_plan["reason"], str) and len(forced_plan["reason"]) > 10
+        assert len(forced_plan["allocations"]) >= 2
+        for alloc in forced_plan["allocations"]:
+            assert "max_assignable" in alloc and "max_capacity" in alloc
+            assert alloc["max_assignable"] == alloc["max_capacity"]
+            assert alloc["max_assignable"] >= alloc["quantity"]
+
+    # 2. WhatsApp dispatch URL supports both recipient_phone and legacy phone alias + preserves non-ISO deadlines
+    wa_alias = build_whatsapp_dispatch_url(
+        listing_id=205,
+        food_item="Bisi Bele Bath",
+        quantity=50,
+        donor_name="Gokulam Grand Banquet",
+        donor_location="Gokulam 3rd Stage, Mysuru",
+        phone="9845098765",
+        pickup_deadline="26m left (by 20:30)",
+    )
+    assert wa_alias.startswith("https://wa.me/919845098765?text=")
+    assert "20%3A30" in wa_alias
+
+    # 3. Gemini JSON fence stripping, candidate-part extraction, selective ThinkingLevel, and transient 503 failover
+    class _FencedResp:
+        text = '```json\n{"food_name": "Chicken Biryani", "is_veg": false, "quantity": 75, "safe_hours": 3.5, "perishability_type": "perishable"}\n```'
+
+    parsed_fenced = intake_ai._extract_response_json(_FencedResp())
+    assert parsed_fenced["food_name"] == "Chicken Biryani"
+    assert parsed_fenced["is_veg"] is False
+    assert parsed_fenced["quantity"] == 75
+
+    class _FakeThinkingLevel:
+        LOW = "LOW"
+        HIGH = "HIGH"
+
+    class _FakeThinkingConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakeGenConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    fake_types = _pytypes.SimpleNamespace(
+        ThinkingLevel=_FakeThinkingLevel,
+        ThinkingConfig=_FakeThinkingConfig,
+        GenerateContentConfig=_FakeGenConfig,
+    )
+    cfg_g4 = intake_ai._build_generate_config(fake_types, "gemini-4-hydrogen", response_schema={"t": "obj"})
+    assert "thinking_config" in cfg_g4.kwargs
+    assert cfg_g4.kwargs["thinking_config"].kwargs["thinking_level"] == "LOW"
+    cfg_g25 = intake_ai._build_generate_config(fake_types, "gemini-2.5-flash", response_schema={"t": "obj"})
+    assert "thinking_config" not in cfg_g25.kwargs
+
+    # 4. Transient 503 should NOT lock Gemini in multi-minute cooldown
+    reset_model_cache()
+    fb_reason = intake_ai._trip_gemini_cooldown(RuntimeError("503 UNAVAILABLE: backend overloaded"))
+    assert fb_reason == "unavailable"
+    assert is_gemini_in_cooldown() is False
+    assert "503" in get_gemini_cooldown_status()["last_error"]
+    reset_model_cache()
+
+    # 5. GOOGLE_API_KEY env fallback works when GEMINI_API_KEY is unset/empty
+    old_g = _os.environ.get("GEMINI_API_KEY")
+    old_goog = _os.environ.get("GOOGLE_API_KEY")
+    try:
+        _os.environ["GEMINI_API_KEY"] = ""
+        _os.environ["GOOGLE_API_KEY"] = "test-google-fallback-key-123"
+        assert intake_ai._has_valid_gemini_key() == "test-google-fallback-key-123"
+    finally:
+        if old_g is None:
+            _os.environ.pop("GEMINI_API_KEY", None)
+        else:
+            _os.environ["GEMINI_API_KEY"] = old_g
+        if old_goog is None:
+            _os.environ.pop("GOOGLE_API_KEY", None)
+        else:
+            _os.environ["GOOGLE_API_KEY"] = old_goog
+
+    # 6. Browser voice widget targets 'surplus food note' aria-label
+    voice_html = build_browser_voice_dictation_html("dark")
+    assert "surplus food note" in voice_html
+
+
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
@@ -2121,6 +2217,7 @@ if __name__ == "__main__":
         test_browser_voice_dictation_widget_html,
         test_gemini_429_model_failover_and_zero_quota_background,
         test_three_tier_fallback_groq_cooldown_and_offline_mode,
+        test_bugfix_regressions_split_whatsapp_and_gemini_resilience,
     ]
     for fn in tests:
         fn()

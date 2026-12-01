@@ -847,9 +847,11 @@ def build_whatsapp_dispatch_url(
     donor_lng: float | None = None,
     recipient_phone: str = "",
     stage: str = "Priority Offer",
+    phone: str | None = None,
 ) -> str:
     """Build a 100% free 1-tap WhatsApp click-to-chat (wa.me) dispatch URL with bilingual details & OSM coordinates."""
-    digits = re.sub(r"\D", "", recipient_phone or "")
+    effective_phone = recipient_phone or phone or ""
+    digits = re.sub(r"\D", "", effective_phone)
     if len(digits) == 10:
         wa_target = f"91{digits}"
     elif len(digits) >= 11:
@@ -869,7 +871,12 @@ def build_whatsapp_dispatch_url(
     if handover_pin:
         lines.append(f"4-Digit Handover PIN: {handover_pin}")
     if pickup_deadline:
-        lines.append(f"Collect Before: {pickup_deadline[:16].replace('T', ' ')}")
+        dl_text = str(pickup_deadline).strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}[T ]", dl_text):
+            dl_display = dl_text[:16].replace("T", " ")
+        else:
+            dl_display = dl_text
+        lines.append(f"Collect Before: {dl_display}")
     if donor_lat is not None and donor_lng is not None:
         lines.append(
             f"Map Pin: https://www.openstreetmap.org/?mlat={float(donor_lat):.5f}&mlon={float(donor_lng):.5f}#map=16/{float(donor_lat):.5f}/{float(donor_lng):.5f}"
@@ -1739,8 +1746,13 @@ def plan_multi_ngo_split(
 
     should_split = force_split or (not single_candidates) or (int(quantity) > LARGE_ORDER_SPLIT_THRESHOLD and len(pool) >= 2)
     if not should_split or len(pool) < 2:
+        if len(pool) < 2:
+            early_reason = "Fewer than 2 eligible verified Mysuru NGOs are available in the active radius; dispatching to the top ranked NGO."
+        else:
+            early_reason = f"Batch of {int(quantity)} portions fits comfortably within a single verified NGO's capacity."
         return {
             "recommended": False,
+            "reason": early_reason,
             "allocations": [],
             "unallocated_meals": 0 if single_candidates else int(quantity),
             "eligible_pool": pool,
@@ -1768,6 +1780,7 @@ def plan_multi_ngo_split(
                     "ngo_name": str(ngo["name"]),
                     "quantity": int(take),
                     "max_capacity": int(max_take),
+                    "max_assignable": int(max_take),
                     "distance_km": float(ngo["distance_km"]),
                     "score": float(ngo["score"]),
                     "tie_break_reason": ngo.get("tie_break_reason"),
@@ -1788,9 +1801,35 @@ def plan_multi_ngo_split(
             if remaining_qty <= 0:
                 break
 
+    split_recommended = len(allocations) >= 2
+    if split_recommended:
+        if not single_candidates:
+            split_reason = (
+                f"Batch of {int(quantity)} portions exceeds any single NGO's available capacity — "
+                f"split across {len(allocations)} verified Mysuru NGOs."
+            )
+        elif int(quantity) > LARGE_ORDER_SPLIT_THRESHOLD:
+            split_reason = (
+                f"Large batch ({int(quantity)} portions > {LARGE_ORDER_SPLIT_THRESHOLD}) — "
+                f"equitably split across {len(allocations)} verified Mysuru NGOs."
+            )
+        else:
+            split_reason = (
+                f"Multi-NGO split preview prepared across {len(allocations)} verified Mysuru NGOs "
+                f"({int(quantity)} portions total)."
+            )
+        if remaining_qty > 0:
+            split_reason += f" ({remaining_qty} portions exceed combined current NGO headroom.)"
+    else:
+        split_reason = (
+            "Fewer than 2 eligible verified NGOs have sufficient remaining capacity in the active radius; "
+            "dispatching as a single batch."
+        )
+
     return {
-        "recommended": len(allocations) >= 2,
-        "allocations": allocations if len(allocations) >= 2 else [],
+        "recommended": split_recommended,
+        "reason": split_reason,
+        "allocations": allocations if split_recommended else [],
         "unallocated_meals": max(0, remaining_qty),
         "eligible_pool": pool,
     }

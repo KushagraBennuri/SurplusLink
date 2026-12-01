@@ -32,6 +32,7 @@ if (
     or not hasattr(_db_mod, "plan_multi_ngo_split")
     or not hasattr(_db_mod, "build_whatsapp_dispatch_url")
     or not hasattr(_db_mod, "get_database_engine_info")
+    or "phone" not in inspect.signature(_db_mod.build_whatsapp_dispatch_url).parameters
 ):
     _db_mod = importlib.reload(_db_mod)
 if (
@@ -41,6 +42,7 @@ if (
     or not hasattr(_intake_mod, "HINDI_SAMPLE_NOTE")
     or not hasattr(_intake_mod, "get_active_gemini_model")
     or not hasattr(_intake_mod, "build_browser_voice_dictation_html")
+    or not hasattr(_intake_mod, "_extract_response_json")
 ):
     _intake_mod = importlib.reload(_intake_mod)
 if "perishability_type" not in inspect.signature(_ml_mod.rank_ngos_with_ml).parameters:
@@ -53,7 +55,10 @@ if (
     or not hasattr(_ui_theme_mod, "render_browser_voice_dictation_widget")
 ):
     _ui_theme_mod = importlib.reload(_ui_theme_mod)
-if not hasattr(_portal_mod, "render_surplus_composer"):
+if (
+    not hasattr(_portal_mod, "render_surplus_composer")
+    or "theme_mode" not in inspect.signature(_portal_mod.render_surplus_composer).parameters
+):
     _portal_mod = importlib.reload(_portal_mod)
 if not hasattr(_seed_mod, "SAMPLE_NON_PERISHABLES"):
     _seed_mod = importlib.reload(_seed_mod)
@@ -430,6 +435,7 @@ if auto_reassigned and not st.session_state.get("last_feedback"):
     )
 
 current_mode = st.session_state["theme_label"].lower()
+st.session_state["theme_mode"] = current_mode
 inject_theme_css(current_mode)
 
 
@@ -810,6 +816,7 @@ with st.sidebar:
 
 current_section = st.session_state["nav_section"]
 current_mode = st.session_state["theme_label"].lower()
+st.session_state["theme_mode"] = current_mode
 current_radius = float(st.session_state["max_radius_km"])
 zone_cfg = MYSURU_ZONES[st.session_state["mysuru_zone"]]
 zone_center_lat = float(zone_cfg["center_lat"])
@@ -1079,6 +1086,7 @@ elif current_section == "Post Surplus":
         donor_options=donor_options,
         redirect_nav_key="nav_section",
         redirect_section="Match & Escalate",
+        theme_mode=current_mode,
     )
 
 
@@ -1404,7 +1412,7 @@ elif current_section == "Match & Escalate":
                 st.rerun()
 
             wa_admin_pend = build_whatsapp_dispatch_url(
-                phone=pending_priority.get("ngo_contact_phone"),
+                recipient_phone=str(pending_priority.get("ngo_contact_phone") or ""),
                 listing_id=int(selected_listing["id"]),
                 donor_name=selected_listing["donor_name"],
                 donor_location=selected_listing["location"],
@@ -1415,6 +1423,7 @@ elif current_section == "Match & Escalate":
                 ngo_name=pending_priority["ngo_name"],
                 donor_lat=selected_listing.get("latitude"),
                 donor_lng=selected_listing.get("longitude"),
+                stage="Priority Offer",
             )
             render_whatsapp_link_button(
                 wa_admin_pend,
@@ -1527,7 +1536,7 @@ elif current_section == "Match & Escalate":
 
             if accepted_offer is not None:
                 wa_admin_claimed = build_whatsapp_dispatch_url(
-                    phone=accepted_offer.get("ngo_contact_phone"),
+                    recipient_phone=str(accepted_offer.get("ngo_contact_phone") or ""),
                     listing_id=int(selected_listing["id"]),
                     donor_name=selected_listing["donor_name"],
                     donor_location=selected_listing["location"],
@@ -1537,9 +1546,10 @@ elif current_section == "Match & Escalate":
                     perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
                     ngo_name=accepted_offer["ngo_name"],
                     handover_pin=selected_listing.get("handover_pin"),
-                    pickup_deadline=_format_pickup_deadline(selected_listing.get("pickup_deadline"), now)[1],
+                    pickup_deadline=selected_listing.get("pickup_deadline") or _format_pickup_deadline(selected_listing.get("pickup_deadline"), now)[1],
                     donor_lat=selected_listing.get("latitude"),
                     donor_lng=selected_listing.get("longitude"),
+                    stage="Claimed Pickup",
                 )
                 render_whatsapp_link_button(
                     wa_admin_claimed,

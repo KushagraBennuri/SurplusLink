@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-TIMEOUT_SECONDS = 12
+TIMEOUT_SECONDS = 25
 GEMINI_MODEL = "gemini-4-hydrogen"
 
 GEMINI_MODEL_CHAIN: tuple[str, ...] = (
@@ -60,6 +60,7 @@ _QUOTA_EXHAUSTED_MODELS: set[str] = set()
 _GEMINI_COOLDOWN_UNTIL: float = 0.0
 _GEMINI_COOLDOWN_REASON: str = ""
 _GEMINI_COOLDOWN_DETAIL: str = ""
+_LAST_GEMINI_ERROR_DETAIL: str = ""
 
 KANNADA_SAMPLE_NOTE = (
     "ನಮ್ಮ ಹೋಟೆಲ್‌ನಲ್ಲಿ 60 ಊಟ ಬಿಸಿ ಬಿಸಿ ಬಿಸಿಬೇಳೆ ಬಾತ್ ಮತ್ತು ಅನ್ನ ಸಾಂಬಾರ್ ಇದೆ, 3 ಗಂಟೆ ಸುರಕ್ಷಿತ"
@@ -324,27 +325,37 @@ KEYBOARD_MASH_SUBSTRINGS: tuple[str, ...] = (
 
 
 def _get_secret(key: str) -> str:
-    """Read secret from Streamlit secrets first, then environment variables."""
+    """Read secret from Streamlit secrets (flat or nested sections) first, then environment variables."""
     try:
         import streamlit as st
 
-        if key in st.secrets:
-            return str(st.secrets[key]).strip()
+        secrets_obj = st.secrets
+        if key in secrets_obj:
+            val = str(secrets_obj[key] or "").strip().strip('"').strip("'")
+            if val:
+                return val
+        for section_key in list(secrets_obj.keys()):
+            section = secrets_obj[section_key]
+            if hasattr(section, "get") and key in section:
+                val = str(section[key] or "").strip().strip('"').strip("'")
+                if val:
+                    return val
     except Exception:
         pass
-    return os.getenv(key, "").strip()
+    return os.getenv(key, "").strip().strip('"').strip("'")
 
 
 def _has_valid_gemini_key() -> str:
-    key = _get_secret("GEMINI_API_KEY")
-    if key and "YOUR_GEMINI" not in key and "MY_GEMINI" not in key:
-        return key
+    for env_key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        key = _get_secret(env_key)
+        if key and not any(tok in key.upper() for tok in ("YOUR_GEMINI", "MY_GEMINI", "YOUR_API_KEY")):
+            return key
     return ""
 
 
 def _has_valid_groq_key() -> str:
     key = _get_secret("GROQ_API_KEY")
-    if key and "YOUR_GROQ" not in key and "MY_GROQ" not in key:
+    if key and not any(tok in key.upper() for tok in ("YOUR_GROQ", "MY_GROQ")):
         return key
     return ""
 
@@ -361,10 +372,11 @@ def get_groq_audio_model() -> str:
 
 def clear_gemini_cooldown() -> None:
     """Reset Gemini cooldown circuit breaker and exhausted-model tracking so Tier 1 retries immediately."""
-    global _GEMINI_COOLDOWN_UNTIL, _GEMINI_COOLDOWN_REASON, _GEMINI_COOLDOWN_DETAIL
+    global _GEMINI_COOLDOWN_UNTIL, _GEMINI_COOLDOWN_REASON, _GEMINI_COOLDOWN_DETAIL, _LAST_GEMINI_ERROR_DETAIL
     _GEMINI_COOLDOWN_UNTIL = 0.0
     _GEMINI_COOLDOWN_REASON = ""
     _GEMINI_COOLDOWN_DETAIL = ""
+    _LAST_GEMINI_ERROR_DETAIL = ""
     _QUOTA_EXHAUSTED_MODELS.clear()
 
 
@@ -390,6 +402,8 @@ def get_gemini_cooldown_status() -> dict[str, Any]:
         "remaining_seconds": remaining,
         "reason": _GEMINI_COOLDOWN_REASON if active else "",
         "detail": _GEMINI_COOLDOWN_DETAIL if active else "",
+        "last_error": _LAST_GEMINI_ERROR_DETAIL,
+        "gemini_configured": bool(_has_valid_gemini_key()),
         "groq_configured": bool(_has_valid_groq_key()),
     }
 
@@ -410,36 +424,56 @@ def _is_auth_error(exc: Exception) -> bool:
     )
 
 
-def _trip_gemini_cooldown(exc: Exception) -> str:
-    """Enter timed cooldown after Gemini fails across models so subsequent clicks stay instantaneous."""
-    global _GEMINI_COOLDOWN_UNTIL, _GEMINI_COOLDOWN_REASON, _GEMINI_COOLDOWN_DETAIL
+def _sanitize_error_hint(exc: Exception) -> str:
+    """Return a concise, secret-free diagnostic summary for user-facing fallback messages."""
+    if isinstance(exc, (ImportError, ModuleNotFoundError)):
+        return "google-genai SDK is not installed in this Python environment"
     if isinstance(exc, FuturesTimeoutError) or "timed out" in str(exc).lower():
-        reason = "timeout"
-        duration = COOLDOWN_TRANSIENT_SECONDS
-        detail = f"Gemini timed out (>{TIMEOUT_SECONDS}s) — paused for {duration // 60} min while backup/local engines handle intake instantly."
-    elif _is_quota_exhausted_error(exc):
+        return f"request timed out after {TIMEOUT_SECONDS}s"
+    raw = re.sub(r"\s+", " ", str(exc) or exc.__class__.__name__).strip()
+    raw = re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "[redacted-key]", raw)
+    if "{'error':" in raw or '{"error":' in raw:
+        code_m = re.search(r"\b(400|401|403|404|429|500|502|503|504)\b", raw)
+        status_m = re.search(r"\b(INVALID_ARGUMENT|PERMISSION_DENIED|NOT_FOUND|RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL)\b", raw)
+        parts = [p for p in (code_m.group(1) if code_m else "", status_m.group(1) if status_m else "") if p]
+        if parts:
+            return " ".join(parts)
+    if len(raw) > 120:
+        raw = raw[:117].rstrip() + "..."
+    return raw or exc.__class__.__name__
+
+
+def _trip_gemini_cooldown(exc: Exception) -> str:
+    """Classify Gemini failures; enter multi-minute cooldown only on confirmed quota (429) or auth (401/403) errors."""
+    global _GEMINI_COOLDOWN_UNTIL, _GEMINI_COOLDOWN_REASON, _GEMINI_COOLDOWN_DETAIL, _LAST_GEMINI_ERROR_DETAIL
+    hint = _sanitize_error_hint(exc)
+    _LAST_GEMINI_ERROR_DETAIL = hint
+
+    if isinstance(exc, FuturesTimeoutError) or "timed out" in str(exc).lower():
+        return "timeout"
+    if _is_quota_exhausted_error(exc):
         reason = "quota_exhausted"
         duration = COOLDOWN_QUOTA_SECONDS
         detail = (
             "Gemini Free Tier daily quota reached across active models (429) — paused for "
             f"{duration // 60} min. Backup/local engines are active; upgrade or select a billing-enabled key in Settings > Secrets for higher limits."
         )
-    elif _is_auth_error(exc):
+        _GEMINI_COOLDOWN_UNTIL = time.monotonic() + duration
+        _GEMINI_COOLDOWN_REASON = reason
+        _GEMINI_COOLDOWN_DETAIL = detail
+        return reason
+    if _is_auth_error(exc):
         reason = "auth_error"
         duration = COOLDOWN_AUTH_SECONDS
         detail = (
-            "Gemini API key check failed (403/invalid key) — paused for "
+            f"Gemini API key check failed ({hint}) — paused for "
             f"{duration // 60} min. Check GEMINI_API_KEY in Settings > Secrets; backup/local engines remain active."
         )
-    else:
-        reason = "unavailable"
-        duration = COOLDOWN_TRANSIENT_SECONDS
-        detail = f"Gemini temporarily unreachable — paused for {duration // 60} min while backup/local engines keep intake instant."
-
-    _GEMINI_COOLDOWN_UNTIL = time.monotonic() + duration
-    _GEMINI_COOLDOWN_REASON = reason
-    _GEMINI_COOLDOWN_DETAIL = detail
-    return reason
+        _GEMINI_COOLDOWN_UNTIL = time.monotonic() + duration
+        _GEMINI_COOLDOWN_REASON = reason
+        _GEMINI_COOLDOWN_DETAIL = detail
+        return reason
+    return "unavailable"
 
 
 def reset_model_cache() -> None:
@@ -518,7 +552,7 @@ def _is_quota_exhausted_error(exc: Exception) -> bool:
 
 
 def _make_gemini_client(api_key: str) -> Any:
-    """Create a google-genai Client configured for v1beta with standard telemetry header."""
+    """Create a google-genai Client configured with standard telemetry header."""
     from google import genai
     from google.genai import types
 
@@ -526,7 +560,6 @@ def _make_gemini_client(api_key: str) -> Any:
         return genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(
-                api_version="v1beta",
                 headers={"User-Agent": "aistudio-build"},
             ),
         )
@@ -534,7 +567,7 @@ def _make_gemini_client(api_key: str) -> Any:
         try:
             return genai.Client(
                 api_key=api_key,
-                http_options={"api_version": "v1beta", "headers": {"User-Agent": "aistudio-build"}},
+                http_options={"headers": {"User-Agent": "aistudio-build"}},
             )
         except Exception:
             return genai.Client(api_key=api_key)
@@ -593,11 +626,105 @@ def _discover_models_from_api(client: Any) -> list[str]:
     return list(discovered)
 
 
+def _is_transient_or_model_error(exc: Exception) -> bool:
+    """Return True when a model call fails transiently or with a model-specific 400/5xx error."""
+    if _is_auth_error(exc):
+        return False
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "500",
+            "502",
+            "503",
+            "504",
+            "unavailable",
+            "overloaded",
+            "internal",
+            "deadline",
+            "timed out",
+            "400",
+            "invalid_argument",
+            "not supported",
+        )
+    )
+
+
+def _build_generate_config(
+    types_mod: Any,
+    model_name: str,
+    response_schema: Any,
+    system_instruction: str | None = None,
+) -> Any:
+    """Build GenerateContentConfig with low-latency ThinkingLevel on Gemini 3/4 models when supported."""
+    kwargs: dict[str, Any] = {
+        "response_mime_type": "application/json",
+        "response_schema": response_schema,
+    }
+    if system_instruction:
+        kwargs["system_instruction"] = system_instruction
+
+    low_name = (model_name or "").lower()
+    if (
+        ("gemini-4" in low_name or "gemini-3" in low_name)
+        and hasattr(types_mod, "ThinkingConfig")
+        and hasattr(types_mod, "ThinkingLevel")
+        and hasattr(types_mod.ThinkingLevel, "LOW")
+    ):
+        try:
+            kwargs["thinking_config"] = types_mod.ThinkingConfig(
+                thinking_level=types_mod.ThinkingLevel.LOW,
+            )
+        except Exception:
+            pass
+
+    return types_mod.GenerateContentConfig(**kwargs)
+
+
+def _extract_response_json(response: Any) -> dict[str, Any]:
+    """Safely extract and parse a JSON object from a google-genai GenerateContentResponse."""
+    parsed_attr = getattr(response, "parsed", None)
+    if isinstance(parsed_attr, dict):
+        return parsed_attr
+
+    raw_text = getattr(response, "text", None) or ""
+    if not raw_text:
+        candidates = getattr(response, "candidates", None) or []
+        parts_text: list[str] = []
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None) or []
+            for part in parts:
+                txt = getattr(part, "text", None)
+                if txt:
+                    parts_text.append(str(txt))
+        raw_text = "\n".join(parts_text)
+
+    cleaned = _strip_json_fences(str(raw_text))
+    if not cleaned:
+        raise ValueError("Gemini returned an empty response.")
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            parsed = json.loads(cleaned[start : end + 1])
+        else:
+            raise
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Gemini returned non-object JSON payload.")
+    return parsed
+
+
 def _run_with_model_fallback(
     api_key: str,
     call_fn: Any,
 ) -> tuple[Any, str]:
-    """Run a Gemini call across active models, auto-failing over on 404 NOT_FOUND or 429 RESOURCE_EXHAUSTED."""
+    """Run a Gemini call across active models, auto-failing over on 404, 429, or model/transient errors."""
+    global _LAST_GEMINI_ERROR_DETAIL
     client = _make_gemini_client(api_key)
     tried: set[str] = set()
     queue = list(_candidate_models())
@@ -613,12 +740,14 @@ def _run_with_model_fallback(
             result = call_fn(client, model_name)
             _WORKING_MODEL_CACHE["multimodal"] = model_name
             _QUOTA_EXHAUSTED_MODELS.discard(model_name)
+            _LAST_GEMINI_ERROR_DETAIL = ""
             return result, model_name
         except Exception as exc:
             last_exc = exc
             is_404 = _is_model_unavailable_error(exc)
             is_429 = _is_quota_exhausted_error(exc)
-            if is_404 or is_429:
+            is_retryable = is_404 or is_429 or _is_transient_or_model_error(exc)
+            if is_retryable:
                 if _WORKING_MODEL_CACHE.get("multimodal") == model_name:
                     _WORKING_MODEL_CACHE.pop("multimodal", None)
                 if is_429:
@@ -951,20 +1080,16 @@ def _call_gemini_direct(
     if image_bytes:
         parts.append(types.Part.from_bytes(data=image_bytes, mime_type=image_mime))
 
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_PROMPT,
-        response_mime_type="application/json",
-        response_schema=types.Schema(
-            type=types.Type.OBJECT,
-            properties={
-                "food_name": types.Schema(type=types.Type.STRING),
-                "is_veg": types.Schema(type=types.Type.BOOLEAN),
-                "quantity": types.Schema(type=types.Type.INTEGER),
-                "safe_hours": types.Schema(type=types.Type.NUMBER),
-                "perishability_type": types.Schema(type=types.Type.STRING),
-            },
-            required=["food_name", "is_veg", "quantity", "safe_hours", "perishability_type"],
-        ),
+    schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "food_name": types.Schema(type=types.Type.STRING),
+            "is_veg": types.Schema(type=types.Type.BOOLEAN),
+            "quantity": types.Schema(type=types.Type.INTEGER),
+            "safe_hours": types.Schema(type=types.Type.NUMBER),
+            "perishability_type": types.Schema(type=types.Type.STRING),
+        },
+        required=["food_name", "is_veg", "quantity", "safe_hours", "perishability_type"],
     )
 
     response, used_model = _run_with_model_fallback(
@@ -972,13 +1097,10 @@ def _call_gemini_direct(
         lambda client, model_name: client.models.generate_content(
             model=model_name,
             contents=parts,
-            config=config,
+            config=_build_generate_config(types, model_name, schema, system_instruction=SYSTEM_PROMPT),
         ),
     )
-    parsed = json.loads((response.text or "{}").strip())
-    if not isinstance(parsed, dict):
-        raise ValueError("Gemini returned non-object JSON.")
-    return parsed, used_model
+    return _extract_response_json(response), used_model
 
 
 def parse_surplus_intake(
@@ -1103,16 +1225,17 @@ def parse_surplus_intake(
     # Tier 3: Instant Built-In Local Multilingual Parser
     local = _local_keyword_parse(cleaned_text)
     if local:
+        hint_suffix = f" ({_LAST_GEMINI_ERROR_DETAIL})" if _LAST_GEMINI_ERROR_DETAIL else ""
         if fallback_reason == "quota_exhausted":
             prefix_msg = "Gemini quota reached (429) — auto-filled instantly via built-in"
         elif fallback_reason == "timeout":
             prefix_msg = f"Gemini timed out (>{TIMEOUT_SECONDS}s) — auto-filled instantly via built-in"
         elif fallback_reason == "auth_error":
-            prefix_msg = "Gemini key error — auto-filled instantly via built-in"
+            prefix_msg = f"Gemini key error{hint_suffix} — auto-filled instantly via built-in"
         elif fallback_reason == "no_gemini_key":
-            prefix_msg = "Cloud AI key not configured — auto-filled via built-in"
+            prefix_msg = "Cloud AI key not configured (set GEMINI_API_KEY in Secrets) — auto-filled via built-in"
         else:
-            prefix_msg = "Gemini unavailable — auto-filled instantly via built-in"
+            prefix_msg = f"Gemini unavailable{hint_suffix} — auto-filled instantly via built-in"
         out = _normalize_payload(
             local,
             source="local_fallback",
@@ -1251,33 +1374,27 @@ def _call_gemini_validate_food(
         "Reject gibberish, keyboard mash, test placeholders, random characters, non-food objects, or badly garbled typos. "
         "Always return 3 clean, realistic Mysuru food dish or packaged item suggestions (close corrections if it was a typo, or popular valid Mysuru items if gibberish)."
     )
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=types.Schema(
-            type=types.Type.OBJECT,
-            properties={
-                "is_valid": types.Schema(type=types.Type.BOOLEAN),
-                "reason": types.Schema(type=types.Type.STRING),
-                "suggestions": types.Schema(
-                    type=types.Type.ARRAY,
-                    items=types.Schema(type=types.Type.STRING),
-                ),
-            },
-            required=["is_valid", "reason", "suggestions"],
-        ),
+    schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "is_valid": types.Schema(type=types.Type.BOOLEAN),
+            "reason": types.Schema(type=types.Type.STRING),
+            "suggestions": types.Schema(
+                type=types.Type.ARRAY,
+                items=types.Schema(type=types.Type.STRING),
+            ),
+        },
+        required=["is_valid", "reason", "suggestions"],
     )
     response, _ = _run_with_model_fallback(
         api_key,
         lambda client, model_name: client.models.generate_content(
             model=model_name,
             contents=prompt,
-            config=config,
+            config=_build_generate_config(types, model_name, schema),
         ),
     )
-    parsed = json.loads((response.text or "{}").strip())
-    if not isinstance(parsed, dict):
-        raise ValueError("Invalid Gemini validation payload.")
-    return parsed
+    return _extract_response_json(response)
 
 
 def validate_food_name_and_suggest(
@@ -1456,26 +1573,23 @@ def _call_gemini_expiry_advice(
         "For perishable cooked food return 1.5 to 6.0 hours. For non-perishable sealed dry goods return 24.0 to 72.0 hours. "
         "Provide a 1-sentence FSSAI-aware rationale. Human donor will review and approve."
     )
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=types.Schema(
-            type=types.Type.OBJECT,
-            properties={
-                "suggested_hours": types.Schema(type=types.Type.NUMBER),
-                "rationale": types.Schema(type=types.Type.STRING),
-            },
-            required=["suggested_hours", "rationale"],
-        ),
+    schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "suggested_hours": types.Schema(type=types.Type.NUMBER),
+            "rationale": types.Schema(type=types.Type.STRING),
+        },
+        required=["suggested_hours", "rationale"],
     )
     response, _ = _run_with_model_fallback(
         api_key,
         lambda client, model_name: client.models.generate_content(
             model=model_name,
             contents=prompt,
-            config=config,
+            config=_build_generate_config(types, model_name, schema),
         ),
     )
-    return json.loads((response.text or "{}").strip())
+    return _extract_response_json(response)
 
 
 def suggest_expiry_window(
@@ -1587,28 +1701,24 @@ def _call_gemini_voice_extract(
         "- safe_hours: number (2 to 6 for cooked perishable food; 24 to 72 for sealed non-perishable dry goods)\n"
         "- perishability_type: 'perishable' or 'non_perishable'"
     )
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_PROMPT,
-        response_mime_type="application/json",
-        response_schema=types.Schema(
-            type=types.Type.OBJECT,
-            properties={
-                "transcript": types.Schema(type=types.Type.STRING),
-                "food_name": types.Schema(type=types.Type.STRING),
-                "is_veg": types.Schema(type=types.Type.BOOLEAN),
-                "quantity": types.Schema(type=types.Type.INTEGER),
-                "safe_hours": types.Schema(type=types.Type.NUMBER),
-                "perishability_type": types.Schema(type=types.Type.STRING),
-            },
-            required=[
-                "transcript",
-                "food_name",
-                "is_veg",
-                "quantity",
-                "safe_hours",
-                "perishability_type",
-            ],
-        ),
+    schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "transcript": types.Schema(type=types.Type.STRING),
+            "food_name": types.Schema(type=types.Type.STRING),
+            "is_veg": types.Schema(type=types.Type.BOOLEAN),
+            "quantity": types.Schema(type=types.Type.INTEGER),
+            "safe_hours": types.Schema(type=types.Type.NUMBER),
+            "perishability_type": types.Schema(type=types.Type.STRING),
+        },
+        required=[
+            "transcript",
+            "food_name",
+            "is_veg",
+            "quantity",
+            "safe_hours",
+            "perishability_type",
+        ],
     )
     parts = [
         types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime or "audio/wav"),
@@ -1619,13 +1729,10 @@ def _call_gemini_voice_extract(
         lambda client, model_name: client.models.generate_content(
             model=model_name,
             contents=parts,
-            config=config,
+            config=_build_generate_config(types, model_name, schema, system_instruction=SYSTEM_PROMPT),
         ),
     )
-    parsed = json.loads((response.text or "{}").strip())
-    if not isinstance(parsed, dict):
-        raise ValueError("Gemini returned non-object voice JSON.")
-    return parsed, used_model
+    return _extract_response_json(response), used_model
 
 
 def transcribe_voice_intake(
@@ -1786,8 +1893,9 @@ def transcribe_voice_intake(
                 )
                 src = "transcribe_timeout"
             else:
+                hint_suffix = f" ({_LAST_GEMINI_ERROR_DETAIL})" if _LAST_GEMINI_ERROR_DETAIL else ""
                 err_msg = (
-                    "Cloud audio transcription is temporarily paused. "
+                    f"Cloud audio transcription could not reach Gemini{hint_suffix}. "
                     "Use the primary Live Browser Dictation button above (English / Kannada / Hindi — zero API quota) or type your note."
                 )
                 src = "transcribe_error"
@@ -1919,37 +2027,34 @@ def _call_gemini_portion_estimate(
     if image_bytes:
         parts.append(types.Part.from_bytes(data=image_bytes, mime_type=image_mime))
 
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=types.Schema(
-            type=types.Type.OBJECT,
-            properties={
-                "estimated_portions": types.Schema(type=types.Type.INTEGER),
-                "min_portions": types.Schema(type=types.Type.INTEGER),
-                "max_portions": types.Schema(type=types.Type.INTEGER),
-                "confidence": types.Schema(type=types.Type.STRING),
-                "vessel_summary": types.Schema(type=types.Type.STRING),
-                "reasoning": types.Schema(type=types.Type.STRING),
-            },
-            required=[
-                "estimated_portions",
-                "min_portions",
-                "max_portions",
-                "confidence",
-                "vessel_summary",
-                "reasoning",
-            ],
-        ),
+    schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "estimated_portions": types.Schema(type=types.Type.INTEGER),
+            "min_portions": types.Schema(type=types.Type.INTEGER),
+            "max_portions": types.Schema(type=types.Type.INTEGER),
+            "confidence": types.Schema(type=types.Type.STRING),
+            "vessel_summary": types.Schema(type=types.Type.STRING),
+            "reasoning": types.Schema(type=types.Type.STRING),
+        },
+        required=[
+            "estimated_portions",
+            "min_portions",
+            "max_portions",
+            "confidence",
+            "vessel_summary",
+            "reasoning",
+        ],
     )
     response, _ = _run_with_model_fallback(
         api_key,
         lambda client, model_name: client.models.generate_content(
             model=model_name,
             contents=parts,
-            config=config,
+            config=_build_generate_config(types, model_name, schema),
         ),
     )
-    return json.loads((response.text or "{}").strip())
+    return _extract_response_json(response)
 
 
 def estimate_portions_from_input(
@@ -2247,7 +2352,11 @@ def build_browser_voice_dictation_html(theme_mode: str = "light") -> str:
       for (let i = 0; i < areas.length; i++) {{
         const aria = (areas[i].getAttribute("aria-label") || "").toLowerCase();
         const ph = (areas[i].getAttribute("placeholder") || "").toLowerCase();
-        if (aria.indexOf("describe surplus") !== -1 || ph.indexOf("pulao") !== -1) {{
+        if (
+          aria.indexOf("surplus food note") !== -1
+          || aria.indexOf("describe surplus") !== -1
+          || ph.indexOf("pulao") !== -1
+        ) {{
           target = areas[i];
           break;
         }}

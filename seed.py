@@ -374,7 +374,7 @@ def seed_database(
                     perish_type = "non_perishable"
                     urgency_tier = "flexible"
                     safe_hours = float(rng.choice([36.0, 48.0, 72.0]))
-                    s_mode, s_temp = "Sealed Dry Ambient", None
+                    s_mode, s_temp = "Sealed Dry Goods (Ambient)", None
                 else:
                     food_item, is_veg = rng.choice(SAMPLE_FOODS)
                     if "Veg" in donor_name and not is_veg:

@@ -195,10 +195,11 @@ def render_surplus_composer(
     donor_options: list[str] | None = None,
     redirect_nav_key: str | None = None,
     redirect_section: str | None = None,
+    theme_mode: str | None = None,
 ) -> None:
     """Unified surplus intake composer for Donor & Admin portals.
 
-    Includes: Kannada/English voice-to-text, photo/container portion estimation,
+    Includes: Kannada/Hindi/English voice-to-text, photo/container portion estimation,
     Perishable vs. Non-Perishable selector, strict gibberish food-name blocker
     with 3 clickable AI suggestions, AI-suggested expiry window with explicit
     user approval, and interactive Multi-NGO split preview & allocation overrides.
@@ -207,6 +208,7 @@ def render_surplus_composer(
     k_food = f"{prefix}_food_name"
     k_qty = f"{prefix}_qty"
     k_veg = f"{prefix}_is_veg"
+    k_diet_sel = f"{prefix}_diet_sel"
     k_perish = f"{prefix}_perishability"
     k_safe = f"{prefix}_safe_hours"
     k_pmin = f"{prefix}_portion_min"
@@ -215,6 +217,8 @@ def render_surplus_composer(
     k_status = f"{prefix}_ai_status"
     k_expiry_ok = f"{prefix}_expiry_approved"
     k_donor_loc = f"{prefix}_pickup_loc"
+    k_enable_split = f"{prefix}_enable_split"
+    k_split_auto_prev = f"{prefix}_split_auto_prev"
 
     # Initialize scoped composer session keys once
     if k_note not in st.session_state:
@@ -225,6 +229,8 @@ def render_surplus_composer(
         st.session_state[k_qty] = int(st.session_state.get("ai_quantity", 50))
     if k_veg not in st.session_state:
         st.session_state[k_veg] = bool(st.session_state.get("ai_is_veg", True))
+    if k_diet_sel not in st.session_state:
+        st.session_state[k_diet_sel] = "Vegetarian" if st.session_state[k_veg] else "Non-Vegetarian"
     if k_perish not in st.session_state:
         st.session_state[k_perish] = "perishable"
     if k_safe not in st.session_state:
@@ -242,7 +248,35 @@ def render_surplus_composer(
     if k_donor_loc not in st.session_state:
         st.session_state[k_donor_loc] = default_location
 
-    # Apply any queued suggestion click BEFORE text widgets instantiate
+    # Apply any queued composer updates BEFORE Streamlit widgets instantiate (prevents StreamlitAPIException)
+    pending_apply_key = f"{prefix}_pending_composer_apply"
+    queued_updates = st.session_state.get(pending_apply_key)
+    if isinstance(queued_updates, dict) and queued_updates:
+        if "note" in queued_updates:
+            st.session_state[k_note] = str(queued_updates["note"])
+        if "food" in queued_updates:
+            st.session_state[k_food] = str(queued_updates["food"])
+        if "qty" in queued_updates:
+            new_qty = max(5, min(600, int(queued_updates["qty"])))
+            st.session_state[k_qty] = new_qty
+            if new_qty > LARGE_ORDER_SPLIT_THRESHOLD:
+                st.session_state[k_enable_split] = True
+        if "is_veg" in queued_updates:
+            new_veg = bool(queued_updates["is_veg"])
+            st.session_state[k_veg] = new_veg
+            st.session_state[k_diet_sel] = "Vegetarian" if new_veg else "Non-Vegetarian"
+        if "perish" in queued_updates:
+            st.session_state[k_perish] = (
+                "non_perishable" if str(queued_updates["perish"]) == "non_perishable" else "perishable"
+            )
+        if "safe_hours" in queued_updates:
+            st.session_state[k_safe] = float(queued_updates["safe_hours"])
+        if "expiry_ok" in queued_updates:
+            st.session_state[k_expiry_ok] = bool(queued_updates["expiry_ok"])
+        if "enable_split" in queued_updates:
+            st.session_state[k_enable_split] = bool(queued_updates["enable_split"])
+        st.session_state[pending_apply_key] = None
+
     pending_food_key = f"{prefix}_pending_food_fix"
     if st.session_state.get(pending_food_key):
         st.session_state[k_food] = str(st.session_state[pending_food_key])
@@ -257,7 +291,10 @@ def render_surplus_composer(
 
     pending_qty_key = f"{prefix}_pending_qty_apply"
     if st.session_state.get(pending_qty_key) is not None:
-        st.session_state[k_qty] = int(st.session_state[pending_qty_key])
+        applied_qty = max(5, min(600, int(st.session_state[pending_qty_key])))
+        st.session_state[k_qty] = applied_qty
+        if applied_qty > LARGE_ORDER_SPLIT_THRESHOLD:
+            st.session_state[k_enable_split] = True
         st.session_state[pending_qty_key] = None
 
     st.markdown(
@@ -324,8 +361,13 @@ def render_surplus_composer(
     in_col, media_col = st.columns([1.6, 1.1])
     with in_col:
         st.caption("Primary Voice Intake — Free Live Browser Dictation (English / Kannada / Hindi · Zero API Quota)")
+        resolved_theme = (
+            theme_mode
+            or st.session_state.get("theme_mode")
+            or str(st.session_state.get("theme_label", "light")).lower()
+        )
         render_browser_voice_dictation_widget(
-            theme_mode=st.session_state.get("theme_mode", "light"),
+            theme_mode="dark" if resolved_theme == "dark" else "light",
         )
         donor_note = st.text_area(
             "Surplus Food Note (Paste Dictated Speech or Type in English, Kannada, or Hindi)",
@@ -355,13 +397,15 @@ def render_surplus_composer(
                             )
                         if v_res.get("ok"):
                             v_data = v_res.get("parsed") if isinstance(v_res.get("parsed"), dict) else v_res
-                            st.session_state[k_note] = v_res.get("transcript") or donor_note
-                            st.session_state[k_food] = str(v_data.get("food_name") or v_res.get("food_name") or st.session_state[k_food])
-                            st.session_state[k_veg] = bool(v_data.get("is_veg", True))
-                            st.session_state[k_qty] = max(5, min(600, int(v_data.get("quantity", 40))))
-                            st.session_state[k_perish] = str(v_data.get("perishability_type", "perishable"))
-                            st.session_state[k_safe] = float(v_data.get("safe_hours", 4.0))
-                            st.session_state[k_expiry_ok] = False
+                            st.session_state[pending_apply_key] = {
+                                "note": v_res.get("transcript") or donor_note,
+                                "food": str(v_data.get("food_name") or v_res.get("food_name") or st.session_state[k_food]),
+                                "is_veg": bool(v_data.get("is_veg", True)),
+                                "qty": max(5, min(600, int(v_data.get("quantity", 40)))),
+                                "perish": str(v_data.get("perishability_type", "perishable")),
+                                "safe_hours": float(v_data.get("safe_hours", 4.0)),
+                                "expiry_ok": False,
+                            }
                             st.session_state[k_status] = (
                                 "success" if v_res.get("provider") in ("gemini", "groq") else "info",
                                 v_res["message"],
@@ -414,12 +458,14 @@ def render_surplus_composer(
                 offline_mode=offline_mode,
             )
         if parsed["ok"]:
-            st.session_state[k_food] = parsed["food_name"]
-            st.session_state[k_veg] = bool(parsed["is_veg"])
-            st.session_state[k_qty] = max(5, min(600, int(parsed["quantity"])))
-            st.session_state[k_perish] = parsed.get("perishability_type", "perishable")
-            st.session_state[k_safe] = float(parsed["safe_hours"])
-            st.session_state[k_expiry_ok] = False
+            st.session_state[pending_apply_key] = {
+                "food": parsed["food_name"],
+                "is_veg": bool(parsed["is_veg"]),
+                "qty": max(5, min(600, int(parsed["quantity"]))),
+                "perish": parsed.get("perishability_type", "perishable"),
+                "safe_hours": float(parsed["safe_hours"]),
+                "expiry_ok": False,
+            }
             st.session_state[k_status] = (
                 "success" if parsed["source"] in ("gemini_direct", "groq_backup") else "info",
                 parsed["message"],
@@ -526,8 +572,7 @@ def render_surplus_composer(
     diet_label = fc3.selectbox(
         "Diet Type",
         options=["Vegetarian", "Non-Vegetarian"],
-        index=0 if st.session_state[k_veg] else 1,
-        key=f"{prefix}_diet_sel",
+        key=k_diet_sel,
     )
     is_veg_val = diet_label == "Vegetarian"
     st.session_state[k_veg] = is_veg_val
@@ -660,16 +705,28 @@ def render_surplus_composer(
                 use_container_width=True,
                 key=f"{prefix}_refine_expiry_ai",
             ):
-                ai_exp = suggest_expiry_window(
-                    food_name=food_item_val,
-                    perishability_type=perish_choice,
-                    storage_mode=storage_mode_val,
-                    is_veg=is_veg_val,
-                    use_ai=True,
-                    offline_mode=offline_mode,
-                )
+                with st.spinner("Refining expiry window with AI..."):
+                    ai_exp = suggest_expiry_window(
+                        food_name=food_item_val,
+                        perishability_type=perish_choice,
+                        storage_mode=storage_mode_val,
+                        is_veg=is_veg_val,
+                        use_ai=True,
+                        offline_mode=offline_mode,
+                    )
                 ai_exp["_sig"] = exp_sig
                 st.session_state[exp_cache_key] = ai_exp
+                if ai_exp.get("provider") in ("gemini", "groq"):
+                    st.session_state[k_status] = (
+                        "success",
+                        f"Expiry window refined via {ai_exp['provider'].title()} AI ({ai_exp['recommended_hours']:g}h).",
+                    )
+                else:
+                    fb = ai_exp.get("fallback_reason") or "no_gemini_key"
+                    st.session_state[k_status] = (
+                        "info",
+                        f"AI expiry refinement fell back to FSSAI rules ({fb.replace('_', ' ')}): {ai_exp['recommended_hours']:g}h recommended.",
+                    )
                 st.rerun()
 
     safe_hours_val = float(
@@ -702,13 +759,18 @@ def render_surplus_composer(
         force_split=False,
         db_path=DEFAULT_DB_PATH,
     )
-    should_recommend_split = bool(split_preview["recommended"]) or quantity_val > LARGE_ORDER_SPLIT_THRESHOLD
+    should_recommend_split = bool(split_preview.get("recommended")) or quantity_val > LARGE_ORDER_SPLIT_THRESHOLD
+    prev_auto_split = st.session_state.get(k_split_auto_prev)
+    if k_enable_split not in st.session_state:
+        st.session_state[k_enable_split] = should_recommend_split
+    elif should_recommend_split and prev_auto_split is False:
+        st.session_state[k_enable_split] = True
+    st.session_state[k_split_auto_prev] = should_recommend_split
 
     use_multi_split = st.checkbox(
         f"Split this batch across multiple verified Mysuru NGOs "
         f"(auto-recommended above {LARGE_ORDER_SPLIT_THRESHOLD} portions or single-NGO capacity)",
-        value=should_recommend_split,
-        key=f"{prefix}_enable_split",
+        key=k_enable_split,
     )
 
     custom_splits_payload: list[dict[str, int]] | None = None
@@ -726,8 +788,12 @@ def render_surplus_composer(
         )
         allocs = forced_plan.get("allocations", [])
         if len(allocs) >= 2:
+            split_reason_txt = forced_plan.get(
+                "reason",
+                f"Prepared a multi-NGO split across {len(allocs)} verified Mysuru NGOs ({quantity_val} portions total).",
+            )
             render_callout(
-                f"{forced_plan['reason']} Adjust any partner's portions below if you want a custom split.",
+                f"{split_reason_txt} Adjust any partner's portions below if you want a custom split.",
                 kind="info",
                 title="Interactive Multi-NGO Split Preview",
             )
@@ -735,7 +801,8 @@ def render_surplus_composer(
             sp_cols = st.columns(min(3, len(allocs)))
             for idx, alloc in enumerate(allocs):
                 col = sp_cols[idx % len(sp_cols)]
-                max_for_ngo = max(int(alloc["quantity"]), min(quantity_val, int(alloc["max_assignable"])))
+                raw_cap = alloc.get("max_assignable", alloc.get("max_capacity", quantity_val))
+                max_for_ngo = max(int(alloc["quantity"]), min(quantity_val, int(raw_cap)))
                 val_q = int(
                     col.number_input(
                         f"{alloc['ngo_name']} (~{alloc['distance_km']:.1f} km · max {max_for_ngo})",
@@ -786,7 +853,11 @@ def render_surplus_composer(
         disabled=submit_disabled,
         key=f"{prefix}_submit_dispatch",
     ):
-        final_check = validate_food_name_and_suggest(food_item_val, perishability_type=perish_choice)
+        final_check = validate_food_name_and_suggest(
+            food_item_val,
+            perishability_type=perish_choice,
+            offline_mode=offline_mode,
+        )
         if not final_check.get("is_valid"):
             render_callout(final_check.get("reason", "Invalid food name."), kind="danger", title="Food Name Blocked")
         elif not expiry_approved_val:
@@ -981,7 +1052,7 @@ def render_donor_portal(
                 80,
                 True,
                 48.0,
-                storage_mode="Sealed Dry Ambient",
+                storage_mode="Sealed Dry Goods (Ambient)",
                 perishability_type="non_perishable",
             )
             quick_res = (ok, msg)
@@ -999,6 +1070,7 @@ def render_donor_portal(
             donor_options=None,
             redirect_nav_key="donor_nav_section",
             redirect_section="Active Dispatches",
+            theme_mode=theme_mode,
         )
 
     elif section == "Active Dispatches":
@@ -1127,7 +1199,7 @@ def render_donor_portal(
                     st.rerun()
 
                 wa_claimed_url = build_whatsapp_dispatch_url(
-                    phone=accepted.get("ngo_contact_phone"),
+                    recipient_phone=str(accepted.get("ngo_contact_phone") or ""),
                     listing_id=lid,
                     donor_name=donor_name,
                     donor_location=item["location"],
@@ -1137,9 +1209,10 @@ def render_donor_portal(
                     perishability_type=str(item.get("perishability_type") or "perishable"),
                     ngo_name=accepted["ngo_name"],
                     handover_pin=item.get("handover_pin"),
-                    pickup_deadline=p_label,
+                    pickup_deadline=item.get("pickup_deadline") or p_label,
                     donor_lat=item.get("latitude"),
                     donor_lng=item.get("longitude"),
+                    stage="Claimed Pickup",
                 )
                 render_whatsapp_link_button(
                     wa_claimed_url,
@@ -1164,10 +1237,10 @@ def render_donor_portal(
                         {"label": "Safe-Until Window", "value": safe_label, "sub": "FSSAI confirmed", "tone": "warn" if mins_left <= 60 else "positive"},
                     ]
                 )
-                target_phone = pending_p.get("ngo_contact_phone") if pending_p else None
+                target_phone = pending_p.get("ngo_contact_phone") if pending_p else ""
                 target_ngo = pending_p["ngo_name"] if pending_p else ""
                 wa_open_url = build_whatsapp_dispatch_url(
-                    phone=target_phone,
+                    recipient_phone=str(target_phone or ""),
                     listing_id=lid,
                     donor_name=donor_name,
                     donor_location=item["location"],
@@ -1178,6 +1251,7 @@ def render_donor_portal(
                     ngo_name=target_ngo,
                     donor_lat=item.get("latitude"),
                     donor_lng=item.get("longitude"),
+                    stage="Priority Offer" if target_ngo else "Open Broadcast",
                 )
                 render_whatsapp_link_button(
                     wa_open_url,
@@ -1599,7 +1673,7 @@ def render_ngo_portal(
                     render_callout(str(exc), kind="danger", title="Delivery Proof Error")
 
             ngo_wa_url = build_whatsapp_dispatch_url(
-                phone=None,
+                recipient_phone="",
                 listing_id=lid,
                 donor_name=pk["donor_name"],
                 donor_location=pk["donor_location"],
@@ -1609,9 +1683,10 @@ def render_ngo_portal(
                 perishability_type=str(pk.get("perishability_type") or "perishable"),
                 ngo_name=ngo["name"],
                 handover_pin=pk.get("handover_pin"),
-                pickup_deadline=p_label,
+                pickup_deadline=pk.get("pickup_deadline") or p_label,
                 donor_lat=pk.get("donor_lat"),
                 donor_lng=pk.get("donor_lng"),
+                stage="Claimed Pickup",
             )
             render_whatsapp_link_button(
                 ngo_wa_url,
@@ -1941,7 +2016,7 @@ def render_driver_portal(
             st.rerun()
 
         drv_wa_url = build_whatsapp_dispatch_url(
-            phone=active.get("ngo_contact_phone"),
+            recipient_phone=str(active.get("ngo_contact_phone") or ""),
             listing_id=lid,
             donor_name=active["donor_name"],
             donor_location=active["donor_location"],
@@ -1951,9 +2026,10 @@ def render_driver_portal(
             perishability_type=str(active.get("perishability_type") or "perishable"),
             ngo_name=active["ngo_name"],
             handover_pin=active.get("handover_pin"),
-            pickup_deadline=p_label,
+            pickup_deadline=active.get("pickup_deadline") or p_label,
             donor_lat=active.get("donor_lat"),
             donor_lng=active.get("donor_lng"),
+            stage="Driver En Route",
         )
         render_whatsapp_link_button(
             drv_wa_url,
