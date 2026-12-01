@@ -627,8 +627,9 @@ def _render_login_screen() -> None:
             unsafe_allow_html=True,
         )
     st.caption(
-        "Authenticate into your role workspace (Admin, Donor Kitchen, Verified/Pending NGO, or Volunteer Driver) "
-        "or use 1-click Demo Autofill for live walkthroughs."
+        "Pick your role and sign in, or use a demo account below."
+        if auth_mode == "Sign In"
+        else "Apply as a donor kitchen, NGO or driver. An Admin reviews every application."
     )
 
     if auth_mode == "Sign In":
@@ -689,7 +690,7 @@ def _render_login_screen() -> None:
                     st.session_state["login_feedback"] = (
                         "danger",
                         f"Invalid username or passcode for role **{role_display[selected_role]}**. "
-                        "Use a 1-click Demo Autofill button on the right to populate valid Mysuru demo credentials.",
+                        "Check your details, or pick a demo account from the list below the form.",
                     )
                     st.rerun()
                 else:
@@ -797,11 +798,15 @@ def _render_login_screen() -> None:
                 render_callout(str(exc), kind="danger", title="Registration Error")
 
     # ---- Quick demo sign-in (same autofill buttons and keys) ----
-    st.markdown('<div class="sl-section-title">2. Quick Demo Sign-In (1-Click Autofill)</div>', unsafe_allow_html=True)
-    demo_accounts = get_demo_accounts(role=selected_role, db_path=DEFAULT_DB_PATH)
-    st.caption(
-        f"Click any Mysuru {role_display[selected_role]} account below to autofill its username & demo passcode, then click Sign In."
-    )
+    demo_accounts = []
+    if auth_mode == "Sign In":
+        st.markdown('<div class="sl-section-title">Quick demo sign-in</div>', unsafe_allow_html=True)
+        demo_accounts = get_demo_accounts(role=selected_role, db_path=DEFAULT_DB_PATH)
+        st.caption(
+            f"Choose a {role_display[selected_role]} demo account to fill in its username and passcode, then press Sign In."
+        )
+        if not demo_accounts:
+            st.caption("No demo accounts for this role. Use Reset Demo Data in the sidebar.")
 
     demo_cols = st.columns(2)
     for acc_idx, acc in enumerate(demo_accounts[:6]):

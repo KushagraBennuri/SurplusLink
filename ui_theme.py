@@ -68,11 +68,11 @@ THEMES: dict[str, dict[str, str]] = {
         "text_primary": "#F8FAFC",
         "text_secondary": "#CBD5E1",
         "text_muted": "#94A3B8",
-        "accent": "#0284C7",
-        "accent_hover": "#0369A1",
+        "accent": "#0369A1",
+        "accent_hover": "#075985",
         "accent_text": "#FFFFFF",
         "accent_soft": "#0C2538",
-        "accent_border": "#0369A1",
+        "accent_border": "#0EA5E9",
         "warn": "#F59E0B",
         "warn_soft": "#2A1F0D",
         "warn_border": "#92400E",
@@ -89,8 +89,8 @@ THEMES: dict[str, dict[str, str]] = {
         "chart_baseline": "#475569",
         "chart_grid": "#1E293B",
         "chart_axis": "#94A3B8",
-        "cta": "#0284C7",
-        "cta_hover": "#0369A1",
+        "cta": "#0369A1",
+        "cta_hover": "#075985",
         "cta_text": "#FFFFFF",
         "hero_bg": "#0C2538",
         "hero_ink": "#F8FAFC",
@@ -1085,6 +1085,27 @@ def inject_theme_css(mode: str) -> None:
         }}
         .sl-topbar-brand {{
           font-size: 1.6rem;
+        }}
+      }}
+
+      :focus-visible {{
+        outline: 3px solid var(--sl-accent-hi) !important;
+        outline-offset: 2px !important;
+      }}
+      .stButton > button:focus-visible,
+      [data-baseweb="tab"]:focus-visible,
+      [role="radio"]:focus-visible,
+      a:focus-visible {{
+        outline: 3px solid var(--sl-accent-hi) !important;
+        outline-offset: 2px !important;
+        box-shadow: none !important;
+      }}
+      @media (prefers-reduced-motion: reduce) {{
+        *, *::before, *::after {{
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+          scroll-behavior: auto !important;
         }}
       }}
 
