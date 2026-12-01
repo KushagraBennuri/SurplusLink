@@ -64,10 +64,15 @@ from db import (
     translate_sql_to_postgres,
     update_ngo_profile,
 )
+import intake_ai
 from intake_ai import (
+    HINDI_SAMPLE_NOTE,
     KANNADA_SAMPLE_NOTE,
+    build_browser_voice_dictation_html,
     estimate_portions_from_input,
+    get_active_gemini_model,
     parse_surplus_intake,
+    reset_model_cache,
     suggest_expiry_window,
     transcribe_voice_intake,
     validate_food_name_and_suggest,
@@ -1517,6 +1522,182 @@ def test_postgres_sql_translation_and_pwa_assets() -> None:
         assert header == b"\x89PNG\r\n\x1a\n", f"Invalid PNG header for {icon_name}"
 
 
+def test_gemini_404_auto_discovery_and_single_call_voice() -> None:
+    """Verify 404 NOT_FOUND triggers models.list() auto-discovery, caches the working model, and handles single-call voice extraction."""
+    import json as _json
+    import types as _pytypes
+
+    class _FakeType:
+        OBJECT = "OBJECT"
+        STRING = "STRING"
+        BOOLEAN = "BOOLEAN"
+        INTEGER = "INTEGER"
+        NUMBER = "NUMBER"
+        ARRAY = "ARRAY"
+
+    class _FakeSchema:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakeConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakePart:
+        @staticmethod
+        def from_text(text: str):
+            return {"text": text}
+
+        @staticmethod
+        def from_bytes(data: bytes, mime_type: str):
+            return {"bytes": len(data), "mime_type": mime_type}
+
+    class _FakeModelInfo:
+        def __init__(self, name: str, actions: list[str]):
+            self.name = name
+            self.supported_actions = actions
+
+    call_log: list[str] = []
+    list_calls = {"count": 0}
+
+    class _FakeModelsAPI:
+        def list(self):
+            list_calls["count"] += 1
+            return [
+                _FakeModelInfo("models/gemini-1.5-flash", ["generateContent"]),
+                _FakeModelInfo("models/gemini-2.0-flash", ["generateContent"]),
+                _FakeModelInfo("models/text-embedding-004", ["embedContent"]),
+                _FakeModelInfo("models/gemini-2.5-flash", ["generateContent"]),
+            ]
+
+        def generate_content(self, model: str, contents, config=None):
+            call_log.append(model)
+            if model != "gemini-2.5-flash":
+                raise RuntimeError(f"404 NOT_FOUND. models/{model} is not found for API version v1beta.")
+
+            class _Resp:
+                text = _json.dumps(
+                    {
+                        "transcript": "50 plate dal tadka aur jeera rice 4 ghante safe",
+                        "food_name": "Dal Tadka & Jeera Rice",
+                        "is_veg": True,
+                        "quantity": 50,
+                        "safe_hours": 4.0,
+                        "perishability_type": "perishable",
+                    }
+                )
+
+            return _Resp()
+
+    class _FakeClient:
+        def __init__(self):
+            self.models = _FakeModelsAPI()
+
+    fake_google = _pytypes.ModuleType("google")
+    fake_genai = _pytypes.ModuleType("google.genai")
+    fake_types = _pytypes.ModuleType("google.genai.types")
+    fake_types.Type = _FakeType
+    fake_types.Schema = _FakeSchema
+    fake_types.GenerateContentConfig = _FakeConfig
+    fake_types.Part = _FakePart
+    fake_genai.types = fake_types
+    fake_google.genai = fake_genai
+
+    orig_google = sys.modules.get("google")
+    orig_genai = sys.modules.get("google.genai")
+    orig_types = sys.modules.get("google.genai.types")
+    orig_make = intake_ai._make_gemini_client
+    orig_key = intake_ai._has_valid_gemini_key
+
+    try:
+        reset_model_cache()
+        sys.modules["google"] = fake_google
+        sys.modules["google.genai"] = fake_genai
+        sys.modules["google.genai.types"] = fake_types
+        intake_ai._make_gemini_client = lambda api_key: _FakeClient()
+        intake_ai._has_valid_gemini_key = lambda: "fake-test-key"
+
+        # 1st call: default model 404s -> triggers models.list() -> skips deprecated 1.5/2.0 -> picks gemini-2.5-flash
+        v_res = transcribe_voice_intake(audio_bytes=b"RIFF0000WAVEfmt ", audio_mime="audio/wav")
+        assert v_res["ok"] is True
+        assert v_res["model_used"] == "gemini-2.5-flash"
+        assert v_res["food_name"] == "Dal Tadka & Jeera Rice"
+        assert v_res["parsed"]["food_name"] == "Dal Tadka & Jeera Rice"
+        assert v_res["quantity"] == 50
+        assert v_res["is_veg"] is True
+        assert list_calls["count"] == 1
+        assert get_active_gemini_model() == "gemini-2.5-flash"
+
+        # 2nd call: uses cached gemini-2.5-flash directly on first try with zero extra 404s or list() calls
+        before_len = len(call_log)
+        p_res = parse_surplus_intake("50 plate dal tadka")
+        assert p_res["ok"] is True
+        assert p_res["model_used"] == "gemini-2.5-flash"
+        assert call_log[before_len:] == ["gemini-2.5-flash"]
+        assert list_calls["count"] == 1
+    finally:
+        reset_model_cache()
+        intake_ai._make_gemini_client = orig_make
+        intake_ai._has_valid_gemini_key = orig_key
+        if orig_google is None:
+            sys.modules.pop("google", None)
+        else:
+            sys.modules["google"] = orig_google
+        if orig_genai is None:
+            sys.modules.pop("google.genai", None)
+        else:
+            sys.modules["google.genai"] = orig_genai
+        if orig_types is None:
+            sys.modules.pop("google.genai.types", None)
+        else:
+            sys.modules["google.genai.types"] = orig_types
+
+
+def test_hindi_and_hinglish_intake_and_food_validator() -> None:
+    """Verify offline Hindi (Devanagari + numerals) and Hinglish parsing plus Devanagari food-name acceptance."""
+    hi_sample = parse_surplus_intake(HINDI_SAMPLE_NOTE)
+    assert hi_sample["ok"] is True
+    assert hi_sample["quantity"] == 50
+    assert hi_sample["safe_hours"] == 4.0
+    assert hi_sample["is_veg"] is True
+    assert hi_sample["detected_language"] == "Hindi"
+
+    hi_nonveg = parse_surplus_intake("६० प्लेट चिकन बिरयानी ३ घंटे सुरक्षित")
+    assert hi_nonveg["ok"] is True
+    assert hi_nonveg["quantity"] == 60
+    assert hi_nonveg["is_veg"] is False
+    assert hi_nonveg["safe_hours"] == 3.0
+
+    hinglish = parse_surplus_intake("45 thali dal chawal aur paneer sabzi 4 ghante safe")
+    assert hinglish["ok"] is True
+    assert hinglish["quantity"] == 45
+    assert hinglish["is_veg"] is True
+    assert "Hinglish" in hinglish["detected_language"]
+
+    hi_dry = parse_surplus_intake("100 पैकेट सूखा राशन आटा बिस्कुट 48 घंटे")
+    assert hi_dry["ok"] is True
+    assert hi_dry["perishability_type"] == "non_perishable"
+    assert hi_dry["safe_hours"] == 48.0
+
+    hi_valid = validate_food_name_and_suggest("पनीर बटर मसाला", perishability_type="perishable")
+    assert hi_valid["is_valid"] is True
+
+
+def test_browser_voice_dictation_widget_html() -> None:
+    """Verify free Web Speech API live dictation widget supports English, Kannada, Hindi with zero innerHTML."""
+    light_html = build_browser_voice_dictation_html("light")
+    dark_html = build_browser_voice_dictation_html("dark")
+    for doc in (light_html, dark_html):
+        assert "en-IN" in doc
+        assert "kn-IN" in doc
+        assert "hi-IN" in doc
+        assert "SpeechRecognition" in doc
+        assert "textContent" in doc
+        assert "innerHTML" not in doc
+    assert "#059669" in light_html
+    assert "#38BDF8" in dark_html
+
+
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
@@ -1549,6 +1730,9 @@ if __name__ == "__main__":
         test_voice_fallback_and_portion_estimation,
         test_whatsapp_dispatch_url_and_osrm_live_gps_map,
         test_postgres_sql_translation_and_pwa_assets,
+        test_gemini_404_auto_discovery_and_single_call_voice,
+        test_hindi_and_hinglish_intake_and_food_validator,
+        test_browser_voice_dictation_widget_html,
     ]
     for fn in tests:
         fn()

@@ -38,6 +38,9 @@ if (
     not hasattr(_intake_mod, "validate_food_name_and_suggest")
     or not hasattr(_intake_mod, "transcribe_voice_intake")
     or not hasattr(_intake_mod, "estimate_portions_from_input")
+    or not hasattr(_intake_mod, "HINDI_SAMPLE_NOTE")
+    or not hasattr(_intake_mod, "get_active_gemini_model")
+    or not hasattr(_intake_mod, "build_browser_voice_dictation_html")
 ):
     _intake_mod = importlib.reload(_intake_mod)
 if "perishability_type" not in inspect.signature(_ml_mod.rank_ngos_with_ml).parameters:
@@ -47,6 +50,7 @@ if not hasattr(_osm_mod, "build_osm_directions_url"):
 if (
     not hasattr(_ui_theme_mod, "render_pwa_install_and_offline_widget")
     or not hasattr(_ui_theme_mod, "render_whatsapp_link_button")
+    or not hasattr(_ui_theme_mod, "render_browser_voice_dictation_widget")
 ):
     _ui_theme_mod = importlib.reload(_ui_theme_mod)
 if not hasattr(_portal_mod, "render_surplus_composer"):

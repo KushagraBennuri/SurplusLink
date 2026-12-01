@@ -11,23 +11,56 @@ import os
 import re
 from typing import Any
 
-TIMEOUT_SECONDS = 8
+TIMEOUT_SECONDS = 12
 GEMINI_MODEL = "gemini-4-hydrogen"
-GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-transcribe"
+
+GEMINI_MODEL_CHAIN: tuple[str, ...] = (
+    "gemini-4-hydrogen",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+)
+
+_DISALLOWED_MODEL_SUBSTRINGS: tuple[str, ...] = (
+    "gemini-1.5",
+    "gemini-2.0",
+    "gemini-1.0",
+    "embedding",
+    "imagen",
+    "veo",
+    "lyria",
+    "genie",
+    "tts",
+    "-image",
+    "-live",
+    "aqa",
+    "bisection",
+    "robotics",
+    "computer-use",
+    "deep-research",
+    "decision",
+)
+
+_WORKING_MODEL_CACHE: dict[str, str] = {}
+_DISCOVERED_MODELS_CACHE: list[str] | None = None
 
 KANNADA_SAMPLE_NOTE = (
     "ನಮ್ಮ ಹೋಟೆಲ್‌ನಲ್ಲಿ 60 ಊಟ ಬಿಸಿ ಬಿಸಿ ಬಿಸಿಬೇಳೆ ಬಾತ್ ಮತ್ತು ಅನ್ನ ಸಾಂಬಾರ್ ಇದೆ, 3 ಗಂಟೆ ಸುರಕ್ಷಿತ"
 )
 
+HINDI_SAMPLE_NOTE = (
+    "हमारे किचन में 50 प्लेट गरम वेज पुलाव और दाल तड़का तैयार है, 4 घंटे तक सुरक्षित है"
+)
+
 SYSTEM_PROMPT = (
     "You extract surplus food donation details for Mysuru hotels, canteens, caterers, and grocery donors. "
-    "Inputs may be in English, Kannada script (ಕನ್ನಡ), or Kanglish (romanized Kannada), plus optional food photos. "
-    "Always translate and normalize food_name into clear, natural English (e.g., 'Bisi Bele Bath & Rice Sambar' or 'Sealed Sona Masoori Rice Bags'). "
+    "Inputs may be in English, Kannada script (ಕನ್ನಡ), Kanglish (romanized Kannada), Hindi script (हिन्दी), or Hinglish (romanized Hindi), plus optional food photos. "
+    "Always translate and normalize food_name into clear, natural English (e.g., 'Bisi Bele Bath & Rice Sambar', 'Veg Pulao & Dal Tadka', or 'Sealed Sona Masoori Rice Bags'). "
     "Return ONLY valid JSON matching these exact keys: "
     '{"food_name": string, "is_veg": boolean, "quantity": integer, "safe_hours": number, "perishability_type": "perishable" | "non_perishable"}. '
     "Use 'non_perishable' for sealed packaged dry goods, raw rice/grains, dal, biscuits, canned goods, tetra-pack milk/juice, or dry rations. "
     "Use 'perishable' for freshly cooked meals, curries, rice dishes, sweets, dairy, or cut produce. "
-    "Estimate realistic meal portions if given boxes/trays/kg/oota (e.g., 1 box/oota = 1 meal, 1 catering tray ~ 20 meals, 1 kg cooked ~ 4 meals, 1 kg raw rice/dal ~ 8 portions) "
+    "Estimate realistic meal portions if given boxes/trays/kg/oota/thali (e.g., 1 box/oota/thali = 1 meal, 1 catering tray ~ 20 meals, 1 kg cooked ~ 4 meals, 1 kg raw rice/dal ~ 8 portions) "
     "and realistic safe_hours (2 to 6 hours for perishable cooked food; 24 to 72 hours for non-perishable sealed goods). "
     "Never certify food safety—the human donor always reviews and confirms."
 )
@@ -53,6 +86,18 @@ NON_VEG_KEYWORDS = (
     "ಕೋಳಿ",
     "ನಾನ್ ವೆಜ್",
     "ನಾನ್-ವೆಜ್",
+    "चिकन",
+    "मटन",
+    "मछली",
+    "अंडा",
+    "अंडे",
+    "मांस",
+    "नॉन वेज",
+    "नॉन-वेज",
+    "anda",
+    "andaa",
+    "machli",
+    "murga",
 )
 
 NON_PERISHABLE_KEYWORDS = (
@@ -100,9 +145,23 @@ NON_PERISHABLE_KEYWORDS = (
     "ಪ್ಯಾಕೆಟ್",
     "ಬಿಸ್ಕತ್ತು",
     "ಒಣ ಧಾನ್ಯ",
+    "सूखा राशन",
+    "राशन",
+    "बिस्कुट",
+    "बिस्किट",
+    "आटा",
+    "कच्चा चावल",
+    "सूखी दाल",
+    "पैकेट",
+    "बंद पैकेट",
+    "अनाज",
+    "sukha rashan",
+    "rashan",
 )
 
 KANNADA_DIGITS = str.maketrans("೦೧೨೩೪೫೬೭೮೯", "0123456789")
+HINDI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+INDIC_DIGITS = str.maketrans("೦೧೨೩೪೫೬೭೮೯०१२३४५६७८९", "01234567890123456789")
 
 KANNADA_DISH_GLOSSARY: tuple[tuple[str, str, bool, str], ...] = (
     ("ಚಿಕನ್ ಬಿರಿಯಾನಿ", "Chicken Biryani", False, "perishable"),
@@ -125,6 +184,44 @@ KANNADA_DISH_GLOSSARY: tuple[tuple[str, str, bool, str], ...] = (
     ("ಬಿಸ್ಕತ್ತು", "Sealed Biscuit & Rusk Packs", True, "non_perishable"),
     ("ಊಟ", "South Indian Veg Meals", True, "perishable"),
 )
+
+HINDI_DISH_GLOSSARY: tuple[tuple[str, str, bool, str], ...] = (
+    ("चिकन बिरयानी", "Chicken Biryani", False, "perishable"),
+    ("मटन बिरयानी", "Mutton Biryani", False, "perishable"),
+    ("अंडा करी", "Egg Curry & Rice", False, "perishable"),
+    ("अंडा", "Egg Curry & Rice", False, "perishable"),
+    ("चिकन", "Chicken Curry & Rice", False, "perishable"),
+    ("वेज पुलाव", "Vegetable Pulao", True, "perishable"),
+    ("पुलाव", "Vegetable Pulao", True, "perishable"),
+    ("बिरयानी", "Vegetable Biryani", True, "perishable"),
+    ("दाल तड़का", "Dal Tadka", True, "perishable"),
+    ("दाल चावल", "Dal & Steamed Rice", True, "perishable"),
+    ("राजमा चावल", "Rajma Chawal", True, "perishable"),
+    ("छोले चावल", "Chole Chawal", True, "perishable"),
+    ("खिचड़ी", "Vegetable Khichdi", True, "perishable"),
+    ("पनीर", "Paneer Curry & Roti", True, "perishable"),
+    ("रोटी सब्ज़ी", "Roti & Sabzi", True, "perishable"),
+    ("रोटी सब्जी", "Roti & Sabzi", True, "perishable"),
+    ("रोटी", "Chapati / Roti", True, "perishable"),
+    ("सब्ज़ी", "Mixed Veg Sabzi", True, "perishable"),
+    ("सब्जी", "Mixed Veg Sabzi", True, "perishable"),
+    ("पूरी", "Poori & Aloo Sabzi", True, "perishable"),
+    ("दही चावल", "Curd Rice", True, "perishable"),
+    ("खीर", "Sweet Kheer", True, "perishable"),
+    ("हलवा", "Sweet Halwa", True, "perishable"),
+    ("सूखा राशन", "Sealed Dry Ration Kits", True, "non_perishable"),
+    ("राशन", "Sealed Dry Ration Kits", True, "non_perishable"),
+    ("बिस्कुट", "Sealed Biscuit & Rusk Packs", True, "non_perishable"),
+    ("बिस्किट", "Sealed Biscuit & Rusk Packs", True, "non_perishable"),
+    ("आटा", "Sealed Whole Wheat Atta Packs", True, "non_perishable"),
+    ("कच्चा चावल", "Sealed Raw Rice Bags", True, "non_perishable"),
+    ("दाल", "Dal Tadka", True, "perishable"),
+    ("चावल", "Steamed Rice", True, "perishable"),
+    ("थाली", "Indian Veg Thali Meals", True, "perishable"),
+    ("खाना", "Cooked Indian Veg Meals", True, "perishable"),
+)
+
+INDIC_DISH_GLOSSARY = KANNADA_DISH_GLOSSARY + HINDI_DISH_GLOSSARY
 
 # Canonical Mysuru / Indian food vocabulary for fast offline validation and suggestions
 KNOWN_PERISHABLE_DISHES: tuple[str, ...] = (
@@ -189,6 +286,7 @@ FOOD_WORD_LEXICON: frozenset[str] = frozenset(
         "juice", "water", "bottle", "bottles", "butter", "ghee", "jeera", "coconut", "mixed",
         "vegetable", "vegetables", "mushroom", "corn", "peas", "palak", "spinach", "bhindi",
         "brinjal", "vangi", "avial", "kootu", "khichdi", "kichadi", "bisibelebath",
+        "chawal", "sabji", "khana", "dahi", "rashan", "pulaav", "tandoori", "kulcha",
     }
 )
 
@@ -227,13 +325,185 @@ def _has_valid_gemini_key() -> str:
     return ""
 
 
+def reset_model_cache() -> None:
+    """Clear cached active and discovered Gemini models (useful for tests or secret changes)."""
+    global _DISCOVERED_MODELS_CACHE
+    _WORKING_MODEL_CACHE.clear()
+    _DISCOVERED_MODELS_CACHE = None
+
+
+def get_active_gemini_model() -> str:
+    """Return the currently resolved/configured shared Gemini model name."""
+    if _WORKING_MODEL_CACHE.get("multimodal"):
+        return _WORKING_MODEL_CACHE["multimodal"]
+    override = _get_secret("GEMINI_MODEL")
+    return override or GEMINI_MODEL
+
+
+def _candidate_models() -> list[str]:
+    """Build ordered, deduplicated list of active non-deprecated Gemini multimodal models."""
+    candidates: list[str] = []
+    cached = _WORKING_MODEL_CACHE.get("multimodal")
+    if cached:
+        candidates.append(cached)
+
+    override = _get_secret("GEMINI_MODEL")
+    if override and override not in candidates:
+        candidates.append(override)
+
+    if _DISCOVERED_MODELS_CACHE:
+        for discovered in _DISCOVERED_MODELS_CACHE:
+            if discovered not in candidates:
+                candidates.append(discovered)
+
+    for model_name in GEMINI_MODEL_CHAIN:
+        if model_name not in candidates:
+            candidates.append(model_name)
+    return candidates
+
+
+def _is_model_unavailable_error(exc: Exception) -> bool:
+    """Return True when Gemini responds with 404 NOT_FOUND or unsupported method for a model alias."""
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "404",
+            "not_found",
+            "not found",
+            "is not supported for generatecontent",
+            "is not supported for",
+            "model is not available",
+            "unknown model",
+        )
+    )
+
+
+def _make_gemini_client(api_key: str) -> Any:
+    """Create a google-genai Client configured for v1beta with standard telemetry header."""
+    from google import genai
+    from google.genai import types
+
+    try:
+        return genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                headers={"User-Agent": "aistudio-build"},
+            ),
+        )
+    except Exception:
+        try:
+            return genai.Client(
+                api_key=api_key,
+                http_options={"api_version": "v1beta", "headers": {"User-Agent": "aistudio-build"}},
+            )
+        except Exception:
+            return genai.Client(api_key=api_key)
+
+
+def _rank_discovered_model(name: str) -> tuple[int, str]:
+    """Rank discovered generateContent-capable models so fast general Flash/Hydrogen models come first."""
+    low = name.lower()
+    if "hydrogen" in low:
+        return (0, low)
+    if "flash" in low and "lite" not in low and "preview" not in low and "exp" not in low:
+        return (1, low)
+    if "flash" in low and "lite" not in low:
+        return (2, low)
+    if "flash-lite" in low:
+        return (3, low)
+    if "flash" in low:
+        return (4, low)
+    return (5, low)
+
+
+def _discover_models_from_api(client: Any) -> list[str]:
+    """Query client.models.list() once to discover exact active generateContent models on this API key."""
+    global _DISCOVERED_MODELS_CACHE
+    if _DISCOVERED_MODELS_CACHE is not None:
+        return list(_DISCOVERED_MODELS_CACHE)
+
+    discovered: list[str] = []
+    try:
+        for m in client.models.list():
+            raw_name = str(getattr(m, "name", "") or "").strip()
+            if not raw_name:
+                continue
+            short_name = raw_name.split("/")[-1]
+            low = short_name.lower()
+            if not low.startswith("gemini-"):
+                continue
+            if low == "gemini-pro" or any(bad in low for bad in _DISALLOWED_MODEL_SUBSTRINGS):
+                continue
+            actions = (
+                getattr(m, "supported_actions", None)
+                or getattr(m, "supported_generation_methods", None)
+                or []
+            )
+            if actions:
+                action_names = {str(a).lower() for a in actions}
+                if not any("generatecontent" in a for a in action_names):
+                    continue
+            if short_name not in discovered:
+                discovered.append(short_name)
+    except Exception:
+        discovered = []
+
+    discovered.sort(key=_rank_discovered_model)
+    _DISCOVERED_MODELS_CACHE = discovered
+    return list(discovered)
+
+
+def _run_with_model_fallback(
+    api_key: str,
+    call_fn: Any,
+) -> tuple[Any, str]:
+    """Run a Gemini call using the shared multimodal model, auto-discovering via models.list() on 404."""
+    client = _make_gemini_client(api_key)
+    tried: set[str] = set()
+    queue = list(_candidate_models())
+    discovered_checked = _DISCOVERED_MODELS_CACHE is not None
+    last_exc: Exception | None = None
+
+    while queue:
+        model_name = queue.pop(0)
+        if model_name in tried:
+            continue
+        tried.add(model_name)
+        try:
+            result = call_fn(client, model_name)
+            _WORKING_MODEL_CACHE["multimodal"] = model_name
+            return result, model_name
+        except Exception as exc:
+            last_exc = exc
+            if _is_model_unavailable_error(exc):
+                if _WORKING_MODEL_CACHE.get("multimodal") == model_name:
+                    _WORKING_MODEL_CACHE.pop("multimodal", None)
+                if not discovered_checked:
+                    discovered_checked = True
+                    live_models = _discover_models_from_api(client)
+                    # Put newly discovered live models at the front of the remaining queue
+                    queue = [m for m in live_models if m not in tried] + [m for m in queue if m not in live_models]
+                continue
+            raise
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No active Gemini models available for this API key.")
+
+
 def _detect_input_language(text: str) -> str:
-    """Detect whether the donor note contains Kannada script or romanized Kanglish."""
+    """Detect whether the donor note contains Kannada, Hindi, Kanglish, Hinglish, or English."""
     if any("\u0c80" <= ch <= "\u0cff" for ch in text):
         return "Kannada"
+    if any("\u0900" <= ch <= "\u097f" for ch in text):
+        return "Hindi"
     lower = text.lower()
     if any(tok in lower for tok in ("oota", "gante", "anna", "bisi bele", "chitranna", "mosaranna", "koli", "akki", "bele")):
         return "Kanglish / English"
+    if any(tok in lower for tok in ("ghante", "ghanta", "khana", "chawal", "roti", "sabzi", "sabji", "thali", "garam", "taiyar", "surakshit", "rashan")):
+        return "Hinglish / English"
     return "English"
 
 
@@ -289,8 +559,8 @@ def _normalize_payload(
 
 
 def _local_keyword_parse(text: str) -> dict[str, Any] | None:
-    """Offline fallback parser extracting dish, veg flag, perishability, quantity, and safe hours."""
-    cleaned = (text or "").strip().translate(KANNADA_DIGITS)
+    """Offline fallback parser extracting dish, veg flag, perishability, quantity, and safe hours (English/Kannada/Hindi)."""
+    cleaned = (text or "").strip().translate(INDIC_DIGITS)
     if not cleaned:
         return None
 
@@ -298,14 +568,17 @@ def _local_keyword_parse(text: str) -> dict[str, Any] | None:
     is_veg = not any(kw in lower or kw in cleaned for kw in NON_VEG_KEYWORDS)
     perish = _detect_perishability(cleaned)
 
-    # Days or hours extraction (English, Kanglish 'gante'/'dina', Kannada 'ಗಂಟೆ'/'ದಿನ')
-    days_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:days|day|dina|ದಿನ)\b", lower)
+    # Days or hours extraction (English, Kannada/Kanglish, Hindi/Hinglish)
+    days_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:days|day|dina|din)\b", lower)
+    if not days_match:
+        days_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:ದಿನ|दिन)", cleaned)
+
     hours_match = re.search(
-        r"(?:safe(?:\s+for)?\s+)?(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours|gante|ಗಂಟೆ)\b",
+        r"(?:safe(?:\s+for)?\s+)?(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours|gante|ghante|ghanta)\b",
         lower,
     )
     if not hours_match:
-        hours_match = re.search(r"(\d+(?:\.\d+)?)\s*ಗಂಟೆ", cleaned)
+        hours_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:ಗಂಟೆ|घंटे|घंटा|घन्टे)", cleaned)
 
     if days_match:
         safe_hours = float(days_match.group(1)) * 24.0
@@ -321,22 +594,22 @@ def _local_keyword_parse(text: str) -> dict[str, Any] | None:
 
     # Quantity extraction (avoid picking the safe-hours number if it appears after quantity)
     qty_match = re.search(
-        r"(\d+)\s*(?:boxes|box|plates|plate|portions|portion|servings|serving|meals|meal|packs|pack|packets|packet|bags|bag|cartons|carton|kg|trays|tray|handis|handi|vessels|vessel|oota|ಊಟ|ಪ್ಲೇಟ್|ಬಾಕ್ಸ್|ಪ್ಯಾಕೆಟ್|ಕೆಜಿ)",
+        r"(\d+)\s*(?:boxes|box|plates|plate|portions|portion|servings|serving|meals|meal|packs|pack|packets|packet|bags|bag|cartons|carton|kg|kilo|kilos|trays|tray|handis|handi|vessels|vessel|oota|thali|thalis|dabba|dibba|ಊಟ|ಪ್ಲೇಟ್|ಬಾಕ್ಸ್|ಪ್ಯಾಕೆಟ್|ಕೆಜಿ|थाली|प्लेट|डिब्बा|पैकेट|किलो|केजी)",
         cleaned,
         flags=re.IGNORECASE,
     )
     if not qty_match:
         for m in re.finditer(r"\b(\d+)\b", cleaned):
-            after = cleaned[m.end() : m.end() + 12].lower()
-            if not re.match(r"\s*(?:h|hr|hrs|hour|hours|day|days|gante|ಗಂಟೆ|ದಿನ)", after):
+            after = cleaned[m.end() : m.end() + 14].lower()
+            if not re.match(r"\s*(?:h|hr|hrs|hour|hours|day|days|gante|ghante|ghanta|dina|din|ಗಂಟೆ|ದಿನ|घंटे|घंटा|दिन)", after):
                 qty_match = m
                 break
     raw_num = int(qty_match.group(1)) if qty_match else 40
-    if qty_match and ("tray" in lower or "ಟ್ರೇ" in cleaned):
+    if qty_match and ("tray" in lower or "ಟ್ರೇ" in cleaned or "ट्रे" in cleaned):
         quantity = raw_num * 20
-    elif qty_match and ("handi" in lower or "vessel" in lower):
+    elif qty_match and ("handi" in lower or "vessel" in lower or "हांडी" in cleaned):
         quantity = raw_num * 35
-    elif qty_match and ("kg" in lower or "ಕೆಜಿ" in cleaned):
+    elif qty_match and ("kg" in lower or "kilo" in lower or "ಕೆಜಿ" in cleaned or "किलो" in cleaned or "केजी" in cleaned):
         quantity = raw_num * (8 if perish == "non_perishable" else 4)
     elif qty_match and ("bag" in lower or "carton" in lower):
         quantity = raw_num * 15
@@ -344,11 +617,12 @@ def _local_keyword_parse(text: str) -> dict[str, Any] | None:
         quantity = raw_num
     quantity = max(1, min(600, quantity))
 
-    # Kannada glossary matching
+    # Kannada + Hindi Indic script glossary matching
     matched_dishes: list[str] = []
-    for kn_term, en_label, dish_veg, dish_perish in KANNADA_DISH_GLOSSARY:
-        if kn_term in cleaned:
-            if kn_term == "ಊಟ" and matched_dishes:
+    generic_indic_terms = {"ಊಟ", "थाली", "खाना", "दाल", "चावल"}
+    for term, en_label, dish_veg, dish_perish in INDIC_DISH_GLOSSARY:
+        if term in cleaned:
+            if term in generic_indic_terms and matched_dishes:
                 continue
             if en_label not in matched_dishes:
                 matched_dishes.append(en_label)
@@ -360,7 +634,7 @@ def _local_keyword_parse(text: str) -> dict[str, Any] | None:
         food_name = " & ".join(matched_dishes[:2])
     else:
         dish_match = re.search(
-            r"(?:plates|boxes|portions|servings|meals|packs|packets|bags|cartons|trays|kg|oota)\s+(?:of\s+)?([a-zA-Z0-9&\-\s]+?)(?:,|ready|left|from|safe|cooked|sealed|\bat\b|\d+\s*(?:h|hr|hrs|hour|day|gante)|$)",
+            r"(?:plates|boxes|portions|servings|meals|packs|packets|bags|cartons|trays|kg|kilo|oota|thali|thalis)\s+(?:of\s+)?([a-zA-Z0-9&\-\s]+?)(?:,|ready|taiyar|left|from|safe|surakshit|cooked|sealed|\bat\b|\d+\s*(?:h|hr|hrs|hour|day|gante|ghante|ghanta|din)|$)",
             cleaned,
             flags=re.IGNORECASE,
         )
@@ -368,26 +642,31 @@ def _local_keyword_parse(text: str) -> dict[str, Any] | None:
             food_name = dish_match.group(1).strip(" .,-")
         else:
             stripped = re.sub(
-                r"^(?:we have|about|around|namdu|namma)?\s*\d+\s*(?:plates|boxes|portions|meals|packs|packets|bags|kg|oota)?\s*(?:of\s+)?",
+                r"^(?:we have|about|around|namdu|namma|hamare|humare)?\s*\d+\s*(?:plates|boxes|portions|meals|packs|packets|bags|kg|kilo|oota|thali|thalis)?\s*(?:of\s+)?",
                 "",
                 cleaned,
                 flags=re.IGNORECASE,
             )
             stripped = re.split(
-                r",|safe\s+for|cooked\s+|ready\s+now|\s+at\s+|\s+from\s+|\d+\s*(?:hr|hrs|hour|hours|day|days|gante|ಗಂಟೆ|ದಿನ)",
+                r",|safe\s+for|surakshit|cooked\s+|ready\s+now|taiyar|\s+at\s+|\s+from\s+|\d+\s*(?:hr|hrs|hour|hours|day|days|gante|ghante|ghanta|din|ಗಂಟೆ|ದಿನ|घंटे|घंटा|दिन)",
                 stripped,
                 flags=re.IGNORECASE,
             )[0]
             food_name = stripped.strip(" .,-")
 
-        if not food_name or any("\u0c80" <= ch <= "\u0cff" for ch in food_name):
+        has_non_latin_indic = any(
+            ("\u0c80" <= ch <= "\u0cff") or ("\u0900" <= ch <= "\u097f")
+            for ch in food_name
+        )
+        if not food_name or has_non_latin_indic:
             if perish == "non_perishable":
                 food_name = "Sealed Dry Ration & Grain Packs"
             else:
                 food_name = "Cooked Mysuru Surplus Meal" if is_veg else "Cooked Non-Veg Surplus Meal"
         else:
             food_name = " ".join(
-                w.capitalize() if w.lower() not in ("and", "&", "of") else w for w in food_name.split()
+                w.capitalize() if w.lower() not in ("and", "&", "of", "aur", "mattu") else ("&" if w.lower() in ("aur", "mattu") else w)
+                for w in food_name.split()
             )
 
     return {
@@ -404,43 +683,50 @@ def _call_gemini_direct(
     text: str,
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
-) -> dict[str, Any]:
-    """Call Google Gemini directly via google-genai SDK to parse English/Kannada text or food photo."""
-    from google import genai
+) -> tuple[dict[str, Any], str]:
+    """Call Google Gemini via shared model fallback to parse English/Kannada/Hindi text or food photo."""
     from google.genai import types
 
-    client = genai.Client(api_key=api_key)
     parts: list[Any] = [
         types.Part.from_text(
-            text=f"Extract surplus food details from this Mysuru donor note (English/Kannada/Kanglish):\n{text or 'See attached food photo.'}"
+            text=(
+                "Extract surplus food details from this Mysuru donor note "
+                "(English, Kannada, Kanglish, Hindi, or Hinglish):\n"
+                f"{text or 'See attached food photo.'}"
+            )
         )
     ]
     if image_bytes:
         parts.append(types.Part.from_bytes(data=image_bytes, mime_type=image_mime))
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=parts,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            response_mime_type="application/json",
-            response_schema=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "food_name": types.Schema(type=types.Type.STRING),
-                    "is_veg": types.Schema(type=types.Type.BOOLEAN),
-                    "quantity": types.Schema(type=types.Type.INTEGER),
-                    "safe_hours": types.Schema(type=types.Type.NUMBER),
-                    "perishability_type": types.Schema(type=types.Type.STRING),
-                },
-                required=["food_name", "is_veg", "quantity", "safe_hours", "perishability_type"],
-            ),
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        response_mime_type="application/json",
+        response_schema=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "food_name": types.Schema(type=types.Type.STRING),
+                "is_veg": types.Schema(type=types.Type.BOOLEAN),
+                "quantity": types.Schema(type=types.Type.INTEGER),
+                "safe_hours": types.Schema(type=types.Type.NUMBER),
+                "perishability_type": types.Schema(type=types.Type.STRING),
+            },
+            required=["food_name", "is_veg", "quantity", "safe_hours", "perishability_type"],
+        ),
+    )
+
+    response, used_model = _run_with_model_fallback(
+        api_key,
+        lambda client, model_name: client.models.generate_content(
+            model=model_name,
+            contents=parts,
+            config=config,
         ),
     )
     parsed = json.loads((response.text or "{}").strip())
     if not isinstance(parsed, dict):
         raise ValueError("Gemini returned non-object JSON.")
-    return parsed
+    return parsed, used_model
 
 
 def parse_surplus_intake(
@@ -475,14 +761,16 @@ def parse_surplus_intake(
                     image_bytes,
                     image_mime,
                 )
-                gemini_data = future.result(timeout=TIMEOUT_SECONDS)
+                gemini_data, used_model = future.result(timeout=TIMEOUT_SECONDS)
 
-            return _normalize_payload(
+            out = _normalize_payload(
                 gemini_data,
                 source="gemini_direct",
                 detected_language=detected_lang,
-                message=f"Auto-filled via Google Gemini ({detected_lang} intake). Review details and confirm safety below.",
+                message=f"Auto-filled via Google Gemini ({used_model} · {detected_lang} intake). Review details and confirm safety below.",
             )
+            out["model_used"] = used_model
+            return out
         except FuturesTimeoutError:
             local = _local_keyword_parse(cleaned_text)
             if local:
@@ -490,7 +778,7 @@ def parse_surplus_intake(
                     local,
                     source="local_fallback",
                     detected_language=detected_lang,
-                    message=f"Gemini timed out (>8s) — auto-filled via offline {detected_lang} fallback parser. Review and confirm safety below.",
+                    message=f"Gemini timed out (>{TIMEOUT_SECONDS}s) — auto-filled via offline {detected_lang} fallback parser. Review and confirm safety below.",
                 )
             return {
                 "ok": False,
@@ -577,13 +865,20 @@ def _heuristic_check_food_name(food_name: str, perishability_type: str = "perish
     if len(cleaned) < 3:
         return False, "Food item name is too short. Select a valid dish or packaged item below."
 
-    # Allow valid Kannada script names if they contain Kannada letters and at least 3 chars
+    # Allow valid Kannada or Devanagari Hindi script names if they contain >= 3 script letters
     has_kannada = any("\u0c80" <= ch <= "\u0cff" for ch in cleaned)
     if has_kannada:
         kn_chars = [ch for ch in cleaned if "\u0c80" <= ch <= "\u0cff"]
         if len(kn_chars) >= 3:
             return True, "Valid Kannada food item name."
         return False, "Food name contains incomplete Kannada text. Pick a valid item below."
+
+    has_hindi = any("\u0900" <= ch <= "\u097f" for ch in cleaned)
+    if has_hindi:
+        hi_chars = [ch for ch in cleaned if "\u0900" <= ch <= "\u097f"]
+        if len(hi_chars) >= 3:
+            return True, "Valid Hindi food item name."
+        return False, "Food name contains incomplete Hindi text. Pick a valid item below."
 
     letters_only = re.sub(r"[^a-zA-Z]", "", cleaned)
     if len(letters_only) < 3:
@@ -640,34 +935,36 @@ def _call_gemini_validate_food(
     food_name: str,
     perishability_type: str,
 ) -> dict[str, Any]:
-    from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=api_key)
     prompt = (
         f"Validate whether this surplus food donation item name is a genuine, clear food dish or packaged food item "
-        f"(category: {perishability_type}) for Mysuru, India.\n"
+        f"(category: {perishability_type}) for Mysuru, India (English, Kannada, or Hindi).\n"
         f"Input food name: '{food_name}'\n"
         "Reject gibberish, keyboard mash, test placeholders, random characters, non-food objects, or badly garbled typos. "
         "Always return 3 clean, realistic Mysuru food dish or packaged item suggestions (close corrections if it was a typo, or popular valid Mysuru items if gibberish)."
     )
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "is_valid": types.Schema(type=types.Type.BOOLEAN),
-                    "reason": types.Schema(type=types.Type.STRING),
-                    "suggestions": types.Schema(
-                        type=types.Type.ARRAY,
-                        items=types.Schema(type=types.Type.STRING),
-                    ),
-                },
-                required=["is_valid", "reason", "suggestions"],
-            ),
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "is_valid": types.Schema(type=types.Type.BOOLEAN),
+                "reason": types.Schema(type=types.Type.STRING),
+                "suggestions": types.Schema(
+                    type=types.Type.ARRAY,
+                    items=types.Schema(type=types.Type.STRING),
+                ),
+            },
+            required=["is_valid", "reason", "suggestions"],
+        ),
+    )
+    response, _ = _run_with_model_fallback(
+        api_key,
+        lambda client, model_name: client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=config,
         ),
     )
     parsed = json.loads((response.text or "{}").strip())
@@ -788,10 +1085,8 @@ def _call_gemini_expiry_advice(
     storage_mode: str,
     is_veg: bool,
 ) -> dict[str, Any]:
-    from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=api_key)
     prompt = (
         f"Recommend a conservative safe-to-eat / pickup window in hours for a Mysuru food rescue donation.\n"
         f"Dish/Item: {food_name}\n"
@@ -801,19 +1096,23 @@ def _call_gemini_expiry_advice(
         "For perishable cooked food return 1.5 to 6.0 hours. For non-perishable sealed dry goods return 24.0 to 72.0 hours. "
         "Provide a 1-sentence FSSAI-aware rationale. Human donor will review and approve."
     )
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "suggested_hours": types.Schema(type=types.Type.NUMBER),
-                    "rationale": types.Schema(type=types.Type.STRING),
-                },
-                required=["suggested_hours", "rationale"],
-            ),
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "suggested_hours": types.Schema(type=types.Type.NUMBER),
+                "rationale": types.Schema(type=types.Type.STRING),
+            },
+            required=["suggested_hours", "rationale"],
+        ),
+    )
+    response, _ = _run_with_model_fallback(
+        api_key,
+        lambda client, model_name: client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=config,
         ),
     )
     return json.loads((response.text or "{}").strip())
@@ -854,27 +1153,66 @@ def suggest_expiry_window(
 
 
 # =============================================================================
-# 3. KANNADA + ENGLISH VOICE-TO-TEXT INTAKE (gemini-3.5-transcribe)
+# 3. SINGLE-CALL MULTIMODAL VOICE-TO-JSON INTAKE (ENGLISH / KANNADA / HINDI)
 # =============================================================================
-def _call_gemini_transcribe(api_key: str, audio_bytes: bytes, audio_mime: str) -> str:
-    from google import genai
+def _call_gemini_voice_extract(
+    api_key: str,
+    audio_bytes: bytes,
+    audio_mime: str,
+) -> tuple[dict[str, Any], str]:
+    """Transcribe and extract structured surplus fields in ONE multimodal Gemini call."""
     from google.genai import types
 
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=GEMINI_TRANSCRIBE_MODEL,
-        contents=[
-            types.Part.from_text(
-                text=(
-                    "Transcribe this spoken Mysuru surplus food donation note accurately. "
-                    "The speaker may use Kannada, English, or mixed Kanglish. "
-                    "Return only the clean transcript text without extra commentary."
-                )
-            ),
-            types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime),
-        ],
+    prompt = (
+        "Listen carefully to this spoken Mysuru surplus food donation note. "
+        "The speaker may use English, Kannada (ಕನ್ನಡ), Kanglish, Hindi (हिन्दी), or Hinglish. "
+        "In a single JSON response, return:\n"
+        "- transcript: accurate clean transcript of what was spoken\n"
+        "- food_name: clear normalized English dish or packaged item name\n"
+        "- is_veg: boolean (true for vegetarian, false for chicken/mutton/fish/egg/meat)\n"
+        "- quantity: integer estimated adult meal portions (1 to 600)\n"
+        "- safe_hours: number (2 to 6 for cooked perishable food; 24 to 72 for sealed non-perishable dry goods)\n"
+        "- perishability_type: 'perishable' or 'non_perishable'"
     )
-    return (response.text or "").strip()
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        response_mime_type="application/json",
+        response_schema=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "transcript": types.Schema(type=types.Type.STRING),
+                "food_name": types.Schema(type=types.Type.STRING),
+                "is_veg": types.Schema(type=types.Type.BOOLEAN),
+                "quantity": types.Schema(type=types.Type.INTEGER),
+                "safe_hours": types.Schema(type=types.Type.NUMBER),
+                "perishability_type": types.Schema(type=types.Type.STRING),
+            },
+            required=[
+                "transcript",
+                "food_name",
+                "is_veg",
+                "quantity",
+                "safe_hours",
+                "perishability_type",
+            ],
+        ),
+    )
+    parts = [
+        types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime or "audio/wav"),
+        types.Part.from_text(text=prompt),
+    ]
+    response, used_model = _run_with_model_fallback(
+        api_key,
+        lambda client, model_name: client.models.generate_content(
+            model=model_name,
+            contents=parts,
+            config=config,
+        ),
+    )
+    parsed = json.loads((response.text or "{}").strip())
+    if not isinstance(parsed, dict):
+        raise ValueError("Gemini returned non-object voice JSON.")
+    return parsed, used_model
 
 
 def transcribe_voice_intake(
@@ -882,56 +1220,103 @@ def transcribe_voice_intake(
     audio_mime: str = "audio/wav",
     fallback_text: str = "",
 ) -> dict[str, Any]:
-    """Transcribe Kannada/English/Kanglish audio via gemini-3.5-transcribe and parse structured surplus fields."""
+    """Transcribe English/Kannada/Hindi audio and extract structured surplus fields in one multimodal call."""
     if not audio_bytes and not fallback_text.strip():
         return {
             "ok": False,
             "transcript": "",
+            "food_name": "",
+            "is_veg": True,
+            "quantity": 40,
+            "safe_hours": 4.0,
+            "perishability_type": "perishable",
+            "detected_language": "None",
+            "model_used": None,
             "parsed": None,
             "source": "no_audio",
-            "message": "Record a short Kannada or English voice note first, then click Transcribe & Auto-Fill.",
+            "message": "Record a short English, Kannada, or Hindi voice note first, or use Live Browser Dictation.",
         }
 
     transcript = fallback_text.strip()
-    transcribe_source = "fallback_text"
 
     if audio_bytes:
         gemini_key = _has_valid_gemini_key()
         if gemini_key:
             try:
                 with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(_call_gemini_transcribe, gemini_key, audio_bytes, audio_mime)
-                    transcript = future.result(timeout=TIMEOUT_SECONDS)
-                transcribe_source = "gemini_transcribe"
+                    future = executor.submit(_call_gemini_voice_extract, gemini_key, audio_bytes, audio_mime)
+                    raw_voice, used_model = future.result(timeout=TIMEOUT_SECONDS)
+
+                transcript_out = str(raw_voice.get("transcript") or transcript).strip()
+                detected_lang = _detect_input_language(transcript_out) if transcript_out else "Voice"
+                normalized = _normalize_payload(
+                    raw_voice,
+                    source="gemini_voice",
+                    detected_language=detected_lang,
+                    message=(
+                        f"Transcribed & auto-filled via Google Gemini ({used_model} · {detected_lang}): "
+                        f"\"{transcript_out}\""
+                        if transcript_out
+                        else f"Voice note auto-filled via Google Gemini ({used_model})."
+                    ),
+                )
+                normalized["model_used"] = used_model
+                return {
+                    **normalized,
+                    "transcript": transcript_out,
+                    "parsed": normalized,
+                }
             except Exception as exc:
                 if not transcript:
                     return {
                         "ok": False,
                         "transcript": "",
+                        "food_name": "",
+                        "is_veg": True,
+                        "quantity": 40,
+                        "safe_hours": 4.0,
+                        "perishability_type": "perishable",
+                        "detected_language": "Voice",
+                        "model_used": None,
                         "parsed": None,
                         "source": "transcribe_error",
-                        "message": f"Voice transcription could not reach Gemini ({exc}). Type your Kannada/English note or use a sample below.",
+                        "message": (
+                            f"Gemini voice extraction failed ({exc}). "
+                            "Use the free Live Browser Dictation button (English / Kannada / Hindi) or type your note below."
+                        ),
                     }
         elif not transcript:
             return {
                 "ok": False,
                 "transcript": "",
+                "food_name": "",
+                "is_veg": True,
+                "quantity": 40,
+                "safe_hours": 4.0,
+                "perishability_type": "perishable",
+                "detected_language": "Voice",
+                "model_used": None,
                 "parsed": None,
                 "source": "missing_api_key",
-                "message": "Audio captured! Configure GEMINI_API_KEY in secrets to enable live Kannada + English speech-to-text, or type/load a Kannada note below.",
+                "message": (
+                    "Audio captured! Configure GEMINI_API_KEY in secrets for server-side voice extraction, "
+                    "or use the free Live Browser Dictation (English / Kannada / Hindi) below."
+                ),
             }
 
     parsed = parse_surplus_intake(text=transcript)
+    msg = (
+        f"Transcribed ({parsed.get('detected_language', 'English/Kannada/Hindi')}): \"{transcript}\" — form auto-filled."
+        if parsed.get("ok")
+        else f"Transcribed text: \"{transcript}\" — review and complete the fields below."
+    )
     return {
-        "ok": bool(parsed.get("ok")),
+        **parsed,
         "transcript": transcript,
         "parsed": parsed,
-        "source": transcribe_source,
-        "message": (
-            f"Transcribed ({parsed.get('detected_language', 'English/Kannada')}): \"{transcript}\" — form auto-filled."
-            if parsed.get("ok")
-            else f"Transcribed text: \"{transcript}\" — review and complete the fields below."
-        ),
+        "model_used": parsed.get("model_used"),
+        "source": "fallback_text",
+        "message": msg,
     }
 
 
@@ -944,13 +1329,13 @@ def _local_portion_estimate(
     perishability_type: str = "perishable",
 ) -> dict[str, Any]:
     """Estimate portion count and min-max range from vessel/tray/weight hints offline."""
-    combined = f"{text or ''} {container_hint or ''}".strip().translate(KANNADA_DIGITS)
+    combined = f"{text or ''} {container_hint or ''}".strip().translate(INDIC_DIGITS)
     lower = combined.lower()
 
-    m_tray = re.search(r"(\d+)\s*(?:(?:large|full|big|steel|catering|deep|buffet|medium|half)\s+)*(?:trays|tray|ಟ್ರೇ)", lower)
-    m_handi = re.search(r"(\d+)\s*(?:(?:large|big|steel|heavy|catering|medium)\s+)*(?:handis|handi|degchis|degchi|vessels|vessel|pots|pot|drums|drum)", lower)
-    m_kg = re.search(r"(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilo|kilos|ಕೆಜಿ)", lower)
-    m_bag = re.search(r"(\d+)\s*(?:(?:large|big|sealed|dry|bulk|medium|small)\s+)*(?:bags|bag|sacks|sack|cartons|carton|boxes|box|packs|pack|packets|packet)", lower)
+    m_tray = re.search(r"(\d+)\s*(?:(?:large|full|big|steel|catering|deep|buffet|medium|half)\s+)*(?:trays|tray|ಟ್ರೇ|ट्रे)", lower)
+    m_handi = re.search(r"(\d+)\s*(?:(?:large|big|steel|heavy|catering|medium)\s+)*(?:handis|handi|degchis|degchi|vessels|vessel|pots|pot|drums|drum|हांडी)", lower)
+    m_kg = re.search(r"(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilo|kilos|ಕೆಜಿ|किलो|केजी)", lower)
+    m_bag = re.search(r"(\d+)\s*(?:(?:large|big|sealed|dry|bulk|medium|small)\s+)*(?:bags|bag|sacks|sack|cartons|carton|boxes|box|packs|pack|packets|packet|पैकेट|डिब्बा)", lower)
     m_num = re.search(r"\b(\d+)\b", lower)
 
     if m_tray:
@@ -1009,10 +1394,8 @@ def _call_gemini_portion_estimate(
     image_mime: str,
     perishability_type: str,
 ) -> dict[str, Any]:
-    from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=api_key)
     parts: list[Any] = [
         types.Part.from_text(
             text=(
@@ -1029,30 +1412,34 @@ def _call_gemini_portion_estimate(
     if image_bytes:
         parts.append(types.Part.from_bytes(data=image_bytes, mime_type=image_mime))
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=parts,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "estimated_portions": types.Schema(type=types.Type.INTEGER),
-                    "min_portions": types.Schema(type=types.Type.INTEGER),
-                    "max_portions": types.Schema(type=types.Type.INTEGER),
-                    "confidence": types.Schema(type=types.Type.STRING),
-                    "vessel_summary": types.Schema(type=types.Type.STRING),
-                    "reasoning": types.Schema(type=types.Type.STRING),
-                },
-                required=[
-                    "estimated_portions",
-                    "min_portions",
-                    "max_portions",
-                    "confidence",
-                    "vessel_summary",
-                    "reasoning",
-                ],
-            ),
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "estimated_portions": types.Schema(type=types.Type.INTEGER),
+                "min_portions": types.Schema(type=types.Type.INTEGER),
+                "max_portions": types.Schema(type=types.Type.INTEGER),
+                "confidence": types.Schema(type=types.Type.STRING),
+                "vessel_summary": types.Schema(type=types.Type.STRING),
+                "reasoning": types.Schema(type=types.Type.STRING),
+            },
+            required=[
+                "estimated_portions",
+                "min_portions",
+                "max_portions",
+                "confidence",
+                "vessel_summary",
+                "reasoning",
+            ],
+        ),
+    )
+    response, _ = _run_with_model_fallback(
+        api_key,
+        lambda client, model_name: client.models.generate_content(
+            model=model_name,
+            contents=parts,
+            config=config,
         ),
     )
     return json.loads((response.text or "{}").strip())
@@ -1104,3 +1491,326 @@ def estimate_portions_from_input(
         except Exception:
             pass
     return fallback
+
+
+# =============================================================================
+# 5. FREE IN-BROWSER WEB SPEECH API LIVE DICTATION (EN-IN / KN-IN / HI-IN)
+# =============================================================================
+def build_browser_voice_dictation_html(theme_mode: str = "light") -> str:
+    """Build a zero-cost Web Speech API dictation widget for English, Kannada, and Hindi (zero innerHTML)."""
+    is_dark = theme_mode == "dark"
+    bg_card = "#111827" if is_dark else "#F8FAFC"
+    bg_box = "#0B1120" if is_dark else "#FFFFFF"
+    border = "#334155" if is_dark else "#CBD5E1"
+    ink = "#F8FAFC" if is_dark else "#111827"
+    muted = "#94A3B8" if is_dark else "#475569"
+    accent = "#38BDF8" if is_dark else "#059669"
+    accent_ink = "#0B1120" if is_dark else "#FFFFFF"
+    danger = "#EF4444" if is_dark else "#DC2626"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: {ink};
+  }}
+  .sl-mic-card {{
+    background: {bg_card};
+    border: 1px solid {border};
+    border-radius: 10px;
+    padding: 12px;
+    transition: border-color 0.2s ease;
+  }}
+  .sl-mic-card.listening {{
+    border-color: {danger};
+    box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.18);
+  }}
+  .sl-mic-top {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }}
+  .sl-mic-title {{
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: {ink};
+  }}
+  .sl-mic-badge {{
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 6px;
+    border: 1px solid {border};
+    background: {bg_box};
+    color: {muted};
+  }}
+  .sl-mic-badge.live {{
+    color: {danger};
+    border-color: {danger};
+  }}
+  .sl-mic-controls {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 8px;
+  }}
+  .sl-mic-select {{
+    min-height: 44px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid {border};
+    background: {bg_box};
+    color: {ink};
+    font-size: 13px;
+    font-weight: 600;
+    flex: 1 1 155px;
+  }}
+  .sl-mic-btn {{
+    min-height: 48px;
+    padding: 0 14px;
+    border-radius: 8px;
+    border: 1px solid {accent};
+    background: {accent};
+    color: {accent_ink};
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    flex: 1 1 165px;
+  }}
+  .sl-mic-btn.recording {{
+    background: {danger};
+    border-color: {danger};
+    color: #FFFFFF;
+  }}
+  .sl-mic-btn-sec {{
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid {border};
+    background: {bg_box};
+    color: {ink};
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }}
+  .sl-mic-out {{
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid {border};
+    background: {bg_box};
+    color: {ink};
+    font-size: 13px;
+    line-height: 1.45;
+    margin-bottom: 8px;
+    word-break: break-word;
+  }}
+  .sl-mic-actions {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+  }}
+  .sl-mic-status {{
+    font-size: 12px;
+    color: {muted};
+    flex: 1 1 180px;
+  }}
+  .sl-mic-btn-group {{
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }}
+</style>
+</head>
+<body>
+<div class="sl-mic-card" id="mic-card">
+  <div class="sl-mic-top">
+    <span class="sl-mic-title">Free Live Browser Dictation (English / Kannada / Hindi)</span>
+    <span class="sl-mic-badge" id="mic-badge">READY</span>
+  </div>
+  <div class="sl-mic-controls">
+    <select class="sl-mic-select" id="mic-lang" aria-label="Dictation language">
+      <option value="en-IN">English (India)</option>
+      <option value="kn-IN">Kannada (ಕನ್ನಡ)</option>
+      <option value="hi-IN">Hindi (हिन्दी)</option>
+    </select>
+    <button type="button" class="sl-mic-btn" id="mic-toggle">Start Live Dictation</button>
+  </div>
+  <div class="sl-mic-out" id="mic-out">Tap Start Live Dictation and speak your surplus items, portions, and safe hours.</div>
+  <div class="sl-mic-actions">
+    <span class="sl-mic-status" id="mic-status">Works free in Chrome / Edge / Android without API quota.</span>
+    <div class="sl-mic-btn-group">
+      <button type="button" class="sl-mic-btn-sec" id="mic-send">Send to Note</button>
+      <button type="button" class="sl-mic-btn-sec" id="mic-copy">Copy</button>
+    </div>
+  </div>
+</div>
+<script>
+(function() {{
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const card = document.getElementById("mic-card");
+  const badge = document.getElementById("mic-badge");
+  const langEl = document.getElementById("mic-lang");
+  const toggleBtn = document.getElementById("mic-toggle");
+  const outEl = document.getElementById("mic-out");
+  const statusEl = document.getElementById("mic-status");
+  const sendBtn = document.getElementById("mic-send");
+  const copyBtn = document.getElementById("mic-copy");
+
+  let recognition = null;
+  let isListening = false;
+  let finalText = "";
+
+  function pushToParentTextarea(textValue) {{
+    if (!textValue) return false;
+    try {{
+      const pDoc = window.parent && window.parent.document;
+      if (!pDoc) return false;
+      const areas = pDoc.querySelectorAll("textarea");
+      let target = null;
+      for (let i = 0; i < areas.length; i++) {{
+        const aria = (areas[i].getAttribute("aria-label") || "").toLowerCase();
+        const ph = (areas[i].getAttribute("placeholder") || "").toLowerCase();
+        if (aria.indexOf("describe surplus") !== -1 || ph.indexOf("pulao") !== -1) {{
+          target = areas[i];
+          break;
+        }}
+      }}
+      if (!target && areas.length > 0) target = areas[0];
+      if (!target) return false;
+      const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, "value").set;
+      setter.call(target, textValue);
+      target.dispatchEvent(new Event("input", {{ bubbles: true }}));
+      target.dispatchEvent(new Event("change", {{ bubbles: true }}));
+      target.focus();
+      return true;
+    }} catch (_err) {{
+      return false;
+    }}
+  }}
+
+  function copyText(textValue) {{
+    if (!textValue) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {{
+      navigator.clipboard.writeText(textValue).then(function() {{
+        statusEl.textContent = "Transcript copied! Paste into the surplus description box above.";
+      }}).catch(function() {{
+        statusEl.textContent = "Select the transcript text above and paste it into the description box.";
+      }});
+    }} else {{
+      statusEl.textContent = "Select the transcript text above and paste it into the description box.";
+    }}
+  }}
+
+  if (!SpeechRec) {{
+    badge.textContent = "UNSUPPORTED";
+    toggleBtn.disabled = true;
+    statusEl.textContent = "Live browser dictation is unavailable in this browser. Use the audio recorder below.";
+  }} else {{
+    toggleBtn.addEventListener("click", function() {{
+      if (isListening && recognition) {{
+        recognition.stop();
+        return;
+      }}
+      finalText = "";
+      recognition = new SpeechRec();
+      recognition.lang = langEl.value || "en-IN";
+      recognition.continuous = true;
+      recognition.interimResults = true;
+
+      recognition.onstart = function() {{
+        isListening = true;
+        card.classList.add("listening");
+        badge.classList.add("live");
+        badge.textContent = "LISTENING";
+        toggleBtn.classList.add("recording");
+        toggleBtn.textContent = "Stop Dictation";
+        statusEl.textContent = "Listening (" + recognition.lang + ") — speak clearly now...";
+      }};
+
+      recognition.onresult = function(ev) {{
+        let interim = "";
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {{
+          const chunk = ev.results[i][0].transcript;
+          if (ev.results[i].isFinal) {{
+            finalText += (finalText ? " " : "") + chunk.trim();
+          }} else {{
+            interim += chunk;
+          }}
+        }}
+        const combined = (finalText + (interim ? " " + interim : "")).trim();
+        if (combined) {{
+          outEl.textContent = combined;
+        }}
+      }};
+
+      recognition.onerror = function(ev) {{
+        statusEl.textContent = "Microphone status: " + (ev.error || "unavailable") + ". Check mic permission or use audio clip below.";
+      }};
+
+      recognition.onend = function() {{
+        isListening = false;
+        card.classList.remove("listening");
+        badge.classList.remove("live");
+        badge.textContent = finalText ? "CAPTURED" : "READY";
+        toggleBtn.classList.remove("recording");
+        toggleBtn.textContent = "Start Live Dictation";
+        const captured = (finalText || outEl.textContent || "").trim();
+        if (captured && finalText) {{
+          const synced = pushToParentTextarea(captured);
+          statusEl.textContent = synced
+            ? "Sent directly to the Surplus Description box! Tap Auto-Fill Details below."
+            : "Captured! Tap Copy and paste into the Surplus Description box above.";
+        }}
+      }};
+
+      try {{
+        recognition.start();
+      }} catch (_e) {{
+        statusEl.textContent = "Could not start browser microphone. Use the recorded voice input below.";
+      }}
+    }});
+  }}
+
+  sendBtn.addEventListener("click", function() {{
+    const txt = (finalText || "").trim();
+    if (!txt) {{
+      statusEl.textContent = "Record a short phrase first before sending.";
+      return;
+    }}
+    const ok = pushToParentTextarea(txt);
+    statusEl.textContent = ok
+      ? "Applied to Surplus Description! Click Auto-Fill Details with Gemini AI."
+      : "Direct fill blocked by browser iframe policy — tap Copy and paste above.";
+  }});
+
+  copyBtn.addEventListener("click", function() {{
+    const txt = (finalText || "").trim();
+    if (!txt) {{
+      statusEl.textContent = "Record a short phrase first before copying.";
+      return;
+    }}
+    copyText(txt);
+  }});
+}})();
+</script>
+</body>
+</html>"""
+

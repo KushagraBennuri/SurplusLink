@@ -40,6 +40,7 @@ from db import (
     update_ngo_profile,
 )
 from intake_ai import (
+    HINDI_SAMPLE_NOTE,
     KANNADA_SAMPLE_NOTE,
     estimate_portions_from_input,
     parse_surplus_intake,
@@ -49,6 +50,7 @@ from intake_ai import (
 )
 from osm_map import render_mysuru_osm_map
 from ui_theme import (
+    render_browser_voice_dictation_widget,
     render_callout,
     render_kpi_grid,
     render_page_header,
@@ -257,19 +259,22 @@ def render_surplus_composer(
         st.session_state[pending_qty_key] = None
 
     st.markdown(
-        '<div class="sl-section-title">1. Voice, Multilingual Text &amp; Photo Portion Intake (English / Kannada / ಕನ್ನಡ)</div>',
+        '<div class="sl-section-title">1. Voice, Multilingual Text &amp; Photo Portion Intake (English / Kannada / Hindi)</div>',
         unsafe_allow_html=True,
     )
-    sm1, sm2, sm3 = st.columns(3)
-    if sm1.button("Load Kannada Sample (ಕನ್ನಡ)", use_container_width=True, key=f"{prefix}_load_kn"):
+    sm1, sm2, sm3, sm4 = st.columns(4)
+    if sm1.button("Kannada Sample (ಕನ್ನಡ)", use_container_width=True, key=f"{prefix}_load_kn"):
         st.session_state[k_note] = KANNADA_SAMPLE_NOTE
         st.rerun()
-    if sm2.button("Load 300-Meal Multi-NGO Split", use_container_width=True, key=f"{prefix}_load_split"):
+    if sm2.button("Hindi Sample (हिन्दी)", use_container_width=True, key=f"{prefix}_load_hi"):
+        st.session_state[k_note] = HINDI_SAMPLE_NOTE
+        st.rerun()
+    if sm3.button("300-Meal Multi-NGO Split", use_container_width=True, key=f"{prefix}_load_split"):
         st.session_state[k_note] = (
             "300 portions of wedding veg pulao and mysore pak ready now, hot held, safe for 4 hours"
         )
         st.rerun()
-    if sm3.button("Load Non-Perishable Dry Ration", use_container_width=True, key=f"{prefix}_load_dry"):
+    if sm4.button("Non-Perishable Dry Ration", use_container_width=True, key=f"{prefix}_load_dry"):
         st.session_state[k_note] = (
             "120 meal packs of sealed basmati rice, toor dal, and dry biscuits in unopened cartons, safe 48 hours"
         )
@@ -278,38 +283,42 @@ def render_surplus_composer(
     in_col, media_col = st.columns([1.6, 1.1])
     with in_col:
         donor_note = st.text_area(
-            "Describe surplus in English, Kannada (ಕನ್ನಡ), or Kanglish",
+            "Describe surplus in English, Kannada (ಕನ್ನಡ), or Hindi (हिन्दी)",
             key=k_note,
             placeholder="Example: 45 boxes of veg pulao ready now, OR 4 full catering trays of bisi bele bath",
             height=96,
         )
+        render_browser_voice_dictation_widget(
+            theme_mode=st.session_state.get("theme_mode", "light"),
+        )
         if hasattr(st, "audio_input"):
             audio_clip = st.audio_input(
-                "Voice Note (Kannada / ಕನ್ನಡ or English)",
+                "Or Record Audio Clip (Gemini Single-Call English / Kannada / Hindi)",
                 key=f"{prefix}_voice_in",
             )
             if audio_clip is not None:
                 if st.button("Transcribe Voice & Auto-Fill", type="secondary", use_container_width=True, key=f"{prefix}_voice_btn"):
-                    with st.spinner("Transcribing Kannada/English voice note with Gemini..."):
+                    with st.spinner("Transcribing & extracting English/Kannada/Hindi voice note with Gemini..."):
                         v_res = transcribe_voice_intake(
                             audio_bytes=audio_clip.getvalue(),
                             audio_mime=getattr(audio_clip, "type", "audio/wav") or "audio/wav",
                             fallback_text=donor_note,
                         )
                     if v_res.get("ok"):
+                        v_data = v_res.get("parsed") if isinstance(v_res.get("parsed"), dict) else v_res
                         st.session_state[k_note] = v_res.get("transcript") or donor_note
-                        st.session_state[k_food] = v_res["food_name"]
-                        st.session_state[k_veg] = bool(v_res["is_veg"])
-                        st.session_state[k_qty] = max(5, min(600, int(v_res["quantity"])))
-                        st.session_state[k_perish] = v_res.get("perishability_type", "perishable")
-                        st.session_state[k_safe] = float(v_res["safe_hours"])
+                        st.session_state[k_food] = str(v_data.get("food_name") or v_res.get("food_name") or st.session_state[k_food])
+                        st.session_state[k_veg] = bool(v_data.get("is_veg", True))
+                        st.session_state[k_qty] = max(5, min(600, int(v_data.get("quantity", 40))))
+                        st.session_state[k_perish] = str(v_data.get("perishability_type", "perishable"))
+                        st.session_state[k_safe] = float(v_data.get("safe_hours", 4.0))
                         st.session_state[k_expiry_ok] = False
                         st.session_state[k_status] = ("success", v_res["message"])
                     else:
                         st.session_state[k_status] = ("warn", v_res.get("message", "Could not transcribe audio."))
                     st.rerun()
         else:
-            st.caption("Voice recording requires Streamlit 1.40+; type Kannada (ಕನ್ನಡ) or English above.")
+            st.caption("Recorded audio requires Streamlit 1.40+; use Live Browser Dictation or type in English, Kannada, or Hindi above.")
 
     with media_col:
         uploaded_photo = st.file_uploader(

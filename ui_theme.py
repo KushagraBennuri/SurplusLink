@@ -1282,3 +1282,13 @@ def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
 </html>"""
     components.html(widget_html, height=132, scrolling=False)
 
+
+def render_browser_voice_dictation_widget(theme_mode: str = "light") -> None:
+    """Render the zero-cost in-browser Web Speech API live dictation control (English, Kannada, Hindi)."""
+    import streamlit.components.v1 as components
+    from intake_ai import build_browser_voice_dictation_html
+
+    widget_html = build_browser_voice_dictation_html(theme_mode=theme_mode)
+    components.html(widget_html, height=204, scrolling=False)
+
+
