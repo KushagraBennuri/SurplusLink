@@ -10,11 +10,14 @@ import streamlit as st
 from db import (
     DEFAULT_DB_PATH,
     FSSAI_STORAGE_MODES,
+    LARGE_ORDER_SPLIT_THRESHOLD,
     MYSURU_NEIGHBORHOOD_OPTIONS,
+    NON_PERISHABLE_STORAGE_MODES,
     PICKUP_WINDOW_MINUTES,
     assign_pickup_driver,
     build_audit_csv,
     build_fssai_handover_certificate_html,
+    build_whatsapp_dispatch_url,
     create_ngo_with_account,
     escalate_offer,
     get_donor_summary,
@@ -27,6 +30,7 @@ from db import (
     get_volunteer_driver_statuses,
     handle_claimed_pickup_failure,
     mark_delivered,
+    plan_multi_ngo_split,
     release_pickup_driver,
     rescind_listing_by_donor,
     resolve_mysuru_coords,
@@ -35,9 +39,22 @@ from db import (
     set_ngo_verification_status,
     update_ngo_profile,
 )
-from intake_ai import KANNADA_SAMPLE_NOTE, parse_surplus_intake
+from intake_ai import (
+    KANNADA_SAMPLE_NOTE,
+    estimate_portions_from_input,
+    parse_surplus_intake,
+    suggest_expiry_window,
+    transcribe_voice_intake,
+    validate_food_name_and_suggest,
+)
 from osm_map import render_mysuru_osm_map
-from ui_theme import render_callout, render_kpi_grid, render_page_header, render_styled_table
+from ui_theme import (
+    render_callout,
+    render_kpi_grid,
+    render_page_header,
+    render_styled_table,
+    render_whatsapp_link_button,
+)
 
 DONOR_NAV_SECTIONS = (
     "My Kitchen Overview",
@@ -151,6 +168,547 @@ def _parse_optional_temp(raw_temp: str) -> tuple[bool, float | None, str]:
         return True, val, ""
     except ValueError:
         return False, None, "Enter a numeric temperature in °C (for example 68 or 4), or leave blank."
+
+
+CONTAINER_PRESET_OPTIONS = (
+    "Auto-detect from photo / description",
+    "Full Catering Steel Tray (GN 1/1 · ~28 portions each)",
+    "Half Catering Steel Tray (GN 1/2 · ~14 portions each)",
+    "Large Biryani Handi / Degchi (~45 portions each)",
+    "Medium Steel Vessel / Patila (~22 portions each)",
+    "Individual Meal Boxes (1 portion each)",
+    "10 kg Dry Ration Sacks (~25 meal equivalents each)",
+)
+
+
+def render_surplus_composer(
+    *,
+    prefix: str,
+    default_donor_name: str,
+    default_location: str,
+    current_radius: float,
+    post_and_match_fn: Callable[..., tuple[bool, str, int | None]],
+    donor_options: list[str] | None = None,
+    redirect_nav_key: str | None = None,
+    redirect_section: str | None = None,
+) -> None:
+    """Unified surplus intake composer for Donor & Admin portals.
+
+    Includes: Kannada/English voice-to-text, photo/container portion estimation,
+    Perishable vs. Non-Perishable selector, strict gibberish food-name blocker
+    with 3 clickable AI suggestions, AI-suggested expiry window with explicit
+    user approval, and interactive Multi-NGO split preview & allocation overrides.
+    """
+    k_note = f"{prefix}_note"
+    k_food = f"{prefix}_food_name"
+    k_qty = f"{prefix}_qty"
+    k_veg = f"{prefix}_is_veg"
+    k_perish = f"{prefix}_perishability"
+    k_safe = f"{prefix}_safe_hours"
+    k_pmin = f"{prefix}_portion_min"
+    k_pmax = f"{prefix}_portion_max"
+    k_pnote = f"{prefix}_portion_note"
+    k_status = f"{prefix}_ai_status"
+    k_expiry_ok = f"{prefix}_expiry_approved"
+    k_donor_loc = f"{prefix}_pickup_loc"
+
+    # Initialize scoped composer session keys once
+    if k_note not in st.session_state:
+        st.session_state[k_note] = ""
+    if k_food not in st.session_state:
+        st.session_state[k_food] = str(st.session_state.get("ai_food_name", "Vegetable Pulao & Kurma"))
+    if k_qty not in st.session_state:
+        st.session_state[k_qty] = int(st.session_state.get("ai_quantity", 50))
+    if k_veg not in st.session_state:
+        st.session_state[k_veg] = bool(st.session_state.get("ai_is_veg", True))
+    if k_perish not in st.session_state:
+        st.session_state[k_perish] = "perishable"
+    if k_safe not in st.session_state:
+        st.session_state[k_safe] = float(st.session_state.get("ai_safe_hours", 4.0))
+    if k_pmin not in st.session_state:
+        st.session_state[k_pmin] = None
+    if k_pmax not in st.session_state:
+        st.session_state[k_pmax] = None
+    if k_pnote not in st.session_state:
+        st.session_state[k_pnote] = ""
+    if k_status not in st.session_state:
+        st.session_state[k_status] = None
+    if k_expiry_ok not in st.session_state:
+        st.session_state[k_expiry_ok] = False
+    if k_donor_loc not in st.session_state:
+        st.session_state[k_donor_loc] = default_location
+
+    # Apply any queued suggestion click BEFORE text widgets instantiate
+    pending_food_key = f"{prefix}_pending_food_fix"
+    if st.session_state.get(pending_food_key):
+        st.session_state[k_food] = str(st.session_state[pending_food_key])
+        st.session_state[pending_food_key] = None
+        st.session_state[k_expiry_ok] = False
+
+    pending_safe_key = f"{prefix}_pending_safe_apply"
+    if st.session_state.get(pending_safe_key) is not None:
+        st.session_state[k_safe] = float(st.session_state[pending_safe_key])
+        st.session_state[pending_safe_key] = None
+        st.session_state[k_expiry_ok] = True
+
+    pending_qty_key = f"{prefix}_pending_qty_apply"
+    if st.session_state.get(pending_qty_key) is not None:
+        st.session_state[k_qty] = int(st.session_state[pending_qty_key])
+        st.session_state[pending_qty_key] = None
+
+    st.markdown(
+        '<div class="sl-section-title">1. Voice, Multilingual Text &amp; Photo Portion Intake (English / Kannada / ಕನ್ನಡ)</div>',
+        unsafe_allow_html=True,
+    )
+    sm1, sm2, sm3 = st.columns(3)
+    if sm1.button("Load Kannada Sample (ಕನ್ನಡ)", use_container_width=True, key=f"{prefix}_load_kn"):
+        st.session_state[k_note] = KANNADA_SAMPLE_NOTE
+        st.rerun()
+    if sm2.button("Load 300-Meal Multi-NGO Split", use_container_width=True, key=f"{prefix}_load_split"):
+        st.session_state[k_note] = (
+            "300 portions of wedding veg pulao and mysore pak ready now, hot held, safe for 4 hours"
+        )
+        st.rerun()
+    if sm3.button("Load Non-Perishable Dry Ration", use_container_width=True, key=f"{prefix}_load_dry"):
+        st.session_state[k_note] = (
+            "120 meal packs of sealed basmati rice, toor dal, and dry biscuits in unopened cartons, safe 48 hours"
+        )
+        st.rerun()
+
+    in_col, media_col = st.columns([1.6, 1.1])
+    with in_col:
+        donor_note = st.text_area(
+            "Describe surplus in English, Kannada (ಕನ್ನಡ), or Kanglish",
+            key=k_note,
+            placeholder="Example: 45 boxes of veg pulao ready now, OR 4 full catering trays of bisi bele bath",
+            height=96,
+        )
+        if hasattr(st, "audio_input"):
+            audio_clip = st.audio_input(
+                "Voice Note (Kannada / ಕನ್ನಡ or English)",
+                key=f"{prefix}_voice_in",
+            )
+            if audio_clip is not None:
+                if st.button("Transcribe Voice & Auto-Fill", type="secondary", use_container_width=True, key=f"{prefix}_voice_btn"):
+                    with st.spinner("Transcribing Kannada/English voice note with Gemini..."):
+                        v_res = transcribe_voice_intake(
+                            audio_bytes=audio_clip.getvalue(),
+                            audio_mime=getattr(audio_clip, "type", "audio/wav") or "audio/wav",
+                            fallback_text=donor_note,
+                        )
+                    if v_res.get("ok"):
+                        st.session_state[k_note] = v_res.get("transcript") or donor_note
+                        st.session_state[k_food] = v_res["food_name"]
+                        st.session_state[k_veg] = bool(v_res["is_veg"])
+                        st.session_state[k_qty] = max(5, min(600, int(v_res["quantity"])))
+                        st.session_state[k_perish] = v_res.get("perishability_type", "perishable")
+                        st.session_state[k_safe] = float(v_res["safe_hours"])
+                        st.session_state[k_expiry_ok] = False
+                        st.session_state[k_status] = ("success", v_res["message"])
+                    else:
+                        st.session_state[k_status] = ("warn", v_res.get("message", "Could not transcribe audio."))
+                    st.rerun()
+        else:
+            st.caption("Voice recording requires Streamlit 1.40+; type Kannada (ಕನ್ನಡ) or English above.")
+
+    with media_col:
+        uploaded_photo = st.file_uploader(
+            "Food / Vessel Photo (for AI Intake & Portion Estimation)",
+            type=["jpg", "jpeg", "png", "webp"],
+            key=f"{prefix}_photo_up",
+        )
+        container_choice = st.selectbox(
+            "Container / Vessel Type (for Portion Estimator)",
+            options=list(CONTAINER_PRESET_OPTIONS),
+            key=f"{prefix}_container_preset",
+        )
+        vessel_count = st.number_input(
+            "Vessel / Tray Count",
+            min_value=1,
+            max_value=60,
+            value=2,
+            step=1,
+            key=f"{prefix}_vessel_cnt",
+        )
+
+    ai_b1, ai_b2 = st.columns(2)
+    if ai_b1.button("Auto-Fill Details with Gemini AI", type="secondary", use_container_width=True, key=f"{prefix}_ai_parse_btn"):
+        img_bytes = uploaded_photo.getvalue() if uploaded_photo is not None else None
+        img_mime = uploaded_photo.type if uploaded_photo is not None else "image/jpeg"
+        with st.spinner("Extracting surplus details with Gemini AI..."):
+            parsed = parse_surplus_intake(
+                text=donor_note,
+                image_bytes=img_bytes,
+                image_mime=img_mime or "image/jpeg",
+            )
+        if parsed["ok"]:
+            st.session_state[k_food] = parsed["food_name"]
+            st.session_state[k_veg] = bool(parsed["is_veg"])
+            st.session_state[k_qty] = max(5, min(600, int(parsed["quantity"])))
+            st.session_state[k_perish] = parsed.get("perishability_type", "perishable")
+            st.session_state[k_safe] = float(parsed["safe_hours"])
+            st.session_state[k_expiry_ok] = False
+            st.session_state[k_status] = (
+                "success" if parsed["source"] == "gemini_direct" else "info",
+                parsed["message"],
+            )
+        else:
+            st.session_state[k_status] = ("warn", parsed["message"])
+        st.rerun()
+
+    if ai_b2.button("Estimate Portions from Photo / Containers", type="secondary", use_container_width=True, key=f"{prefix}_portion_btn"):
+        img_bytes = uploaded_photo.getvalue() if uploaded_photo is not None else None
+        img_mime = uploaded_photo.type if uploaded_photo is not None else "image/jpeg"
+        hint_str = (
+            ""
+            if container_choice.startswith("Auto-detect")
+            else f"{int(vessel_count)} x {container_choice}"
+        )
+        with st.spinner("Estimating portion count and min-max range..."):
+            est = estimate_portions_from_input(
+                text=donor_note or st.session_state[k_food],
+                container_hint=hint_str,
+                image_bytes=img_bytes,
+                image_mime=img_mime or "image/jpeg",
+                perishability_type=st.session_state[k_perish],
+            )
+        st.session_state[k_pmin] = int(est["min_portions"])
+        st.session_state[k_pmax] = int(est["max_portions"])
+        st.session_state[k_pnote] = (
+            f"Est. **{est['estimated_portions']} portions** (range **{est['min_portions']}–{est['max_portions']}**, "
+            f"confidence **{est['confidence']}**) · {est['vessel_summary']} — {est['reasoning']}"
+        )
+        st.session_state[f"{prefix}_last_est_qty"] = int(est["estimated_portions"])
+        st.rerun()
+
+    if st.session_state.get(k_status):
+        st_kind, st_msg = st.session_state[k_status]
+        render_callout(st_msg, kind=st_kind)
+
+    if st.session_state.get(k_pnote):
+        est_c1, est_c2 = st.columns([3, 1.2])
+        with est_c1:
+            render_callout(st.session_state[k_pnote], kind="info", title="AI Portion Estimate")
+        with est_c2:
+            est_val = int(st.session_state.get(f"{prefix}_last_est_qty") or st.session_state[k_qty])
+            if st.button(f"Apply {est_val} Portions", use_container_width=True, key=f"{prefix}_apply_est_qty"):
+                st.session_state[pending_qty_key] = max(5, min(600, est_val))
+                st.rerun()
+
+    st.markdown("---")
+    st.markdown(
+        '<div class="sl-section-title">2. Category, Food Name Quality Gate &amp; AI Expiry Approval</div>',
+        unsafe_allow_html=True,
+    )
+
+    perish_choice = st.radio(
+        "Food Perishability Category",
+        options=["perishable", "non_perishable"],
+        format_func=lambda v: (
+            "Perishable (Cooked / Fresh — Urgent Rescue Priority)"
+            if v == "perishable"
+            else "Non-Perishable (Packaged / Dry Goods — Flexible 24h–72h Window)"
+        ),
+        horizontal=True,
+        key=k_perish,
+    )
+    is_non_perish = perish_choice == "non_perishable"
+
+    if donor_options is not None:
+        dc1, dc2 = st.columns(2)
+        resolved_donor_name = dc1.selectbox("Donor Kitchen", options=donor_options, key=f"{prefix}_donor_sel")
+        pickup_area = dc2.text_input("Pickup Address / Area (Mysuru)", key=k_donor_loc)
+    else:
+        resolved_donor_name = default_donor_name
+        pickup_area = st.text_input("Pickup Address / Area (Mysuru)", key=k_donor_loc)
+
+    fc1, fc2, fc3 = st.columns([2.2, 1, 1])
+    food_item_val = fc1.text_input(
+        "Food Item Name (Validated against gibberish)",
+        key=k_food,
+        placeholder="e.g., Bisi Bele Bath or Sealed Basmati Rice Packs",
+    )
+    quantity_val = int(
+        fc2.number_input(
+            "Portions (Meals)",
+            min_value=5,
+            max_value=600,
+            step=5,
+            key=k_qty,
+        )
+    )
+    diet_label = fc3.selectbox(
+        "Diet Type",
+        options=["Vegetarian", "Non-Vegetarian"],
+        index=0 if st.session_state[k_veg] else 1,
+        key=f"{prefix}_diet_sel",
+    )
+    is_veg_val = diet_label == "Vegetarian"
+    st.session_state[k_veg] = is_veg_val
+
+    # Strict gibberish food-name gate + 3 clickable AI suggestions
+    val_cache_key = f"{prefix}_food_val_cache"
+    val_sig = f"{food_item_val.strip().lower()}|{perish_choice}"
+    cached_val = st.session_state.get(val_cache_key)
+    if cached_val is None or cached_val.get("_sig") != val_sig:
+        validation_res = validate_food_name_and_suggest(food_item_val, perishability_type=perish_choice)
+        validation_res["_sig"] = val_sig
+        st.session_state[val_cache_key] = validation_res
+    else:
+        validation_res = cached_val
+
+    food_name_valid = bool(validation_res.get("is_valid"))
+    if not food_name_valid:
+        render_callout(
+            f"**{validation_res.get('reason', 'Enter a recognizable food item name.')}** "
+            "Posting is blocked until you choose one of the valid suggestions below or edit the name.",
+            kind="danger",
+            title="Food Name Blocked (Gibberish / Non-Food Check)",
+        )
+        sugg_list = list(validation_res.get("suggestions") or [])[:3]
+        if sugg_list:
+            sg_cols = st.columns(len(sugg_list))
+            for idx, suggestion in enumerate(sugg_list):
+                if sg_cols[idx].button(
+                    f"Use: {suggestion}",
+                    key=f"{prefix}_sugg_{idx}_{abs(hash(val_sig)) % 10000}",
+                    use_container_width=True,
+                ):
+                    st.session_state[pending_food_key] = suggestion
+                    st.rerun()
+
+    # Storage mode & temperature controls adapt cleanly to Perishable vs Non-Perishable
+    if is_non_perish:
+        storage_options = list(NON_PERISHABLE_STORAGE_MODES)
+        storage_mode_val = st.selectbox(
+            "Packaged / Dry Goods Storage Condition",
+            options=storage_options,
+            index=0,
+            key=f"{prefix}_storage_dry",
+        )
+        parsed_temp_val: float | None = None
+        temp_valid = True
+        temp_err = ""
+        hours_since_cooked_val = 0.0
+    else:
+        storage_options = list(FSSAI_STORAGE_MODES)
+        sc1, sc2, sc3 = st.columns([1.4, 1, 1])
+        storage_mode_val = sc1.selectbox(
+            "FSSAI Storage / Holding Mode",
+            options=storage_options,
+            index=0,
+            key=f"{prefix}_storage_fresh",
+        )
+        temp_raw = sc2.text_input(
+            "Measured Temp °C (Optional)",
+            placeholder="e.g. 68 Hot / 4 Chilled",
+            key=f"{prefix}_temp_in",
+        )
+        hours_since_cooked_val = float(
+            sc3.slider(
+                "Hours Since Cooked",
+                min_value=0.0,
+                max_value=6.0,
+                value=0.5,
+                step=0.5,
+                key=f"{prefix}_hrs_cooked",
+            )
+        )
+        temp_valid, parsed_temp_val, temp_err = _parse_optional_temp(temp_raw)
+
+    # AI-suggested expiry window + explicit user approval
+    exp_cache_key = f"{prefix}_expiry_cache"
+    exp_sig = f"{food_item_val.strip().lower()}|{perish_choice}|{storage_mode_val}|{is_veg_val}"
+    cached_exp = st.session_state.get(exp_cache_key)
+    if cached_exp is None or cached_exp.get("_sig") != exp_sig:
+        expiry_advice = suggest_expiry_window(
+            food_name=food_item_val,
+            perishability_type=perish_choice,
+            storage_mode=storage_mode_val,
+            is_veg=is_veg_val,
+        )
+        expiry_advice["_sig"] = exp_sig
+        st.session_state[exp_cache_key] = expiry_advice
+    else:
+        expiry_advice = cached_exp
+
+    rec_hours = float(expiry_advice["recommended_hours"])
+    min_h = 12.0 if is_non_perish else 1.0
+    max_h = 72.0 if is_non_perish else 8.0
+    step_h = 6.0 if is_non_perish else 0.5
+    if float(st.session_state[k_safe]) < min_h or float(st.session_state[k_safe]) > max_h:
+        st.session_state[k_safe] = rec_hours
+
+    ea1, ea2 = st.columns([2.6, 1.1])
+    with ea1:
+        render_callout(
+            f"Recommended safe window: **{rec_hours:g} hours** "
+            f"(range {expiry_advice['min_hours']:g}–{expiry_advice['max_hours']:g}h). "
+            f"{expiry_advice['rationale']}",
+            kind="info",
+            title="AI Expiry Advisor",
+        )
+    with ea2:
+        if st.button(
+            f"Approve & Use {rec_hours:g}h",
+            type="secondary",
+            use_container_width=True,
+            key=f"{prefix}_apply_expiry",
+        ):
+            st.session_state[pending_safe_key] = rec_hours
+            st.rerun()
+
+    safe_hours_val = float(
+        st.slider(
+            "Safe-to-Eat / Collection Window (hours)" if not is_non_perish else "Flexible Collection Window (hours)",
+            min_value=min_h,
+            max_value=max_h,
+            step=step_h,
+            key=k_safe,
+        )
+    )
+    expiry_approved_val = st.checkbox(
+        f"I approve the **{safe_hours_val:g}-hour** safe expiry window (AI-suggested {rec_hours:g}h, reviewed by me).",
+        key=k_expiry_ok,
+    )
+
+    # Interactive Multi-NGO Split Preview & Manual Override
+    st.markdown(
+        '<div class="sl-section-title">3. Dispatch Plan &amp; Multi-NGO Split Allocation</div>',
+        unsafe_allow_html=True,
+    )
+    d_lat, d_lng = resolve_mysuru_coords(pickup_area.strip() or default_location)
+    split_preview = plan_multi_ngo_split(
+        quantity=quantity_val,
+        is_veg=is_veg_val,
+        donor_lat=d_lat,
+        donor_lng=d_lng,
+        max_distance_km=current_radius,
+        perishability_type=perish_choice,
+        force_split=False,
+        db_path=DEFAULT_DB_PATH,
+    )
+    should_recommend_split = bool(split_preview["recommended"]) or quantity_val > LARGE_ORDER_SPLIT_THRESHOLD
+
+    use_multi_split = st.checkbox(
+        f"Split this batch across multiple verified Mysuru NGOs "
+        f"(auto-recommended above {LARGE_ORDER_SPLIT_THRESHOLD} portions or single-NGO capacity)",
+        value=should_recommend_split,
+        key=f"{prefix}_enable_split",
+    )
+
+    custom_splits_payload: list[dict[str, int]] | None = None
+    split_sum_valid = True
+    if use_multi_split:
+        forced_plan = plan_multi_ngo_split(
+            quantity=quantity_val,
+            is_veg=is_veg_val,
+            donor_lat=d_lat,
+            donor_lng=d_lng,
+            max_distance_km=current_radius,
+            perishability_type=perish_choice,
+            force_split=True,
+            db_path=DEFAULT_DB_PATH,
+        )
+        allocs = forced_plan.get("allocations", [])
+        if len(allocs) >= 2:
+            render_callout(
+                f"{forced_plan['reason']} Adjust any partner's portions below if you want a custom split.",
+                kind="info",
+                title="Interactive Multi-NGO Split Preview",
+            )
+            edited_splits: list[dict[str, int]] = []
+            sp_cols = st.columns(min(3, len(allocs)))
+            for idx, alloc in enumerate(allocs):
+                col = sp_cols[idx % len(sp_cols)]
+                max_for_ngo = max(int(alloc["quantity"]), min(quantity_val, int(alloc["max_assignable"])))
+                val_q = int(
+                    col.number_input(
+                        f"{alloc['ngo_name']} (~{alloc['distance_km']:.1f} km · max {max_for_ngo})",
+                        min_value=0,
+                        max_value=quantity_val,
+                        value=int(alloc["quantity"]),
+                        step=5,
+                        key=f"{prefix}_split_qty_{alloc['ngo_id']}_{quantity_val}_{len(allocs)}",
+                    )
+                )
+                if val_q > 0:
+                    edited_splits.append({"ngo_id": int(alloc["ngo_id"]), "quantity": val_q})
+            split_total = sum(s["quantity"] for s in edited_splits)
+            if split_total != quantity_val:
+                split_sum_valid = False
+                render_callout(
+                    f"Custom split total is **{split_total} portions**, which must equal your batch total of **{quantity_val} portions**.",
+                    kind="warn",
+                    title="Adjust Split Quantities",
+                )
+            elif len(edited_splits) >= 2:
+                custom_splits_payload = edited_splits
+        else:
+            st.caption("Fewer than 2 eligible verified NGOs are available in the active radius; will dispatch to the top ranked NGO.")
+
+    fssai_label = (
+        "Safety Attestation: Packaged / dry items are sealed, undamaged, within best-before date, and fit for distribution."
+        if is_non_perish
+        else "FSSAI Safety Attestation: Food was prepared hygienically today, kept covered at safe temperature, and is fit for consumption."
+    )
+    fssai_ok = st.checkbox(fssai_label, value=True, key=f"{prefix}_fssai_chk")
+
+    submit_disabled = (not food_name_valid) or (not expiry_approved_val) or (not split_sum_valid)
+    if submit_disabled:
+        reasons = []
+        if not food_name_valid:
+            reasons.append("select a valid food item name")
+        if not expiry_approved_val:
+            reasons.append("approve the AI-suggested expiry window")
+        if not split_sum_valid:
+            reasons.append("match multi-NGO split totals to batch quantity")
+        st.caption("Complete before posting: " + "; ".join(reasons) + ".")
+
+    if st.button(
+        "Verify Safety & Dispatch Surplus",
+        type="primary",
+        use_container_width=True,
+        disabled=submit_disabled,
+        key=f"{prefix}_submit_dispatch",
+    ):
+        final_check = validate_food_name_and_suggest(food_item_val, perishability_type=perish_choice)
+        if not final_check.get("is_valid"):
+            render_callout(final_check.get("reason", "Invalid food name."), kind="danger", title="Food Name Blocked")
+        elif not expiry_approved_val:
+            render_callout("Approve the safe expiry window before posting.", kind="warn", title="Expiry Approval Required")
+        elif not temp_valid:
+            render_callout(temp_err, kind="danger", title="Invalid Temperature Reading")
+        else:
+            ok, msg, lid = post_and_match_fn(
+                donor_name=resolved_donor_name,
+                location=pickup_area.strip() or default_location,
+                food_item=food_item_val.strip(),
+                quantity=quantity_val,
+                is_veg=is_veg_val,
+                safe_hours=safe_hours_val,
+                hours_since_cooked=hours_since_cooked_val,
+                fssai_confirmed=bool(fssai_ok),
+                storage_mode=storage_mode_val,
+                temperature_c=parsed_temp_val,
+                perishability_type=perish_choice,
+                ai_suggested_expiry_hours=rec_hours,
+                expiry_approved=bool(expiry_approved_val),
+                portion_estimate_min=st.session_state.get(k_pmin),
+                portion_estimate_max=st.session_state.get(k_pmax),
+                portion_estimate_note=st.session_state.get(k_pnote) or None,
+                auto_split=bool(use_multi_split),
+                custom_splits=custom_splits_payload,
+            )
+            if ok and lid is not None:
+                st.session_state["last_feedback"] = ("success", msg)
+                if redirect_nav_key and redirect_section:
+                    _queue_nav(redirect_nav_key, redirect_section)
+                    st.rerun()
+                else:
+                    render_callout(msg, kind="success")
+            else:
+                render_callout(msg, kind="danger", title="Listing Refused")
 
 
 # =============================================================================
@@ -286,8 +844,8 @@ def render_donor_portal(
     elif section == "Post Surplus":
         render_page_header(
             section="Post Surplus",
-            title="Post Cooked Surplus Food",
-            subtitle=f"Posting as {donor_name} ({donor_location}). Non-Veg batches automatically exclude Veg-Only Mysuru NGOs; real road distances are calculated from your neighborhood.",
+            title="Post Surplus Food (Cooked or Non-Perishable)",
+            subtitle=f"Posting as {donor_name} ({donor_location}). Includes Kannada/English voice intake, photo portion estimation, gibberish blocker, AI expiry approval, and interactive multi-NGO split.",
             context_text=header_ctx,
             breadcrumb_prefix=breadcrumb_prefix,
         )
@@ -301,122 +859,33 @@ def render_donor_portal(
         if q2.button("45 Bisi Bele Bath (4h)", use_container_width=True):
             ok, msg, _ = post_and_match_fn(donor_name, donor_location, "Bisi Bele Bath", 45, True, 4.0)
             quick_res = (ok, msg)
-        if q3.button("60 Chicken Biryani — Non-Veg (3.5h)", use_container_width=True):
-            ok, msg, _ = post_and_match_fn(donor_name, donor_location, "Chicken Biryani", 60, False, 3.5)
+        if q3.button("80 Sealed Dry Ration Packs (48h)", use_container_width=True):
+            ok, msg, _ = post_and_match_fn(
+                donor_name,
+                donor_location,
+                "Sealed Rice & Toor Dal Dry Ration Packs",
+                80,
+                True,
+                48.0,
+                storage_mode="Sealed Dry Ambient",
+                perishability_type="non_perishable",
+            )
             quick_res = (ok, msg)
 
         if quick_res is not None:
             render_callout(quick_res[1], kind="success" if quick_res[0] else "danger")
 
         st.markdown("---")
-        st.markdown('<div class="sl-section-title">AI Quick Intake (English, Kannada / ಕನ್ನಡ, or Food Photo)</div>', unsafe_allow_html=True)
-        k1, k2 = st.columns(2)
-        if k1.button("Load Kannada Sample (ಕನ್ನಡ)", use_container_width=True, key="donor_load_kn"):
-            st.session_state["donor_intake_sentence"] = KANNADA_SAMPLE_NOTE
-        if k2.button("Load 300-Meal Wedding Auto-Split Sample", use_container_width=True, key="donor_load_split"):
-            st.session_state["donor_intake_sentence"] = (
-                "300 portions of wedding veg pulao and mysore pak ready now, hot held, safe for 4 hours"
-            )
-
-        in_col, ph_col = st.columns([2, 1])
-        with in_col:
-            donor_note = st.text_area(
-                "Describe your surplus in English, Kannada (ಕನ್ನಡ), or Kanglish",
-                key="donor_intake_sentence",
-                placeholder="Example: 35 boxes of veg pulao ready now, safe for 4 hours (or type in Kannada)",
-                height=92,
-            )
-        with ph_col:
-            uploaded_photo = st.file_uploader("Optional food photo", type=["jpg", "jpeg", "png", "webp"], key="donor_photo_up")
-
-        if st.button("Auto-fill with Gemini AI", type="secondary", key="donor_ai_fill"):
-            img_bytes = uploaded_photo.getvalue() if uploaded_photo is not None else None
-            img_mime = uploaded_photo.type if uploaded_photo is not None else "image/jpeg"
-            with st.spinner("Extracting details with Google Gemini (8s timeout)..."):
-                parsed = parse_surplus_intake(
-                    text=donor_note,
-                    image_bytes=img_bytes,
-                    image_mime=img_mime or "image/jpeg",
-                )
-            if parsed["ok"]:
-                st.session_state["ai_food_name"] = parsed["food_name"]
-                st.session_state["ai_is_veg"] = parsed["is_veg"]
-                st.session_state["ai_quantity"] = parsed["quantity"]
-                st.session_state["ai_safe_hours"] = parsed["safe_hours"]
-                st.session_state["ai_status_kind"] = "success" if parsed["source"] == "gemini_direct" else "info"
-                st.session_state["ai_status_msg"] = parsed["message"]
-            else:
-                st.session_state["ai_status_kind"] = "warn"
-                st.session_state["ai_status_msg"] = parsed["message"]
-
-        if st.session_state.get("ai_status_msg"):
-            render_callout(st.session_state["ai_status_msg"], kind=st.session_state["ai_status_kind"])
-
-        st.markdown('<div class="sl-section-title">Confirm Details & FSSAI Temperature Safety Attestation</div>', unsafe_allow_html=True)
-        with st.form("donor_portal_post_form"):
-            c1, c2, c3 = st.columns([2, 1, 1])
-            food_item = c1.text_input("Food Item", value=st.session_state["ai_food_name"])
-            quantity = c2.number_input(
-                "Portions (Meals)",
-                min_value=5,
-                max_value=600,
-                value=min(600, int(st.session_state["ai_quantity"])),
-                step=5,
-            )
-            diet = c3.selectbox("Diet Type", ["Vegetarian", "Non-Vegetarian"], index=0 if st.session_state["ai_is_veg"] else 1)
-
-            c4, c5 = st.columns(2)
-            hours_ago = c4.slider("Hours since cooked", min_value=0.0, max_value=6.0, value=0.5, step=0.5)
-            safe_hours = c5.slider("Safe-to-eat duration from cooking (hours)", min_value=1.0, max_value=8.0, value=float(st.session_state["ai_safe_hours"]), step=0.5)
-
-            s_col, t_col = st.columns([1.6, 1])
-            storage_mode = s_col.selectbox(
-                "FSSAI Storage / Holding Mode",
-                options=list(FSSAI_STORAGE_MODES),
-                index=0,
-            )
-            temp_input = t_col.text_input(
-                "Measured Temp °C (Optional)",
-                placeholder="e.g. 68 Hot / 4 Chilled",
-            )
-
-            pickup_area = st.text_input("Pickup Address / Area (Mysuru)", value=donor_location)
-            auto_split = st.checkbox(
-                "Auto-split large batches across multiple verified Mysuru NGOs if portions exceed any single NGO's capacity",
-                value=True,
-            )
-            fssai_ok = st.checkbox(
-                "FSSAI Safety Attestation: Food was prepared hygienically, kept covered at safe temperature, and is fit for consumption.",
-                value=True,
-            )
-            submit_btn = st.form_submit_button("Verify Safety & Dispatch to Verified Mysuru NGO", type="primary")
-
-        if submit_btn:
-            temp_valid, parsed_temp, temp_err = _parse_optional_temp(temp_input)
-            if not food_item.strip():
-                render_callout("Enter a food item name before posting.", kind="danger")
-            elif not temp_valid:
-                render_callout(temp_err, kind="danger", title="Invalid Temperature Reading")
-            else:
-                ok, msg, lid = post_and_match_fn(
-                    donor_name=donor_name,
-                    location=pickup_area.strip() or donor_location,
-                    food_item=food_item.strip(),
-                    quantity=int(quantity),
-                    is_veg=(diet == "Vegetarian"),
-                    safe_hours=float(safe_hours),
-                    hours_since_cooked=float(hours_ago),
-                    fssai_confirmed=bool(fssai_ok),
-                    storage_mode=storage_mode,
-                    temperature_c=parsed_temp,
-                    auto_split=bool(auto_split),
-                )
-                if ok and lid is not None:
-                    st.session_state["last_feedback"] = ("success", msg)
-                    _queue_nav("donor_nav_section", "Active Dispatches")
-                    st.rerun()
-                else:
-                    render_callout(msg, kind="danger", title="Listing Refused")
+        render_surplus_composer(
+            prefix="donor_cmp",
+            default_donor_name=donor_name,
+            default_location=donor_location,
+            current_radius=current_radius,
+            post_and_match_fn=post_and_match_fn,
+            donor_options=None,
+            redirect_nav_key="donor_nav_section",
+            redirect_section="Active Dispatches",
+        )
 
     elif section == "Active Dispatches":
         render_page_header(
@@ -542,6 +1011,26 @@ def render_donor_portal(
                         res, "failed to arrive for pickup (No-Show)"
                     )
                     st.rerun()
+
+                wa_claimed_url = build_whatsapp_dispatch_url(
+                    phone=accepted.get("ngo_contact_phone"),
+                    listing_id=lid,
+                    donor_name=donor_name,
+                    donor_location=item["location"],
+                    food_item=item["food_item"],
+                    quantity=int(item["quantity"]),
+                    is_veg=bool(item["is_veg"]),
+                    perishability_type=str(item.get("perishability_type") or "perishable"),
+                    ngo_name=accepted["ngo_name"],
+                    handover_pin=item.get("handover_pin"),
+                    pickup_deadline=p_label,
+                    donor_lat=item.get("latitude"),
+                    donor_lng=item.get("longitude"),
+                )
+                render_whatsapp_link_button(
+                    wa_claimed_url,
+                    label=f"WhatsApp {accepted['ngo_name']} Pickup Details & PIN (Free 1-Tap)",
+                )
             else:
                 if pending_b:
                     stage_val = f"Broadcast ({len(pending_b)} NGOs)"
@@ -560,6 +1049,29 @@ def render_donor_portal(
                         {"label": "15-Min Reply Window", "value": win_val, "sub": "Sign in as NGO to accept/decline live"},
                         {"label": "Safe-Until Window", "value": safe_label, "sub": "FSSAI confirmed", "tone": "warn" if mins_left <= 60 else "positive"},
                     ]
+                )
+                target_phone = pending_p.get("ngo_contact_phone") if pending_p else None
+                target_ngo = pending_p["ngo_name"] if pending_p else ""
+                wa_open_url = build_whatsapp_dispatch_url(
+                    phone=target_phone,
+                    listing_id=lid,
+                    donor_name=donor_name,
+                    donor_location=item["location"],
+                    food_item=item["food_item"],
+                    quantity=int(item["quantity"]),
+                    is_veg=bool(item["is_veg"]),
+                    perishability_type=str(item.get("perishability_type") or "perishable"),
+                    ngo_name=target_ngo,
+                    donor_lat=item.get("latitude"),
+                    donor_lng=item.get("longitude"),
+                )
+                render_whatsapp_link_button(
+                    wa_open_url,
+                    label=(
+                        f"WhatsApp {target_ngo} Priority Alert (Free 1-Tap)"
+                        if target_ngo
+                        else "Share Surplus Dispatch via WhatsApp (Free 1-Tap)"
+                    ),
                 )
 
             with st.expander(f"Rescind Batch #{lid} Before Pickup (No NGO Penalty)", expanded=False):
@@ -972,6 +1484,26 @@ def render_ngo_portal(
                 except ValueError as exc:
                     render_callout(str(exc), kind="danger", title="Delivery Proof Error")
 
+            ngo_wa_url = build_whatsapp_dispatch_url(
+                phone=None,
+                listing_id=lid,
+                donor_name=pk["donor_name"],
+                donor_location=pk["donor_location"],
+                food_item=pk["food_item"],
+                quantity=int(pk["quantity"]),
+                is_veg=bool(pk["is_veg"]),
+                perishability_type=str(pk.get("perishability_type") or "perishable"),
+                ngo_name=ngo["name"],
+                handover_pin=pk.get("handover_pin"),
+                pickup_deadline=p_label,
+                donor_lat=pk.get("donor_lat"),
+                donor_lng=pk.get("donor_lng"),
+            )
+            render_whatsapp_link_button(
+                ngo_wa_url,
+                label="Share Pickup Confirmation & Handover PIN on WhatsApp (Free 1-Tap)",
+            )
+
             with st.expander(f"Cancel Accepted Pickup for Batch #{lid} (Penalizes Reliability)", expanded=False):
                 st.caption(
                     "Cancelling after accepting invalidates your Handover PIN and reduces your ML reliability score, while immediately alerting the next verified Mysuru NGO."
@@ -1294,6 +1826,26 @@ def render_driver_portal(
             _queue_nav("driver_nav_section", "Available Pickups")
             st.rerun()
 
+        drv_wa_url = build_whatsapp_dispatch_url(
+            phone=active.get("ngo_contact_phone"),
+            listing_id=lid,
+            donor_name=active["donor_name"],
+            donor_location=active["donor_location"],
+            food_item=active["food_item"],
+            quantity=int(active["quantity"]),
+            is_veg=bool(active["is_veg"]),
+            perishability_type=str(active.get("perishability_type") or "perishable"),
+            ngo_name=active["ngo_name"],
+            handover_pin=active.get("handover_pin"),
+            pickup_deadline=p_label,
+            donor_lat=active.get("donor_lat"),
+            donor_lng=active.get("donor_lng"),
+        )
+        render_whatsapp_link_button(
+            drv_wa_url,
+            label=f"WhatsApp {active['ngo_name']} Arrival ETA & PIN (Free 1-Tap)",
+        )
+
     else:  # My Delivery History
         render_page_header(
             section="My Delivery History",
@@ -1455,10 +2007,11 @@ def render_admin_ngo_management(
             new_name = a1.text_input("Organization Name", placeholder="e.g., Brindavan Relief Kitchen Mysuru")
             new_loc = a2.selectbox("Mysuru Neighborhood", options=list(MYSURU_NEIGHBORHOOD_OPTIONS))
 
-            a3, a4, a5 = st.columns(3)
+            a3, a4, a5, a5b = st.columns(4)
             new_cap = a3.number_input("Meal Capacity", min_value=20, max_value=1000, value=120, step=10)
             new_reg = a4.text_input("Registration ID", placeholder="NGO-MYS-9042")
-            new_status = a5.selectbox("Initial Verification Status", options=["verified", "pending"], format_func=lambda s: s.title())
+            new_phone = a5.text_input("WhatsApp Phone", placeholder="+919845099999")
+            new_status = a5b.selectbox("Initial Verification Status", options=["verified", "pending"], format_func=lambda s: s.title())
 
             a6, a7 = st.columns(2)
             new_veh = a6.checkbox("Operates own pickup vehicle", value=True)
@@ -1481,6 +2034,7 @@ def render_admin_ngo_management(
                     registration_id=new_reg,
                     documents_note=new_docs,
                     verification_status=new_status,
+                    contact_phone=new_phone,
                     db_path=DEFAULT_DB_PATH,
                 )
                 st.session_state["last_feedback"] = (
@@ -1585,10 +2139,11 @@ def render_admin_ngo_management(
                 loc_options.insert(0, target["location"])
             ed_loc = e2.selectbox("Mysuru Neighborhood", options=loc_options, index=loc_options.index(target["location"]))
 
-            e3, e4, e5 = st.columns(3)
+            e3, e4, e5, e5b = st.columns(4)
             ed_cap = e3.number_input("Meal Capacity", min_value=10, max_value=1000, value=int(target["capacity"]), step=10)
             ed_reg = e4.text_input("Registration ID", value=str(target.get("registration_id", "")))
-            ed_status = e5.selectbox(
+            ed_phone = e5.text_input("WhatsApp Phone", value=str(target.get("contact_phone") or ""))
+            ed_status = e5b.selectbox(
                 "Verification Status",
                 options=["verified", "pending", "suspended"],
                 index=["verified", "pending", "suspended"].index(t_status),
@@ -1614,6 +2169,7 @@ def render_admin_ngo_management(
                     registration_id=ed_reg,
                     documents_note=ed_docs,
                     verification_status=ed_status,
+                    contact_phone=ed_phone,
                     db_path=DEFAULT_DB_PATH,
                 )
                 st.session_state["last_feedback"] = (

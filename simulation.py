@@ -46,10 +46,10 @@ def forecast_tomorrow_and_backtest(
     with get_connection(db_path) as conn:
         all_daily_rows = conn.execute(
             """
-            SELECT DATE(cooked_at) AS day_date, weekday, SUM(quantity) AS actual_meals
+            SELECT SUBSTR(cooked_at, 1, 10) AS day_date, weekday, SUM(quantity) AS actual_meals
             FROM listings
             WHERE status NOT IN ('refused', 'cancelled')
-            GROUP BY DATE(cooked_at), weekday
+            GROUP BY SUBSTR(cooked_at, 1, 10), weekday
             ORDER BY day_date DESC
             """
         ).fetchall()

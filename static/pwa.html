@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#059669" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="SurplusLink" />
+  <link rel="manifest" href="/app/static/manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/app/static/icons/apple-touch-icon.png" />
+  <title>SurplusLink Mysuru — Install Mobile App</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: #F8FAFC;
+      color: #111827;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .shell {
+      width: 100%;
+      max-width: 460px;
+      background: #FFFFFF;
+      border: 1px solid #CBD5E1;
+      border-radius: 18px;
+      padding: 28px 24px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .brand img {
+      width: 56px;
+      height: 56px;
+      border-radius: 14px;
+      border: 1px solid #E2E8F0;
+    }
+    h1 { margin: 0; font-size: 20px; }
+    .sub { font-size: 13px; color: #64748B; margin-top: 2px; }
+    p { font-size: 14px; line-height: 1.55; color: #475569; margin: 0 0 18px 0; }
+    .actions { display: flex; flex-direction: column; gap: 10px; }
+    .btn-primary, .btn-secondary {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 48px;
+      border-radius: 10px;
+      font-size: 15px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: #059669;
+      color: #FFFFFF;
+      border: 1px solid #059669;
+    }
+    .btn-secondary {
+      background: #FFFFFF;
+      color: #111827;
+      border: 1px solid #CBD5E1;
+    }
+    .status {
+      margin-top: 14px;
+      font-size: 12px;
+      color: #475569;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #F8FAFC;
+      border: 1px solid #E2E8F0;
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <div class="brand">
+      <img src="/app/static/icons/pwa-192x192.png" alt="SurplusLink Mysuru Icon" />
+      <div>
+        <h1>SurplusLink Mysuru</h1>
+        <div class="sub">Mobile-First Field Rescue PWA</div>
+      </div>
+    </div>
+    <p>
+      Install SurplusLink on your phone home screen for one-tap access to voice surplus posting,
+      live OSRM road routing, browser GPS tracking, and free WhatsApp dispatch handoffs.
+    </p>
+    <div class="actions">
+      <button id="install-btn" class="btn-primary" type="button" style="display:none;">
+        Install SurplusLink App
+      </button>
+      <a class="btn-secondary" href="/">Open SurplusLink Workspace</a>
+    </div>
+    <div id="status-box" class="status">
+      Checking browser install support...
+    </div>
+  </main>
+  <script>
+    (function() {
+      const statusBox = document.getElementById("status-box");
+      const installBtn = document.getElementById("install-btn");
+      let deferredPrompt = null;
+
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("/app/static/sw.js", { scope: "/" })
+          .then(function() {
+            statusBox.textContent = "Service Worker active. On iOS Safari tap Share -> Add to Home Screen; on Android/Chrome tap Install when available.";
+          })
+          .catch(function() {
+            statusBox.textContent = "Open in Chrome, Edge, or Safari to add SurplusLink to your home screen.";
+          });
+      }
+
+      window.addEventListener("beforeinstallprompt", function(e) {
+        e.preventDefault();
+        deferredPrompt = e;
+        installBtn.style.display = "flex";
+        statusBox.textContent = "Ready to install directly to your home screen.";
+      });
+
+      installBtn.addEventListener("click", function() {
+        if (!deferredPrompt) return;
+        deferredPrompt.prompt();
+        deferredPrompt.userChoice.then(function() {
+          deferredPrompt = null;
+          installBtn.style.display = "none";
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

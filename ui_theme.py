@@ -804,6 +804,86 @@ def inject_theme_css(mode: str) -> None:
         border-color: var(--sl-border) !important;
       }}
 
+      /* WhatsApp 1-tap dispatch link button */
+      .sl-wa-btn {{
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.45rem;
+        width: 100%;
+        min-height: 44px;
+        padding: 0.55rem 0.9rem;
+        border-radius: 8px;
+        background: {'#065F46' if is_dark else '#047857'};
+        border: 1px solid {'#10B981' if is_dark else '#047857'};
+        color: #FFFFFF !important;
+        text-decoration: none !important;
+        font-family: 'DM Sans', sans-serif;
+        font-weight: 600;
+        font-size: 0.85rem;
+        text-align: center;
+        box-sizing: border-box;
+        transition: opacity 150ms ease, transform 120ms ease;
+      }}
+      .sl-wa-btn:hover {{
+        opacity: 0.92;
+        color: #FFFFFF !important;
+      }}
+
+      /* Mobile-first touch ergonomics (>=44px hitboxes, 48px primary CTAs, compact mobile chrome) */
+      .stButton > button,
+      .stFormSubmitButton > button,
+      .stDownloadButton > button {{
+        min-height: 44px !important;
+      }}
+      .stButton > button[kind="primary"],
+      .stFormSubmitButton > button[kind="primary"],
+      button[data-testid="stBaseButton-primary"],
+      button[data-testid="stBaseButton-primaryFormSubmit"] {{
+        min-height: 48px !important;
+        font-weight: 600 !important;
+      }}
+      [data-testid="stHeader"] {{
+        max-height: 15vh;
+      }}
+      @media (max-width: 768px) {{
+        .block-container {{
+          padding-top: 2.75rem !important;
+          padding-left: 0.85rem !important;
+          padding-right: 0.85rem !important;
+          padding-bottom: 2.25rem !important;
+        }}
+        .sl-page-header {{
+          flex-direction: column;
+          align-items: flex-start;
+          gap: 0.45rem;
+          padding-bottom: 0.9rem;
+          margin-bottom: 1rem;
+        }}
+        .sl-page-title {{
+          font-size: 1.38rem !important;
+        }}
+        .sl-header-context {{
+          text-align: left;
+          font-size: 0.72rem;
+        }}
+        .sl-kpi-value {{
+          font-size: 1.25rem;
+        }}
+        .sl-table-wrap {{
+          -webkit-overflow-scrolling: touch;
+        }}
+        [data-testid="stHorizontalBlock"] {{
+          flex-wrap: wrap !important;
+          gap: 0.55rem !important;
+        }}
+        [data-testid="stSidebar"] .stRadio label {{
+          min-height: 44px;
+          display: flex;
+          align-items: center;
+        }}
+      }}
+
       footer {{
         visibility: hidden;
       }}
@@ -1012,3 +1092,193 @@ def build_altair_bar_chart(
         )
     )
     return chart
+
+
+def render_whatsapp_link_button(url: str, label: str = "Send WhatsApp Dispatch") -> None:
+    """Render a zero-cost 1-tap WhatsApp click-to-chat dispatch button with safe URL escaping."""
+    safe_url = str(url or "").strip()
+    if not safe_url.startswith("https://wa.me/"):
+        return
+    st.markdown(
+        f'<a class="sl-wa-btn" href="{html.escape(safe_url, quote=True)}" '
+        f'target="_blank" rel="noopener noreferrer">{html.escape(label)}</a>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_pwa_install_and_offline_widget(theme_mode: str = "light") -> None:
+    """Inject PWA manifest/service-worker registration, live offline status banner, and 1-tap Install App prompt."""
+    import streamlit.components.v1 as components
+
+    t = get_theme(theme_mode)
+    is_dark = theme_mode == "dark"
+    widget_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body {{
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: {t["text_primary"]};
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }}
+  .sl-pwa-box {{
+    background: {t["bg_elevated"]};
+    border: 1px solid {t["border_strong"]};
+    border-radius: 8px;
+    padding: 10px 11px;
+    font-size: 12px;
+  }}
+  .sl-pwa-head {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }}
+  .sl-pwa-title {{
+    font-weight: 700;
+    font-size: 12px;
+    color: {t["text_primary"]};
+  }}
+  .sl-pwa-state {{
+    font-family: ui-monospace, SFMono-Regular, monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: {t["accent_soft"]};
+    color: {"#38BDF8" if is_dark else t["accent"]};
+    border: 1px solid {t["accent_border"]};
+  }}
+  .sl-pwa-state.offline {{
+    background: {t["warn_soft"]};
+    color: {t["warn_text"]};
+    border-color: {t["warn_border"]};
+  }}
+  .sl-pwa-note {{
+    color: {t["text_muted"]};
+    font-size: 11px;
+    line-height: 1.4;
+    margin-bottom: 8px;
+  }}
+  .sl-pwa-btn {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    border: 1px solid {t["accent"]};
+    background: {t["accent"]};
+    color: #FFFFFF;
+    font-weight: 600;
+    font-size: 12px;
+    cursor: pointer;
+    text-decoration: none;
+    box-sizing: border-box;
+  }}
+  .sl-pwa-btn-secondary {{
+    background: {t["bg_surface"]};
+    color: {t["text_primary"]};
+    border-color: {t["border_strong"]};
+  }}
+</style>
+</head>
+<body>
+<div class="sl-pwa-box">
+  <div class="sl-pwa-head">
+    <span class="sl-pwa-title">Mobile PWA Shell</span>
+    <span class="sl-pwa-state" id="pwa-net">ONLINE</span>
+  </div>
+  <div class="sl-pwa-note" id="pwa-note">Installable mobile app with offline fallback &amp; GPS support.</div>
+  <button type="button" class="sl-pwa-btn" id="pwa-install-btn" style="display:none;">Install SurplusLink App</button>
+  <a class="sl-pwa-btn sl-pwa-btn-secondary" id="pwa-shell-link" href="/app/static/pwa.html" target="_blank" rel="noopener noreferrer">Open Mobile App Installer</a>
+</div>
+<script>
+(function() {{
+  const netBadge = document.getElementById("pwa-net");
+  const noteEl = document.getElementById("pwa-note");
+  const installBtn = document.getElementById("pwa-install-btn");
+  const shellLink = document.getElementById("pwa-shell-link");
+
+  function syncNet() {{
+    const online = navigator.onLine !== false;
+    netBadge.textContent = online ? "ONLINE" : "OFFLINE";
+    netBadge.classList.toggle("offline", !online);
+    if (!online) {{
+      noteEl.textContent = "Connection lost. Reconnect to sync live Mysuru dispatches.";
+    }}
+  }}
+  window.addEventListener("online", syncNet);
+  window.addEventListener("offline", syncNet);
+  syncNet();
+
+  // Inject manifest & apple-touch-icon into top Streamlit document when same-origin
+  try {{
+    const doc = window.parent && window.parent.document ? window.parent.document : document;
+    if (doc && doc.head) {{
+      if (!doc.querySelector('link[rel="manifest"]')) {{
+        const mf = doc.createElement("link");
+        mf.rel = "manifest";
+        mf.href = "/app/static/manifest.webmanifest";
+        doc.head.appendChild(mf);
+      }}
+      if (!doc.querySelector('link[rel="apple-touch-icon"]')) {{
+        const apple = doc.createElement("link");
+        apple.rel = "apple-touch-icon";
+        apple.href = "/app/static/icons/apple-touch-icon.png";
+        doc.head.appendChild(apple);
+      }}
+      if (!doc.querySelector('meta[name="theme-color"]')) {{
+        const tc = doc.createElement("meta");
+        tc.name = "theme-color";
+        tc.content = "#059669";
+        doc.head.appendChild(tc);
+      }}
+    }}
+    const nav = (window.parent && window.parent.navigator) ? window.parent.navigator : navigator;
+    if (nav && "serviceWorker" in nav) {{
+      nav.serviceWorker.register("/app/static/sw.js", {{ scope: "/app/static/" }}).catch(function() {{}});
+    }}
+  }} catch (_err) {{}}
+
+  let deferredPrompt = null;
+  function bindInstall(targetWin) {{
+    if (!targetWin) return;
+    targetWin.addEventListener("beforeinstallprompt", function(ev) {{
+      ev.preventDefault();
+      deferredPrompt = ev;
+      installBtn.style.display = "inline-flex";
+      shellLink.style.display = "none";
+      noteEl.textContent = "Ready to install on your home screen.";
+    }});
+  }}
+  bindInstall(window);
+  try {{ bindInstall(window.parent); }} catch (_e) {{}}
+
+  installBtn.addEventListener("click", function() {{
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    deferredPrompt.userChoice.then(function(choice) {{
+      if (choice && choice.outcome === "accepted") {{
+        noteEl.textContent = "SurplusLink installed on this device.";
+        installBtn.style.display = "none";
+      }}
+      deferredPrompt = null;
+    }});
+  }});
+
+  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent || "");
+  if (isIos) {{
+    noteEl.textContent = "iOS: Tap Share -> Add to Home Screen or open the mobile installer.";
+  }}
+}})();
+</script>
+</body>
+</html>"""
+    components.html(widget_html, height=132, scrolling=False)
+

@@ -1,5 +1,7 @@
-"""SQLite data access, 4-role scrypt auth, Mysuru coordinates & Haversine distance,
-veg-only dietary matching, 4-digit handover PINs, driver fleet locking, and impact logic.
+"""PostgreSQL / SQLite unified data access, 4-role scrypt auth, Mysuru coordinates & Haversine distance,
+veg-only dietary matching, non-perishable & perishable safety gates, UCB cold-start exploration,
+deterministic 4-tier NGO tie-breaking, interactive multi-NGO batch splitting, WhatsApp dispatch links,
+4-digit handover PINs, driver fleet locking, and impact logic.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import re
 import secrets
 import sqlite3
 from typing import Any
+from urllib.parse import quote
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "surplus.db"
 
@@ -31,19 +34,34 @@ PRIORITY_ROUNDS_BEFORE_BROADCAST = 2
 # Default pickup collection time limit once an NGO claims a batch (capped at safe_until)
 PICKUP_WINDOW_MINUTES = 30
 
-# Urgency threshold: batches with <= 60 minutes left bypass sequential priority rounds to Broadcast-to-All
+# Urgency threshold: perishable batches with <= 60 minutes left bypass sequential priority rounds to Broadcast-to-All
 URGENCY_BROADCAST_MINUTES = 60
 
-# Cold-start exploration fairness for newly verified NGOs (< 3 decided offers)
+# Cold-start UCB exploration fairness for newly verified NGOs (< 3 decided offers)
 COLD_START_MIN_OFFERS = 3
 COLD_START_EXPLORATION_BONUS = 0.10
+DEFAULT_COLD_START_ALPHA = 0.12
+TIE_BREAK_SCORE_TOLERANCE = 0.02
 
-# FSSAI food-holding storage modes
+# Large-order split threshold (meals) for recommending multi-NGO splits
+LARGE_ORDER_SPLIT_THRESHOLD = 150
+
+# Perishability categories & storage modes
+PERISHABILITY_TYPES: tuple[str, ...] = ("perishable", "non_perishable")
+
+# FSSAI food-holding storage modes (perishable cooked/fresh)
 FSSAI_STORAGE_MODES: tuple[str, ...] = (
     "Hot Held (>60°C)",
     "Chilled (<5°C)",
     "Freshly Cooked (<2 hrs)",
     "Ambient / Room Temp (>2 hrs)",
+)
+
+# Storage modes for non-perishable packaged/dry goods
+NON_PERISHABLE_STORAGE_MODES: tuple[str, ...] = (
+    "Sealed Dry Goods (Ambient)",
+    "Packaged Grains / Staples (Sealed)",
+    "Canned / Tetra-Pack (Unopened)",
 )
 
 # Delivery photo upload limits (defense-in-depth validation)
@@ -166,8 +184,172 @@ def _resolve_db_path(db_path: str | Path | None = None) -> Path:
     return Path(db_path) if db_path is not None else DEFAULT_DB_PATH
 
 
-def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
-    """Open a SQLite connection with Row access and foreign keys enabled."""
+def _read_config_secret(key: str) -> str:
+    env_val = os.getenv(key, "").strip()
+    if env_val:
+        return env_val
+    try:
+        import streamlit as st  # type: ignore
+
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _get_postgres_dsn(db_path: str | Path | None = None) -> str | None:
+    """Return a PostgreSQL DSN when configured AND caller is not targeting an explicit custom SQLite file."""
+    if db_path is not None and Path(db_path).resolve() != DEFAULT_DB_PATH.resolve():
+        return None
+    dsn = _read_config_secret("DATABASE_URL")
+    if dsn and (dsn.startswith("postgres://") or dsn.startswith("postgresql://")):
+        return dsn
+    pg_host = _read_config_secret("PGHOST")
+    pg_db = _read_config_secret("PGDATABASE")
+    pg_user = _read_config_secret("PGUSER")
+    pg_pass = _read_config_secret("PGPASSWORD")
+    pg_port = _read_config_secret("PGPORT") or "5432"
+    if pg_host and pg_db and pg_user:
+        return f"postgresql://{quote(pg_user, safe='')}:{quote(pg_pass, safe='')}@{pg_host}:{pg_port}/{pg_db}"
+    return None
+
+
+def translate_sql_to_postgres(sql: str) -> str:
+    """Translate parameterized SQLite DDL/DML syntax cleanly into PostgreSQL syntax."""
+    pg = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+    pg = re.sub(r"\bDATE\(([^)]+)\)", r"SUBSTR(\1, 1, 10)", pg)
+
+    # Replace ? placeholders outside single-quoted string literals with %s
+    out: list[str] = []
+    in_single = False
+    i = 0
+    while i < len(pg):
+        ch = pg[i]
+        if ch == "'":
+            in_single = not in_single
+            out.append(ch)
+        elif ch == "?" and not in_single:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _PostgresCursorAdapter:
+    """Thin DB-API wrapper exposing SQLite-compatible fetchone/fetchall/lastrowid over psycopg."""
+
+    def __init__(self, raw_cursor: Any, lastrowid: int | None = None) -> None:
+        self._cur = raw_cursor
+        self.lastrowid = lastrowid
+
+    def fetchone(self) -> Any:
+        return self._cur.fetchone()
+
+    def fetchall(self) -> list[Any]:
+        return list(self._cur.fetchall())
+
+
+class _PostgresConnectionAdapter:
+    """Context-managed PostgreSQL connection exposing SQLite-compatible execute/executescript/commit."""
+
+    def __init__(self, raw_conn: Any) -> None:
+        self._conn = raw_conn
+        self.is_postgres = True
+
+    def __enter__(self) -> "_PostgresConnectionAdapter":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+    def execute(self, sql: str, params: Any = None) -> _PostgresCursorAdapter:
+        pg_sql = translate_sql_to_postgres(sql).strip()
+        is_insert_returning = (
+            bool(re.match(r"^INSERT\s+INTO\s+(users|ngos|listings|offers)\b", pg_sql, flags=re.IGNORECASE))
+            and "ON CONFLICT" not in pg_sql.upper()
+            and "RETURNING" not in pg_sql.upper()
+        )
+        if is_insert_returning:
+            pg_sql = pg_sql.rstrip(";") + " RETURNING id"
+
+        cur = self._conn.cursor()
+        if params is None:
+            cur.execute(pg_sql)
+        else:
+            cur.execute(pg_sql, tuple(params))
+
+        last_id: int | None = None
+        if is_insert_returning:
+            row = cur.fetchone()
+            if row is not None:
+                last_id = int(row["id"] if isinstance(row, dict) else row[0])
+        return _PostgresCursorAdapter(cur, lastrowid=last_id)
+
+    def executescript(self, script: str) -> None:
+        pg_script = translate_sql_to_postgres(script)
+        for stmt in pg_script.split(";"):
+            cleaned = stmt.strip()
+            if cleaned:
+                self._conn.cursor().execute(cleaned)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+
+def get_database_engine_info(db_path: str | Path | None = None) -> dict[str, Any]:
+    """Report active database backend ('postgresql' when configured & driver installed, else 'sqlite')."""
+    dsn = _get_postgres_dsn(db_path)
+    if dsn:
+        try:
+            import psycopg  # type: ignore  # noqa: F401
+
+            return {
+                "engine": "postgresql",
+                "driver": "psycopg",
+                "configured": True,
+                "label": "PostgreSQL (Production)",
+                "target": "Configured via DATABASE_URL / PG*",
+            }
+        except ImportError:
+            return {
+                "engine": "sqlite",
+                "driver": "sqlite3",
+                "configured": False,
+                "label": "SQLite Local Fallback (psycopg driver not installed)",
+                "target": str(_resolve_db_path(db_path).name),
+            }
+    return {
+        "engine": "sqlite",
+        "driver": "sqlite3",
+        "configured": False,
+        "label": "SQLite Local Fallback (Set DATABASE_URL for PostgreSQL)",
+        "target": str(_resolve_db_path(db_path).name),
+    }
+
+
+def get_connection(db_path: str | Path | None = None) -> Any:
+    """Open a PostgreSQL connection (when DATABASE_URL / PG* is configured) or SQLite fallback connection."""
+    dsn = _get_postgres_dsn(db_path)
+    if dsn:
+        try:
+            import psycopg  # type: ignore
+            from psycopg.rows import dict_row  # type: ignore
+
+            raw_conn = psycopg.connect(dsn, row_factory=dict_row)
+            return _PostgresConnectionAdapter(raw_conn)
+        except ImportError:
+            pass
+
     conn = sqlite3.connect(_resolve_db_path(db_path))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
@@ -282,11 +464,12 @@ def _slugify_username(name: str, suffix: str = "ngo") -> str:
 
 
 def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
-    """Create core SQLite tables: users, ngos, listings, and offers."""
+    """Create core tables (PostgreSQL or SQLite): users, ngos, listings, offers, and system_settings."""
     target = _resolve_db_path(db_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if get_database_engine_info(db_path)["engine"] == "sqlite":
+        target.parent.mkdir(parents=True, exist_ok=True)
 
-    with get_connection(target) as conn:
+    with get_connection(db_path) as conn:
         if reset:
             conn.executescript(
                 """
@@ -294,11 +477,18 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 DROP TABLE IF EXISTS listings;
                 DROP TABLE IF EXISTS ngos;
                 DROP TABLE IF EXISTS users;
+                DROP TABLE IF EXISTS system_settings;
                 """
             )
 
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS system_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT NOT NULL UNIQUE,
@@ -314,6 +504,7 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 vehicle_type TEXT,
                 vehicle_capacity INTEGER,
                 veg_only_pref INTEGER NOT NULL DEFAULT 0 CHECK (veg_only_pref IN (0, 1)),
+                contact_phone TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
 
@@ -331,7 +522,9 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 registration_id TEXT NOT NULL DEFAULT 'NGO-MYS-PENDING',
                 documents_note TEXT NOT NULL DEFAULT 'Trust Deed, FSSAI Permit, Pickup Contact',
                 verification_status TEXT NOT NULL DEFAULT 'verified'
-                    CHECK (verification_status IN ('verified', 'pending', 'suspended'))
+                    CHECK (verification_status IN ('verified', 'pending', 'suspended')),
+                contact_phone TEXT NOT NULL DEFAULT '',
+                last_received_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS listings (
@@ -348,6 +541,15 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 safe_until TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'open'
                     CHECK (status IN ('open', 'claimed', 'delivered', 'expired', 'refused', 'cancelled', 'zero_surplus')),
+                perishability_type TEXT NOT NULL DEFAULT 'perishable'
+                    CHECK (perishability_type IN ('perishable', 'non_perishable')),
+                urgency_tier TEXT NOT NULL DEFAULT 'standard'
+                    CHECK (urgency_tier IN ('urgent', 'standard', 'flexible')),
+                ai_suggested_expiry_hours REAL,
+                expiry_approved INTEGER NOT NULL DEFAULT 1 CHECK (expiry_approved IN (0, 1)),
+                portion_estimate_min INTEGER,
+                portion_estimate_max INTEGER,
+                portion_estimate_note TEXT,
                 fssai_confirmed INTEGER NOT NULL DEFAULT 1 CHECK (fssai_confirmed IN (0, 1)),
                 storage_mode TEXT NOT NULL DEFAULT 'Hot Held (>60°C)',
                 temperature_c REAL,
@@ -384,6 +586,8 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
                 reply_minutes REAL,
                 escalated_rank INTEGER NOT NULL DEFAULT 1 CHECK (escalated_rank >= 1),
                 is_broadcast INTEGER NOT NULL DEFAULT 0 CHECK (is_broadcast IN (0, 1)),
+                exploration_bonus REAL NOT NULL DEFAULT 0.0,
+                tie_break_reason TEXT,
                 cancel_reason TEXT,
                 created_at TEXT NOT NULL
             );
@@ -395,28 +599,63 @@ def init_db(db_path: str | Path | None = None, reset: bool = False) -> Path:
             CREATE INDEX IF NOT EXISTS idx_offers_ngo_id ON offers(ngo_id);
             """
         )
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        conn.execute(
+            """
+            INSERT INTO system_settings (key, value, updated_at)
+            VALUES ('cold_start_alpha', ?, ?)
+            ON CONFLICT(key) DO NOTHING
+            """,
+            (str(DEFAULT_COLD_START_ALPHA), now_iso),
+        )
         conn.commit()
     return target
 
 
 def ensure_schema_current(db_path: str | Path | None = None) -> bool:
-    """Return True if database exists and has the latest upgraded schema (safety, splitting, signups, photo proof)."""
+    """Return True if database exists and has the latest upgraded schema (PostgreSQL or SQLite)."""
+    engine_info = get_database_engine_info(db_path)
     target = _resolve_db_path(db_path)
-    if not target.exists():
+    if engine_info["engine"] == "sqlite" and not target.exists():
         return False
     try:
-        with get_connection(target) as conn:
-            tables = {
-                r["name"]
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            if not {"users", "ngos", "listings", "offers"}.issubset(tables):
-                return False
+        with get_connection(db_path) as conn:
+            if engine_info["engine"] == "postgresql":
+                tables = {
+                    r["table_name"]
+                    for r in conn.execute(
+                        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+                    ).fetchall()
+                }
+                if not {"users", "ngos", "listings", "offers", "system_settings"}.issubset(tables):
+                    return False
 
-            user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
-            ngo_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ngos)").fetchall()}
-            listing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(listings)").fetchall()}
-            offer_cols = {r["name"] for r in conn.execute("PRAGMA table_info(offers)").fetchall()}
+                def _pg_cols(tbl: str) -> set[str]:
+                    return {
+                        r["column_name"]
+                        for r in conn.execute(
+                            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ?",
+                            (tbl,),
+                        ).fetchall()
+                    }
+
+                user_cols = _pg_cols("users")
+                ngo_cols = _pg_cols("ngos")
+                listing_cols = _pg_cols("listings")
+                offer_cols = _pg_cols("offers")
+            else:
+                tables = {
+                    r["name"]
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if not {"users", "ngos", "listings", "offers", "system_settings"}.issubset(tables):
+                    return False
+
+                user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+                ngo_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ngos)").fetchall()}
+                listing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(listings)").fetchall()}
+                offer_cols = {r["name"] for r in conn.execute("PRAGMA table_info(offers)").fetchall()}
+
             has_mysuru = (
                 conn.execute("SELECT COUNT(*) AS c FROM ngos WHERE location LIKE '%Mysuru%'").fetchone()["c"] > 0
             )
@@ -425,11 +664,25 @@ def ensure_schema_current(db_path: str | Path | None = None) -> bool:
                 and conn.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'driver'").fetchone()["c"] > 0
             )
         return (
-            {"account_status", "applicant_location", "vehicle_type", "vehicle_capacity"}.issubset(user_cols)
-            and {"registration_id", "documents_note", "verification_status", "latitude", "longitude", "veg_only"}.issubset(
-                ngo_cols
-            )
+            {"account_status", "applicant_location", "vehicle_type", "vehicle_capacity", "contact_phone"}.issubset(user_cols)
             and {
+                "registration_id",
+                "documents_note",
+                "verification_status",
+                "latitude",
+                "longitude",
+                "veg_only",
+                "contact_phone",
+                "last_received_at",
+            }.issubset(ngo_cols)
+            and {
+                "perishability_type",
+                "urgency_tier",
+                "ai_suggested_expiry_hours",
+                "expiry_approved",
+                "portion_estimate_min",
+                "portion_estimate_max",
+                "portion_estimate_note",
                 "fssai_confirmed",
                 "storage_mode",
                 "temperature_c",
@@ -447,12 +700,185 @@ def ensure_schema_current(db_path: str | Path | None = None) -> bool:
                 "delivery_photo_name",
                 "delivered_at",
             }.issubset(listing_cols)
-            and {"is_broadcast", "cancel_reason"}.issubset(offer_cols)
+            and {"is_broadcast", "cancel_reason", "exploration_bonus", "tie_break_reason"}.issubset(offer_cols)
             and has_mysuru
             and has_users
         )
-    except sqlite3.Error:
+    except Exception:
         return False
+
+
+def get_cold_start_alpha(db_path: str | Path | None = None) -> float:
+    """Fetch configurable UCB cold-start exploration coefficient (default 0.12)."""
+    try:
+        with get_connection(db_path) as conn:
+            row = conn.execute(
+                "SELECT value FROM system_settings WHERE key = 'cold_start_alpha'"
+            ).fetchone()
+            if row is not None:
+                return max(0.0, min(0.30, float(row["value"])))
+    except Exception:
+        pass
+    return DEFAULT_COLD_START_ALPHA
+
+
+def set_cold_start_alpha(alpha: float, db_path: str | Path | None = None) -> float:
+    """Persist configurable UCB cold-start exploration coefficient for newly verified NGOs."""
+    clamped = round(max(0.0, min(0.30, float(alpha))), 3)
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO system_settings (key, value, updated_at)
+            VALUES ('cold_start_alpha', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (str(clamped), now_iso),
+        )
+        conn.commit()
+    return clamped
+
+
+def compute_ucb_exploration_bonus(
+    decided_offers: int,
+    total_network_offers: int,
+    alpha: float = DEFAULT_COLD_START_ALPHA,
+) -> float:
+    """Compute bounded UCB-style cold-start exploration bonus for newly verified NGOs (< 3 offers)."""
+    if decided_offers >= COLD_START_MIN_OFFERS or alpha <= 0.0:
+        return 0.0
+    n_total = max(1, int(total_network_offers))
+    raw_ucb = (float(alpha) / 2.2) * math.sqrt(math.log(n_total + 2.0) / float(decided_offers + 1))
+    return round(min(0.25, raw_ucb), 4)
+
+
+def apply_deterministic_tie_breaker(
+    ranked: list[dict[str, Any]],
+    threshold: float = TIE_BREAK_SCORE_TOLERANCE,
+) -> list[dict[str, Any]]:
+    """Deterministically break near-ties (scores within 0.02) using 4 equity tiers:
+
+    1. Lowest rolling 24h daily load ratio (daily_load / daily_cap)
+    2. Longest wait since last_received_at (never-served wins first, then oldest timestamp)
+    3. Own delivery vehicle (has_vehicle = 1 before 0)
+    4. Shorter Mysuru road distance (distance_km)
+    """
+    if not ranked:
+        return ranked
+
+    # Sort initially by descending raw composite score
+    ordered = sorted(ranked, key=lambda item: (-float(item["score"]), float(item["distance_km"]), int(item["ngo_id"])))
+    for item in ordered:
+        item["tie_break_reason"] = None
+
+    def _load_ratio(n: dict[str, Any]) -> float:
+        cap = max(1, int(n.get("daily_cap_meals", max(120, int(n.get("capacity", 100)) * 2))))
+        return round(int(n.get("daily_load_meals", 0)) / float(cap), 4)
+
+    def _last_received_key(n: dict[str, Any]) -> tuple[int, str]:
+        ts = str(n.get("last_received_at") or "").strip()
+        # Never served (0, "") beats any timestamp (1, ts) and older timestamps beat newer ones
+        return (0, "") if not ts else (1, ts)
+
+    def _tie_key(n: dict[str, Any]) -> tuple[float, tuple[int, str], int, float, int]:
+        return (
+            _load_ratio(n),
+            _last_received_key(n),
+            0 if bool(n.get("has_vehicle")) else 1,
+            float(n.get("distance_km", 99.0)),
+            int(n.get("ngo_id", 0)),
+        )
+
+    final_list: list[dict[str, Any]] = []
+    idx = 0
+    n_len = len(ordered)
+    while idx < n_len:
+        anchor_score = float(ordered[idx]["score"])
+        cluster = [ordered[idx]]
+        j = idx + 1
+        while j < n_len and abs(anchor_score - float(ordered[j]["score"])) <= float(threshold):
+            cluster.append(ordered[j])
+            j += 1
+
+        if len(cluster) > 1:
+            cluster.sort(key=_tie_key)
+            winner = cluster[0]
+            runner_up = cluster[1]
+            w_load = _load_ratio(winner)
+            r_load = _load_ratio(runner_up)
+            w_ts = _last_received_key(winner)
+            r_ts = _last_received_key(runner_up)
+            if w_load < r_load:
+                reason = f"Tie broken (within {threshold:.2f}): lower 24h load ({w_load * 100:.0f}% vs {r_load * 100:.0f}%)"
+            elif w_ts < r_ts:
+                reason = f"Tie broken (within {threshold:.2f}): waited longer since last donation"
+            elif bool(winner.get("has_vehicle")) and not bool(runner_up.get("has_vehicle")):
+                reason = f"Tie broken (within {threshold:.2f}): operates own pickup vehicle"
+            elif float(winner.get("distance_km", 0.0)) < float(runner_up.get("distance_km", 0.0)):
+                reason = (
+                    f"Tie broken (within {threshold:.2f}): shorter road route "
+                    f"({float(winner['distance_km']):.1f} km vs {float(runner_up['distance_km']):.1f} km)"
+                )
+            else:
+                reason = f"Tie broken (within {threshold:.2f}): deterministic partner ID order"
+            winner["tie_break_reason"] = reason
+            for other in cluster[1:]:
+                other["tie_break_reason"] = f"Near-tie with {winner['name']} (within {threshold:.2f})"
+        final_list.extend(cluster)
+        idx = j
+
+    return final_list
+
+
+def build_whatsapp_dispatch_url(
+    listing_id: int,
+    food_item: str,
+    quantity: int,
+    donor_name: str,
+    donor_location: str,
+    is_veg: bool = True,
+    perishability_type: str = "perishable",
+    ngo_name: str = "",
+    handover_pin: str | None = None,
+    pickup_deadline: str | None = None,
+    donor_lat: float | None = None,
+    donor_lng: float | None = None,
+    recipient_phone: str = "",
+    stage: str = "Priority Offer",
+) -> str:
+    """Build a 100% free 1-tap WhatsApp click-to-chat (wa.me) dispatch URL with bilingual details & OSM coordinates."""
+    digits = re.sub(r"\D", "", recipient_phone or "")
+    if len(digits) == 10:
+        wa_target = f"91{digits}"
+    elif len(digits) >= 11:
+        wa_target = digits
+    else:
+        wa_target = ""
+
+    diet_txt = "Veg" if is_veg else "Non-Veg"
+    cat_txt = "Non-Perishable (Flexible Window)" if perishability_type == "non_perishable" else "Perishable Cooked Food"
+    lines = [
+        f"SurplusLink Mysuru | {stage} (Batch #{listing_id})",
+        f"Namaskara{' ' + ngo_name if ngo_name else ''} / ನಮಸ್ಕಾರ",
+        f"Food: {food_item} ({quantity} portions, {diet_txt})",
+        f"Type: {cat_txt}",
+        f"Pickup: {donor_name}, {donor_location}",
+    ]
+    if handover_pin:
+        lines.append(f"4-Digit Handover PIN: {handover_pin}")
+    if pickup_deadline:
+        lines.append(f"Collect Before: {pickup_deadline[:16].replace('T', ' ')}")
+    if donor_lat is not None and donor_lng is not None:
+        lines.append(
+            f"Map Pin: https://www.openstreetmap.org/?mlat={float(donor_lat):.5f}&mlon={float(donor_lng):.5f}#map=16/{float(donor_lat):.5f}/{float(donor_lng):.5f}"
+        )
+
+    encoded = quote("\n".join(lines), safe="")
+    if wa_target:
+        return f"https://wa.me/{wa_target}?text={encoded}"
+    return f"https://wa.me/?text={encoded}"
 
 
 def create_or_update_user(
@@ -780,9 +1206,10 @@ def add_ngo(
     veg_only: bool = False,
     latitude: float | None = None,
     longitude: float | None = None,
+    contact_phone: str = "",
     db_path: str | Path | None = None,
 ) -> int:
-    """Insert or update an NGO profile with Mysuru coordinates & dietary policy, returning its ID."""
+    """Insert or update an NGO profile with Mysuru coordinates, dietary policy & WhatsApp phone, returning its ID."""
     resolved_status = verification_status or ("verified" if is_verified else "pending")
     verified_flag = 1 if resolved_status == "verified" else 0
     lat, lng = (
@@ -802,9 +1229,10 @@ def add_ngo(
             """
             INSERT INTO ngos (
                 name, distance_km, capacity, has_vehicle, veg_only, location,
-                latitude, longitude, is_verified, registration_id, documents_note, verification_status
+                latitude, longitude, is_verified, registration_id, documents_note,
+                verification_status, contact_phone
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 distance_km = excluded.distance_km,
                 capacity = excluded.capacity,
@@ -816,7 +1244,8 @@ def add_ngo(
                 is_verified = excluded.is_verified,
                 registration_id = excluded.registration_id,
                 documents_note = excluded.documents_note,
-                verification_status = excluded.verification_status
+                verification_status = excluded.verification_status,
+                contact_phone = excluded.contact_phone
             """,
             (
                 name.strip(),
@@ -831,6 +1260,7 @@ def add_ngo(
                 registration_id.strip(),
                 documents_note.strip(),
                 resolved_status,
+                (contact_phone or "").strip(),
             ),
         )
         row = conn.execute("SELECT id FROM ngos WHERE name = ?", (name.strip(),)).fetchone()
@@ -848,6 +1278,7 @@ def create_ngo_with_account(
     documents_note: str = "Verified by Admin",
     verification_status: str = "verified",
     account_passcode: str = "ngo123",
+    contact_phone: str = "",
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Admin helper: create a new Mysuru NGO profile and provision its NGO Portal login account."""
@@ -870,6 +1301,7 @@ def create_ngo_with_account(
         veg_only=veg_only,
         latitude=lat,
         longitude=lng,
+        contact_phone=contact_phone,
         db_path=db_path,
     )
 
@@ -895,6 +1327,7 @@ def create_ngo_with_account(
         "latitude": lat,
         "longitude": lng,
         "verification_status": verification_status,
+        "contact_phone": (contact_phone or "").strip(),
     }
 
 
@@ -909,9 +1342,10 @@ def update_ngo_profile(
     documents_note: str | None = None,
     verification_status: str | None = None,
     distance_km: float | None = None,
+    contact_phone: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Admin CRUD action: edit an existing Mysuru NGO's details, coordinates, dietary policy, or status."""
+    """Admin CRUD action: edit an existing Mysuru NGO's details, coordinates, phone, dietary policy, or status."""
     with get_connection(db_path) as conn:
         existing = conn.execute("SELECT * FROM ngos WHERE id = ?", (int(ngo_id),)).fetchone()
         if existing is None:
@@ -933,6 +1367,11 @@ def update_ngo_profile(
             documents_note.strip()
             if documents_note is not None
             else str(existing["documents_note"])
+        )
+        new_phone = (
+            contact_phone.strip()
+            if contact_phone is not None
+            else str(existing["contact_phone"] or "")
         )
 
         new_status = verification_status or str(existing["verification_status"])
@@ -958,7 +1397,7 @@ def update_ngo_profile(
             UPDATE ngos
             SET name = ?, distance_km = ?, capacity = ?, has_vehicle = ?, veg_only = ?,
                 location = ?, latitude = ?, longitude = ?, is_verified = ?,
-                registration_id = ?, documents_note = ?, verification_status = ?
+                registration_id = ?, documents_note = ?, verification_status = ?, contact_phone = ?
             WHERE id = ?
             """,
             (
@@ -974,6 +1413,7 @@ def update_ngo_profile(
                 new_reg,
                 new_docs,
                 new_status,
+                new_phone,
                 int(ngo_id),
             ),
         )
@@ -1065,8 +1505,18 @@ def validate_fssai_temperature(
     storage_mode: str,
     temperature_c: float | None,
     safe_hours: float = 4.0,
+    perishability_type: str = "perishable",
 ) -> tuple[bool, str]:
-    """Validate cooked food holding temperature against FSSAI safe-zone thresholds (>60C hot, <5C chilled)."""
+    """Validate holding temperature against FSSAI thresholds (>60C hot, <5C chilled); bypassed for non-perishable dry goods."""
+    if perishability_type == "non_perishable":
+        mode = (storage_mode or NON_PERISHABLE_STORAGE_MODES[0]).strip()
+        if float(safe_hours) > 168.0:
+            return (
+                False,
+                "Refused: non-perishable pickup window cannot exceed 7 days (168 hours) in live dispatch.",
+            )
+        return True, f"Non-perishable sealed dry storage verified ({mode}); lower urgency tier applied."
+
     mode = (storage_mode or "Hot Held (>60°C)").strip()
     if mode == "Ambient / Room Temp (>2 hrs)":
         return (
@@ -1122,6 +1572,12 @@ def create_listing(
     fssai_confirmed: bool = True,
     storage_mode: str = "Hot Held (>60°C)",
     temperature_c: float | None = None,
+    perishability_type: str = "perishable",
+    ai_suggested_expiry_hours: float | None = None,
+    expiry_approved: bool = True,
+    portion_estimate_min: int | None = None,
+    portion_estimate_max: int | None = None,
+    portion_estimate_note: str | None = None,
     parent_listing_id: int | None = None,
     split_label: str | None = None,
     urgency_broadcast: bool = False,
@@ -1130,9 +1586,16 @@ def create_listing(
     now: datetime | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Validate safety window, FSSAI holding temperature, and attestation, resolve Mysuru coords, then create listing."""
+    """Validate safety window, perishability/FSSAI temperature, expiry approval, and attestation, then create listing."""
     if quantity <= 0:
         raise ValueError("Surplus listing quantity must be greater than zero.")
+
+    perish = "non_perishable" if perishability_type == "non_perishable" else "perishable"
+    effective_storage = (
+        storage_mode
+        if (perish == "perishable" or storage_mode in NON_PERISHABLE_STORAGE_MODES)
+        else NON_PERISHABLE_STORAGE_MODES[0]
+    )
 
     current = now or datetime.now()
     cooked_dt = (
@@ -1150,17 +1613,34 @@ def create_listing(
 
     remaining_minutes = max(0.0, (safe_dt - current).total_seconds() / 60.0)
     safe, reason = is_listing_safe(cooked_dt, safe_dt, now=current)
+    if safe and not expiry_approved:
+        safe = False
+        reason = "Refused: donor must review and approve the suggested safe expiry window before posting."
     if safe and not fssai_confirmed:
         safe = False
         reason = "Refused: donor must confirm FSSAI hygiene and safe-handling attestation."
     if safe:
-        temp_ok, temp_msg = validate_fssai_temperature(storage_mode, temperature_c, safe_hours=safe_hours)
+        temp_ok, temp_msg = validate_fssai_temperature(
+            effective_storage,
+            None if perish == "non_perishable" else temperature_c,
+            safe_hours=safe_hours,
+            perishability_type=perish,
+        )
         if not temp_ok:
             safe = False
             reason = temp_msg
 
     status = "open" if safe else "refused"
-    auto_urgency = bool(urgency_broadcast) or (safe and remaining_minutes <= float(URGENCY_BROADCAST_MINUTES))
+    if perish == "non_perishable":
+        urgency_tier = "flexible"
+        auto_urgency = False
+    elif safe and remaining_minutes <= float(URGENCY_BROADCAST_MINUTES):
+        urgency_tier = "urgent"
+        auto_urgency = True
+    else:
+        urgency_tier = "standard"
+        auto_urgency = bool(urgency_broadcast)
+
     cancel_reason_val = None if safe else reason
 
     with get_connection(db_path) as conn:
@@ -1168,11 +1648,13 @@ def create_listing(
             """
             INSERT INTO listings (
                 donor_name, location, latitude, longitude, food_item, quantity, is_veg,
-                weekday, cooked_at, safe_until, status, fssai_confirmed,
+                weekday, cooked_at, safe_until, status, perishability_type, urgency_tier,
+                ai_suggested_expiry_hours, expiry_approved, portion_estimate_min,
+                portion_estimate_max, portion_estimate_note, fssai_confirmed,
                 storage_mode, temperature_c, parent_listing_id, split_label,
                 urgency_broadcast, broadcast_mode, cancel_reason
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
                 donor_name,
@@ -1186,9 +1668,16 @@ def create_listing(
                 cooked_dt.isoformat(timespec="seconds"),
                 safe_dt.isoformat(timespec="seconds"),
                 status,
+                perish,
+                urgency_tier,
+                float(ai_suggested_expiry_hours) if ai_suggested_expiry_hours is not None else float(safe_hours),
+                1 if expiry_approved else 0,
+                int(portion_estimate_min) if portion_estimate_min is not None else None,
+                int(portion_estimate_max) if portion_estimate_max is not None else None,
+                portion_estimate_note,
                 1 if fssai_confirmed else 0,
-                storage_mode,
-                float(temperature_c) if temperature_c is not None else None,
+                effective_storage,
+                None if perish == "non_perishable" else (float(temperature_c) if temperature_c is not None else None),
                 int(parent_listing_id) if parent_listing_id is not None else None,
                 split_label,
                 1 if auto_urgency else 0,
@@ -1209,10 +1698,101 @@ def create_listing(
         "safe_until": safe_dt.isoformat(timespec="seconds"),
         "cooked_at": cooked_dt.isoformat(timespec="seconds"),
         "remaining_minutes": round(remaining_minutes, 1),
+        "perishability_type": perish,
+        "urgency_tier": urgency_tier,
         "urgency_broadcast": auto_urgency,
-        "storage_mode": storage_mode,
-        "temperature_c": float(temperature_c) if temperature_c is not None else None,
+        "storage_mode": effective_storage,
+        "temperature_c": None if perish == "non_perishable" else (float(temperature_c) if temperature_c is not None else None),
         "split_label": split_label,
+    }
+
+
+def plan_multi_ngo_split(
+    quantity: int,
+    is_veg: bool = True,
+    donor_lat: float | None = None,
+    donor_lng: float | None = None,
+    max_distance_km: float | None = None,
+    perishability_type: str = "perishable",
+    force_split: bool = False,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compute a recommended multi-NGO split preview for large orders (>150 meals or exceeding top NGO capacity)."""
+    single_candidates = rank_ngos_for_listing(
+        quantity=int(quantity),
+        max_distance_km=max_distance_km,
+        is_veg=bool(is_veg),
+        donor_lat=donor_lat,
+        donor_lng=donor_lng,
+        perishability_type=perishability_type,
+        db_path=db_path,
+    )
+    pool = rank_ngos_for_listing(
+        quantity=1,
+        max_distance_km=max_distance_km,
+        is_veg=bool(is_veg),
+        donor_lat=donor_lat,
+        donor_lng=donor_lng,
+        perishability_type=perishability_type,
+        db_path=db_path,
+    )
+
+    should_split = force_split or (not single_candidates) or (int(quantity) > LARGE_ORDER_SPLIT_THRESHOLD and len(pool) >= 2)
+    if not should_split or len(pool) < 2:
+        return {
+            "recommended": False,
+            "allocations": [],
+            "unallocated_meals": 0 if single_candidates else int(quantity),
+            "eligible_pool": pool,
+        }
+
+    allocations: list[dict[str, Any]] = []
+    remaining_qty = int(quantity)
+
+    # When splitting an order that fits >150 meals, cap each share evenly so multiple shelters share equitably
+    target_cap_per_ngo = (
+        max(60, int(math.ceil(int(quantity) / float(min(3, len(pool))))))
+        if (force_split or (int(quantity) > LARGE_ORDER_SPLIT_THRESHOLD and single_candidates))
+        else int(quantity)
+    )
+
+    for ngo in pool:
+        max_take = min(int(ngo["capacity"]), int(ngo.get("remaining_daily_cap", ngo["capacity"])))
+        if max_take < 10:
+            continue
+        take = min(remaining_qty, max_take, target_cap_per_ngo if len(allocations) < 2 else max_take)
+        if take > 0:
+            allocations.append(
+                {
+                    "ngo_id": int(ngo["ngo_id"]),
+                    "ngo_name": str(ngo["name"]),
+                    "quantity": int(take),
+                    "max_capacity": int(max_take),
+                    "distance_km": float(ngo["distance_km"]),
+                    "score": float(ngo["score"]),
+                    "tie_break_reason": ngo.get("tie_break_reason"),
+                }
+            )
+            remaining_qty -= int(take)
+        if remaining_qty <= 0:
+            break
+
+    # If remaining meals still exist due to even target_cap, top up existing allocations up to their real max_take
+    if remaining_qty > 0 and allocations:
+        for alloc in allocations:
+            headroom = alloc["max_capacity"] - alloc["quantity"]
+            if headroom > 0:
+                add_qty = min(remaining_qty, headroom)
+                alloc["quantity"] += add_qty
+                remaining_qty -= add_qty
+            if remaining_qty <= 0:
+                break
+
+    return {
+        "recommended": len(allocations) >= 2,
+        "allocations": allocations if len(allocations) >= 2 else [],
+        "unallocated_meals": max(0, remaining_qty),
+        "eligible_pool": pool,
     }
 
 
@@ -1226,13 +1806,27 @@ def create_and_dispatch_surplus(
     fssai_confirmed: bool = True,
     storage_mode: str = "Hot Held (>60°C)",
     temperature_c: float | None = None,
+    perishability_type: str = "perishable",
+    ai_suggested_expiry_hours: float | None = None,
+    expiry_approved: bool = True,
+    portion_estimate_min: int | None = None,
+    portion_estimate_max: int | None = None,
+    portion_estimate_note: str | None = None,
+    custom_splits: list[dict[str, Any]] | None = None,
     max_distance_km: float | None = None,
     auto_split: bool = True,
     cooked_at: datetime | str | None = None,
     now: datetime | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Create surplus batch(es) with FSSAI temp check, Urgency Auto-Broadcast (<60m), and Large-Event Multi-NGO Splitting."""
+    """Create surplus batch(es) with perishability/FSSAI safety gate, Urgency Auto-Broadcast (<60m), and Interactive/Auto Multi-NGO Splitting."""
+    perish = "non_perishable" if perishability_type == "non_perishable" else "perishable"
+    effective_storage = (
+        storage_mode
+        if (perish == "perishable" or storage_mode in NON_PERISHABLE_STORAGE_MODES)
+        else NON_PERISHABLE_STORAGE_MODES[0]
+    )
+
     current = now or datetime.now()
     cooked_dt = (
         datetime.fromisoformat(cooked_at)
@@ -1243,13 +1837,21 @@ def create_and_dispatch_surplus(
     remaining_minutes = max(0.0, (safe_dt - current).total_seconds() / 60.0)
     lat, lng = resolve_mysuru_coords(location)
 
-    # Pre-check safety & FSSAI temperature before attempting any split
+    # Pre-check safety, expiry approval, and FSSAI temperature before attempting any split
     safe, reason = is_listing_safe(cooked_dt, safe_dt, now=current)
+    if safe and not expiry_approved:
+        safe = False
+        reason = "Refused: donor must approve the suggested safe expiry window before posting."
     if safe and not fssai_confirmed:
         safe = False
         reason = "Refused: donor must confirm FSSAI hygiene and safe-handling attestation."
     if safe:
-        temp_ok, temp_msg = validate_fssai_temperature(storage_mode, temperature_c, safe_hours=safe_hours)
+        temp_ok, temp_msg = validate_fssai_temperature(
+            effective_storage,
+            None if perish == "non_perishable" else temperature_c,
+            safe_hours=safe_hours,
+            perishability_type=perish,
+        )
         if not temp_ok:
             safe = False
             reason = temp_msg
@@ -1264,8 +1866,14 @@ def create_and_dispatch_surplus(
             cooked_at=cooked_dt,
             safe_hours=safe_hours,
             fssai_confirmed=fssai_confirmed,
-            storage_mode=storage_mode,
+            storage_mode=effective_storage,
             temperature_c=temperature_c,
+            perishability_type=perish,
+            ai_suggested_expiry_hours=ai_suggested_expiry_hours,
+            expiry_approved=expiry_approved,
+            portion_estimate_min=portion_estimate_min,
+            portion_estimate_max=portion_estimate_max,
+            portion_estimate_note=portion_estimate_note,
             latitude=lat,
             longitude=lng,
             now=current,
@@ -1276,24 +1884,77 @@ def create_and_dispatch_surplus(
             "reason": refused["reason"],
             "was_split": False,
             "urgency_broadcast": False,
+            "perishability_type": perish,
             "listing_ids": [refused["listing_id"]],
             "primary_listing_id": refused["listing_id"],
             "dispatches": [],
         }
 
-    urgency_mode = remaining_minutes <= float(URGENCY_BROADCAST_MINUTES)
+    urgency_mode = (perish == "perishable") and (remaining_minutes <= float(URGENCY_BROADCAST_MINUTES))
 
-    # Check if any single eligible NGO can handle the full batch (respecting Veg-Only, radius, and 24h cap)
-    single_candidates = rank_ngos_for_listing(
-        quantity=int(quantity),
-        max_distance_km=max_distance_km,
-        is_veg=bool(is_veg),
-        donor_lat=lat,
-        donor_lng=lng,
-        db_path=db_path,
-    )
+    # Build allocations: either explicit interactive custom_splits OR automatic multi-NGO split when needed
+    resolved_allocations: list[tuple[int, str, int]] = []
+    remaining_unalloc = 0
 
-    if single_candidates or not auto_split:
+    if custom_splits and len(custom_splits) >= 2:
+        cleaned_splits = [s for s in custom_splits if int(s.get("quantity", 0)) > 0]
+        if len(cleaned_splits) >= 2:
+            total_custom = sum(int(s["quantity"]) for s in cleaned_splits)
+            if total_custom != int(quantity):
+                return {
+                    "accepted": False,
+                    "reason": f"Custom NGO split total ({total_custom} meals) must equal batch quantity ({quantity} meals).",
+                    "was_split": False,
+                    "urgency_broadcast": False,
+                    "perishability_type": perish,
+                    "listing_ids": [],
+                    "primary_listing_id": None,
+                    "dispatches": [],
+                }
+            with get_connection(db_path) as conn:
+                for sp in cleaned_splits:
+                    nid = int(sp["ngo_id"])
+                    ngo_r = conn.execute("SELECT id, name, is_verified, veg_only FROM ngos WHERE id = ?", (nid,)).fetchone()
+                    if ngo_r is None or not bool(ngo_r["is_verified"]):
+                        return {
+                            "accepted": False,
+                            "reason": f"Selected split partner NGO #{nid} is not verified.",
+                            "was_split": False,
+                            "urgency_broadcast": False,
+                            "perishability_type": perish,
+                            "listing_ids": [],
+                            "primary_listing_id": None,
+                            "dispatches": [],
+                        }
+                    if (not is_veg) and bool(ngo_r["veg_only"]):
+                        return {
+                            "accepted": False,
+                            "reason": f"{ngo_r['name']} is Veg-Only and cannot receive a Non-Veg split.",
+                            "was_split": False,
+                            "urgency_broadcast": False,
+                            "perishability_type": perish,
+                            "listing_ids": [],
+                            "primary_listing_id": None,
+                            "dispatches": [],
+                        }
+                    resolved_allocations.append((nid, str(ngo_r["name"]), int(sp["quantity"])))
+    elif auto_split:
+        plan = plan_multi_ngo_split(
+            quantity=int(quantity),
+            is_veg=bool(is_veg),
+            donor_lat=lat,
+            donor_lng=lng,
+            max_distance_km=max_distance_km,
+            perishability_type=perish,
+            force_split=False,
+            db_path=db_path,
+        )
+        if plan["recommended"]:
+            for alloc in plan["allocations"]:
+                resolved_allocations.append((int(alloc["ngo_id"]), str(alloc["ngo_name"]), int(alloc["quantity"])))
+            remaining_unalloc = int(plan["unallocated_meals"])
+
+    if len(resolved_allocations) < 2:
         created = create_listing(
             donor_name=donor_name,
             location=location,
@@ -1303,8 +1964,14 @@ def create_and_dispatch_surplus(
             cooked_at=cooked_dt,
             safe_hours=safe_hours,
             fssai_confirmed=fssai_confirmed,
-            storage_mode=storage_mode,
+            storage_mode=effective_storage,
             temperature_c=temperature_c,
+            perishability_type=perish,
+            ai_suggested_expiry_hours=ai_suggested_expiry_hours,
+            expiry_approved=expiry_approved,
+            portion_estimate_min=portion_estimate_min,
+            portion_estimate_max=portion_estimate_max,
+            portion_estimate_note=portion_estimate_note,
             urgency_broadcast=urgency_mode,
             latitude=lat,
             longitude=lng,
@@ -1324,6 +1991,8 @@ def create_and_dispatch_surplus(
                 "reason": created["reason"],
                 "was_split": False,
                 "urgency_broadcast": True,
+                "perishability_type": perish,
+                "urgency_tier": created["urgency_tier"],
                 "remaining_minutes": created["remaining_minutes"],
                 "listing_ids": [lid],
                 "primary_listing_id": lid,
@@ -1350,6 +2019,8 @@ def create_and_dispatch_surplus(
             "reason": created["reason"],
             "was_split": False,
             "urgency_broadcast": False,
+            "perishability_type": perish,
+            "urgency_tier": created["urgency_tier"],
             "remaining_minutes": created["remaining_minutes"],
             "listing_ids": [lid],
             "primary_listing_id": lid,
@@ -1360,71 +2031,20 @@ def create_and_dispatch_surplus(
                     "split_label": None,
                     "broadcasted": False,
                     "created": bool(offer.get("created")),
+                    "ngo_id": offer.get("ngo_id"),
                     "ngo_name": offer.get("ngo_name", ""),
                     "ngo_names": [offer["ngo_name"]] if offer.get("created") else [],
+                    "tie_break_reason": offer.get("tie_break_reason"),
                 }
             ],
         }
 
-    # Large-Event Multi-NGO Auto-Split: allocate greedily across top-ranked eligible NGOs (min 1 meal)
-    pool = rank_ngos_for_listing(
-        quantity=1,
-        max_distance_km=max_distance_km,
-        is_veg=bool(is_veg),
-        donor_lat=lat,
-        donor_lng=lng,
-        db_path=db_path,
-    )
-    allocations: list[tuple[dict[str, Any], int]] = []
-    remaining_qty = int(quantity)
-    for ngo in pool:
-        max_take = min(int(ngo["capacity"]), int(ngo.get("remaining_daily_cap", ngo["capacity"])))
-        if max_take < 10:
-            continue
-        take = min(remaining_qty, max_take)
-        if take > 0:
-            allocations.append((ngo, take))
-            remaining_qty -= take
-        if remaining_qty <= 0:
-            break
-
-    # If fewer than 2 splits possible, fall back to creating single open listing (unassigned until capacity/radius changes)
-    if len(allocations) < 2:
-        created = create_listing(
-            donor_name=donor_name,
-            location=location,
-            food_item=food_item,
-            quantity=int(quantity),
-            is_veg=bool(is_veg),
-            cooked_at=cooked_dt,
-            safe_hours=safe_hours,
-            fssai_confirmed=fssai_confirmed,
-            storage_mode=storage_mode,
-            temperature_c=temperature_c,
-            urgency_broadcast=urgency_mode,
-            latitude=lat,
-            longitude=lng,
-            now=current,
-            db_path=db_path,
-        )
-        return {
-            "accepted": True,
-            "reason": created["reason"],
-            "was_split": False,
-            "urgency_broadcast": urgency_mode,
-            "remaining_minutes": created["remaining_minutes"],
-            "listing_ids": [created["listing_id"]],
-            "primary_listing_id": created["listing_id"],
-            "dispatches": [],
-            "unallocated_meals": int(quantity),
-        }
-
-    total_parts = len(allocations)
+    total_parts = len(resolved_allocations)
     created_ids: list[int] = []
     dispatches: list[dict[str, Any]] = []
     parent_id: int | None = None
 
-    for idx, (target_ngo, part_qty) in enumerate(allocations, start=1):
+    for idx, (target_ngo_id, target_ngo_name, part_qty) in enumerate(resolved_allocations, start=1):
         split_tag = f"Split {idx}/{total_parts}"
         part_created = create_listing(
             donor_name=donor_name,
@@ -1435,8 +2055,14 @@ def create_and_dispatch_surplus(
             cooked_at=cooked_dt,
             safe_hours=safe_hours,
             fssai_confirmed=fssai_confirmed,
-            storage_mode=storage_mode,
+            storage_mode=effective_storage,
             temperature_c=temperature_c,
+            perishability_type=perish,
+            ai_suggested_expiry_hours=ai_suggested_expiry_hours,
+            expiry_approved=expiry_approved,
+            portion_estimate_min=portion_estimate_min,
+            portion_estimate_max=portion_estimate_max,
+            portion_estimate_note=portion_estimate_note,
             parent_listing_id=parent_id,
             split_label=split_tag,
             urgency_broadcast=urgency_mode,
@@ -1473,7 +2099,7 @@ def create_and_dispatch_surplus(
         else:
             offer = create_priority_offer(
                 listing_id=part_lid,
-                ngo_id=int(target_ngo["ngo_id"]),
+                ngo_id=int(target_ngo_id),
                 created_at=current,
                 max_distance_km=max_distance_km,
                 db_path=db_path,
@@ -1485,8 +2111,9 @@ def create_and_dispatch_surplus(
                     "split_label": split_tag,
                     "broadcasted": False,
                     "created": bool(offer.get("created")),
-                    "ngo_name": offer.get("ngo_name", target_ngo["name"]),
-                    "ngo_names": [offer.get("ngo_name", target_ngo["name"])],
+                    "ngo_id": int(target_ngo_id),
+                    "ngo_name": offer.get("ngo_name", target_ngo_name),
+                    "ngo_names": [offer.get("ngo_name", target_ngo_name)],
                 }
             )
 
@@ -1495,7 +2122,9 @@ def create_and_dispatch_surplus(
         "reason": reason,
         "was_split": True,
         "split_count": total_parts,
-        "unallocated_meals": max(0, remaining_qty),
+        "unallocated_meals": max(0, remaining_unalloc),
+        "perishability_type": perish,
+        "urgency_tier": "flexible" if perish == "non_perishable" else ("urgent" if urgency_mode else "standard"),
         "urgency_broadcast": urgency_mode,
         "remaining_minutes": round(remaining_minutes, 1),
         "listing_ids": created_ids,
@@ -1549,6 +2178,13 @@ def get_donations_audit_log(
                 l.fssai_confirmed,
                 l.storage_mode,
                 l.temperature_c,
+                l.perishability_type,
+                l.urgency_tier,
+                l.ai_suggested_expiry_hours,
+                l.expiry_approved,
+                l.portion_estimate_min,
+                l.portion_estimate_max,
+                l.portion_estimate_note,
                 l.parent_listing_id,
                 l.split_label,
                 l.urgency_broadcast,
@@ -1563,8 +2199,10 @@ def get_donations_audit_log(
                 l.cancel_reason,
                 acc.ngo_name AS claimed_by_ngo,
                 acc.ngo_reg_id AS ngo_registration_id,
+                acc.ngo_contact_phone AS ngo_contact_phone,
                 acc.reply_minutes AS claim_reply_minutes,
                 acc.is_broadcast AS claimed_via_broadcast,
+                acc.tie_break_reason AS claim_tie_break_reason,
                 (SELECT COUNT(*) FROM offers o2 WHERE o2.listing_id = l.id) AS total_offers,
                 (
                     SELECT COUNT(*) FROM offers o3
@@ -1576,12 +2214,18 @@ def get_donations_audit_log(
                     o.listing_id,
                     n.name AS ngo_name,
                     n.registration_id AS ngo_reg_id,
+                    n.contact_phone AS ngo_contact_phone,
                     o.reply_minutes,
-                    o.is_broadcast
+                    o.is_broadcast,
+                    o.tie_break_reason
                 FROM offers o
                 JOIN ngos n ON n.id = o.ngo_id
                 WHERE o.status = 'accepted'
-                GROUP BY o.listing_id
+                  AND o.id = (
+                      SELECT MAX(o_s.id)
+                      FROM offers o_s
+                      WHERE o_s.listing_id = o.listing_id AND o_s.status = 'accepted'
+                  )
             ) acc ON acc.listing_id = l.id
             WHERE l.status != 'zero_surplus'
             ORDER BY l.cooked_at DESC, l.id DESC
@@ -1667,6 +2311,11 @@ def get_ngo_stats(
                 n.registration_id,
                 n.documents_note,
                 n.verification_status,
+                n.contact_phone,
+                COALESCE(
+                    n.last_received_at,
+                    MAX(CASE WHEN o.status = 'accepted' THEN o.created_at END)
+                ) AS last_received_at,
                 COUNT(
                     CASE
                         WHEN o.status IN ('accepted', 'declined', 'ignored', 'expired', 'ngo_cancelled', 'no_show')
@@ -1741,11 +2390,20 @@ def rank_ngos_for_listing(
     donor_lat: float | None = None,
     donor_lng: float | None = None,
     enforce_daily_cap: bool = True,
+    perishability_type: str = "perishable",
+    cold_start_alpha: float | None = None,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank eligible NGOs by reliability, reply speed, Mysuru road distance, 24h daily load cap, and cold-start fairness."""
+    """Rank eligible NGOs by reliability, reply speed, Mysuru road distance, 24h load cap, UCB cold-start, and deterministic tie-breaking."""
     excluded = exclude_ngo_ids or set()
+    perish = "non_perishable" if str(perishability_type or "").lower() == "non_perishable" else "perishable"
+    eff_alpha = (
+        float(cold_start_alpha)
+        if cold_start_alpha is not None
+        else get_cold_start_alpha(db_path=db_path)
+    )
     stats = get_ngo_stats(db_path=db_path)
+    total_network_offers = max(1, sum(int(n.get("total_decided") or 0) for n in stats))
     ranked: list[dict[str, Any]] = []
 
     for ngo in stats:
@@ -1777,26 +2435,32 @@ def rank_ngos_for_listing(
         wait_min = float(ngo["avg_reply_minutes"])
         vehicle_bonus = 0.05 if ngo["has_vehicle"] else -0.05
         decided = int(ngo["total_decided"])
-        cold_start_bonus = (
-            round(COLD_START_EXPLORATION_BONUS * ((COLD_START_MIN_OFFERS - decided) / float(COLD_START_MIN_OFFERS)), 4)
-            if decided < COLD_START_MIN_OFFERS
-            else 0.0
+        cold_start_bonus = compute_ucb_exploration_bonus(
+            decided_offers=decided,
+            total_network_offers=total_network_offers,
+            alpha=eff_alpha,
         )
         daily_cap = int(ngo.get("daily_cap_meals", max(120, int(ngo["capacity"]) * 2)))
         daily_load = int(ngo.get("daily_load_meals", 0))
         load_ratio = (daily_load / float(daily_cap)) if daily_cap > 0 else 0.0
         load_penalty = round(max(0.0, (load_ratio - 0.60) / 0.40) * 0.12, 4) if load_ratio > 0.60 else 0.0
 
-        waiting_penalty = (wait_min / 15.0) * 0.25
-        distance_penalty = (dist / 10.0) * 0.15
+        # Relax urgency penalties for non-perishable dry/packaged goods so capacity & fairness dominate
+        if perish == "non_perishable":
+            waiting_penalty = (wait_min / 15.0) * 0.10
+            distance_penalty = (dist / 10.0) * 0.06
+        else:
+            waiting_penalty = (wait_min / 15.0) * 0.25
+            distance_penalty = (dist / 10.0) * 0.15
         score = acc + vehicle_bonus + cold_start_bonus - waiting_penalty - distance_penalty - load_penalty
 
         vehicle_note = "has pickup vehicle" if ngo["has_vehicle"] else "needs volunteer driver"
         diet_note = "Veg-Only policy" if ngo.get("veg_only") else "Veg & Non-Veg"
+        ucb_note = f", +{cold_start_bonus:.3f} UCB exploration" if cold_start_bonus > 0 else ""
         explanation = (
             f"{ngo['name']} ({dist:.1f} km): {acc * 100:.0f}% smoothed acceptance "
             f"({ngo['accepted_count']}/{ngo['total_decided']} offers), "
-            f"avg reply {wait_min:.1f} min, 24h load {daily_load}/{daily_cap}, {vehicle_note}, {diet_note}."
+            f"avg reply {wait_min:.1f} min, 24h load {daily_load}/{daily_cap}{ucb_note}, {vehicle_note}, {diet_note}."
         )
 
         ranked.append(
@@ -1805,15 +2469,16 @@ def rank_ngos_for_listing(
                 "hub_distance_km": float(ngo["distance_km"]),
                 "distance_km": dist,
                 "cold_start_bonus": cold_start_bonus,
+                "exploration_bonus": cold_start_bonus,
                 "load_penalty": load_penalty,
+                "perishability_type": perish,
                 "score": round(score, 4),
                 "predicted_acceptance_pct": round(acc * 100.0, 1),
                 "explanation": explanation,
             }
         )
 
-    ranked.sort(key=lambda item: (-item["score"], item["distance_km"], item["ngo_id"]))
-    return ranked
+    return apply_deterministic_tie_breaker(ranked)
 
 
 def create_priority_offer(
@@ -1852,6 +2517,10 @@ def create_priority_offer(
         asked_ids = {int(r["ngo_id"]) for r in asked_ids_rows}
         next_rank = int(asked_rows["max_rank"] or 0) + 1 if asked_rows else 1
 
+    perish = str(listing["perishability_type"] or "perishable")
+    exploration_bonus = 0.0
+    tie_break_reason: str | None = None
+
     if ngo_id is None:
         candidates = rank_ngos_for_listing(
             quantity=int(listing["quantity"]),
@@ -1860,6 +2529,7 @@ def create_priority_offer(
             is_veg=bool(listing["is_veg"]),
             donor_lat=listing["latitude"],
             donor_lng=listing["longitude"],
+            perishability_type=perish,
             db_path=db_path,
         )
         if not candidates:
@@ -1870,6 +2540,8 @@ def create_priority_offer(
         chosen = candidates[0]
         target_ngo_id = int(chosen["ngo_id"])
         target_ngo_name = str(chosen["name"])
+        exploration_bonus = float(chosen.get("exploration_bonus") or chosen.get("cold_start_bonus") or 0.0)
+        tie_break_reason = chosen.get("tie_break_reason")
     else:
         target_ngo_id = int(ngo_id)
         with get_connection(db_path) as conn:
@@ -1883,10 +2555,13 @@ def create_priority_offer(
     with get_connection(db_path) as conn:
         cursor = conn.execute(
             """
-            INSERT INTO offers (listing_id, ngo_id, status, reply_minutes, escalated_rank, is_broadcast, created_at)
-            VALUES (?, ?, 'pending', NULL, ?, 0, ?)
+            INSERT INTO offers (
+                listing_id, ngo_id, status, reply_minutes, escalated_rank, is_broadcast,
+                exploration_bonus, tie_break_reason, created_at
+            )
+            VALUES (?, ?, 'pending', NULL, ?, 0, ?, ?, ?)
             """,
-            (listing_id, target_ngo_id, next_rank, timestamp),
+            (listing_id, target_ngo_id, next_rank, exploration_bonus, tie_break_reason, timestamp),
         )
         offer_id = int(cursor.lastrowid)
         conn.commit()
@@ -1899,6 +2574,8 @@ def create_priority_offer(
         "ngo_name": target_ngo_name,
         "escalated_rank": next_rank,
         "is_broadcast": False,
+        "exploration_bonus": exploration_bonus,
+        "tie_break_reason": tie_break_reason,
         "status": "pending",
     }
 
@@ -1940,6 +2617,7 @@ def broadcast_to_remaining_ngos(
         }
         next_rank = int(asked_rows["max_rank"] or 0) + 1 if asked_rows else 1
 
+    perish = str(listing["perishability_type"] or "perishable")
     candidates = rank_ngos_for_listing(
         quantity=int(listing["quantity"]),
         exclude_ngo_ids=asked_ids,
@@ -1947,6 +2625,7 @@ def broadcast_to_remaining_ngos(
         is_veg=bool(listing["is_veg"]),
         donor_lat=listing["latitude"],
         donor_lng=listing["longitude"],
+        perishability_type=perish,
         db_path=db_path,
     )
     if not candidates:
@@ -1961,10 +2640,20 @@ def broadcast_to_remaining_ngos(
         for cand in candidates:
             cursor = conn.execute(
                 """
-                INSERT INTO offers (listing_id, ngo_id, status, reply_minutes, escalated_rank, is_broadcast, created_at)
-                VALUES (?, ?, 'pending', NULL, ?, 1, ?)
+                INSERT INTO offers (
+                    listing_id, ngo_id, status, reply_minutes, escalated_rank, is_broadcast,
+                    exploration_bonus, tie_break_reason, created_at
+                )
+                VALUES (?, ?, 'pending', NULL, ?, 1, ?, ?, ?)
                 """,
-                (listing_id, int(cand["ngo_id"]), next_rank, timestamp),
+                (
+                    listing_id,
+                    int(cand["ngo_id"]),
+                    next_rank,
+                    float(cand.get("exploration_bonus") or cand.get("cold_start_bonus") or 0.0),
+                    cand.get("tie_break_reason"),
+                    timestamp,
+                ),
             )
             created_offers.append(
                 {
@@ -2040,6 +2729,10 @@ def respond_to_offer(
             conn.execute(
                 "UPDATE offers SET status = 'expired' WHERE listing_id = ? AND id != ? AND status = 'pending'",
                 (offer["listing_id"], offer_id),
+            )
+            conn.execute(
+                "UPDATE ngos SET last_received_at = ? WHERE id = ?",
+                (current.isoformat(timespec="seconds"), int(offer["ngo_id"])),
             )
             listing_status = "claimed"
 
@@ -2499,6 +3192,14 @@ def mark_delivered(
                 """,
                 (photo_b64, safe_photo_name, safe_photo_mime, delivered_iso, int(listing_id)),
             )
+        conn.execute(
+            """
+            UPDATE ngos
+            SET last_received_at = ?
+            WHERE id IN (SELECT ngo_id FROM offers WHERE listing_id = ? AND status = 'accepted')
+            """,
+            (delivered_iso, int(listing_id)),
+        )
         conn.commit()
 
 
@@ -2706,6 +3407,8 @@ def get_driver_portal_data(
                     l.assigned_driver,
                     l.storage_mode,
                     l.temperature_c,
+                    l.perishability_type,
+                    l.urgency_tier,
                     l.split_label,
                     l.urgency_broadcast,
                     n.id AS ngo_id,
@@ -2713,6 +3416,7 @@ def get_driver_portal_data(
                     n.location AS ngo_location,
                     n.latitude AS ngo_lat,
                     n.longitude AS ngo_lng,
+                    n.contact_phone AS ngo_contact_phone,
                     n.has_vehicle AS ngo_has_vehicle
                 FROM listings l
                 JOIN offers o ON o.listing_id = l.id AND o.status = 'accepted'
@@ -2797,10 +3501,10 @@ def get_weekday_surplus_average(
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT DATE(cooked_at) AS day_date, SUM(quantity) AS day_total
+            SELECT SUBSTR(cooked_at, 1, 10) AS day_date, SUM(quantity) AS day_total
             FROM listings
             WHERE weekday = ? AND status NOT IN ('refused', 'cancelled')
-            GROUP BY DATE(cooked_at)
+            GROUP BY SUBSTR(cooked_at, 1, 10)
             ORDER BY day_date ASC
             """,
             (weekday,),
@@ -2891,12 +3595,12 @@ def get_last_30_days_meals(
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT DATE(cooked_at) AS day_date, COALESCE(SUM(quantity), 0) AS meals
+            SELECT SUBSTR(cooked_at, 1, 10) AS day_date, COALESCE(SUM(quantity), 0) AS meals
             FROM listings
             WHERE status IN ('claimed', 'delivered')
-              AND DATE(cooked_at) >= ?
-              AND DATE(cooked_at) <= ?
-            GROUP BY DATE(cooked_at)
+              AND SUBSTR(cooked_at, 1, 10) >= ?
+              AND SUBSTR(cooked_at, 1, 10) <= ?
+            GROUP BY SUBSTR(cooked_at, 1, 10)
             ORDER BY day_date ASC
             """,
             (start_day.isoformat(), end_day.isoformat()),
@@ -3040,7 +3744,8 @@ def get_donor_summary(
                 for o in conn.execute(
                     """
                     SELECT o.*, n.name AS ngo_name, n.has_vehicle, n.distance_km,
-                           n.location AS ngo_location, n.latitude AS ngo_lat, n.longitude AS ngo_lng
+                           n.location AS ngo_location, n.latitude AS ngo_lat, n.longitude AS ngo_lng,
+                           n.contact_phone AS ngo_contact_phone
                     FROM offers o
                     JOIN ngos n ON n.id = o.ngo_id
                     WHERE o.listing_id = ?
@@ -3100,6 +3805,8 @@ def get_ngo_portal_data(
                     o.status AS offer_status,
                     o.escalated_rank,
                     o.is_broadcast,
+                    o.exploration_bonus,
+                    o.tie_break_reason,
                     o.created_at AS offer_created_at,
                     l.donor_name,
                     l.location AS donor_location,
@@ -3113,6 +3820,8 @@ def get_ngo_portal_data(
                     l.fssai_confirmed,
                     l.storage_mode,
                     l.temperature_c,
+                    l.perishability_type,
+                    l.urgency_tier,
                     l.split_label,
                     l.urgency_broadcast
                 FROM offers o
@@ -3149,6 +3858,8 @@ def get_ngo_portal_data(
                     l.handover_pin,
                     l.storage_mode,
                     l.temperature_c,
+                    l.perishability_type,
+                    l.urgency_tier,
                     l.split_label,
                     l.assigned_driver
                 FROM offers o
@@ -3269,6 +3980,8 @@ def get_map_overlay_data(db_path: str | Path | None = None) -> dict[str, Any]:
                     l.quantity,
                     l.is_veg,
                     l.status AS listing_status,
+                    l.perishability_type,
+                    l.urgency_tier,
                     l.assigned_driver,
                     o.status AS offer_status,
                     o.is_broadcast,
@@ -3422,6 +4135,8 @@ def build_audit_csv(records: list[dict[str, Any]]) -> str:
         "Food Saved (kg)",
         "CO2e Avoided (kg)",
         "Diet",
+        "Category",
+        "Urgency Tier",
         "FSSAI Attestation",
         "Storage Mode",
         "Temperature (C)",
@@ -3441,6 +4156,8 @@ def build_audit_csv(records: list[dict[str, Any]]) -> str:
         kg = round(qty * KG_PER_MEAL, 2) if rescued else 0.0
         co2 = round(kg * CO2E_KG_PER_KG_FOOD, 2) if rescued else 0.0
         temp_val = f"{float(row['temperature_c']):.1f}" if row.get("temperature_c") is not None else "N/A"
+        perish_label = "Non-Perishable" if str(row.get("perishability_type") or "") == "non_perishable" else "Perishable"
+        urgency_label = str(row.get("urgency_tier") or ("flexible" if perish_label == "Non-Perishable" else "standard")).title()
         writer.writerow(
             [
                 _sanitize_csv_cell(f"#{row.get('id', '')}"),
@@ -3454,6 +4171,8 @@ def build_audit_csv(records: list[dict[str, Any]]) -> str:
                 kg,
                 co2,
                 "Veg" if row.get("is_veg") else "Non-Veg",
+                perish_label,
+                urgency_label,
                 "Confirmed" if row.get("fssai_confirmed") else "Refused",
                 _sanitize_csv_cell(row.get("storage_mode") or "Hot Held (>60°C)"),
                 temp_val,
@@ -3532,6 +4251,7 @@ def build_fssai_handover_certificate_html(
   <table>
     <tr><th>Donor Kitchen &amp; Location</th><td>{esc(record['donor_name'])} · {esc(record['location'])}</td></tr>
     <tr><th>Food Item &amp; Diet</th><td>{esc(record['food_item'])} ({'Vegetarian' if record.get('is_veg') else 'Non-Vegetarian'})</td></tr>
+    <tr><th>Perishability &amp; Urgency</th><td>{'Non-Perishable (Packaged / Dry Goods)' if str(record.get('perishability_type') or '') == 'non_perishable' else 'Perishable (Cooked / Fresh)'} · {esc(str(record.get('urgency_tier') or 'standard').title())}</td></tr>
     <tr><th>Portions Rescued</th><td>{esc(qty)} meals</td></tr>
     <tr><th>FSSAI Hygiene Attestation</th><td>{'Confirmed by Donor Kitchen' if record.get('fssai_confirmed') else 'Not Confirmed'}</td></tr>
     <tr><th>Holding Mode &amp; Temperature</th><td>{esc(record.get('storage_mode') or 'Hot Held (>60°C)')} · {esc(temp_str)}</td></tr>

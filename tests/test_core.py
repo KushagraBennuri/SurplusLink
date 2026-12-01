@@ -16,12 +16,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from db import (
     PICKUP_WINDOW_MINUTES,
     add_ngo,
+    apply_deterministic_tie_breaker,
     assign_pickup_driver,
     authenticate_user,
     authenticate_user_detailed,
     build_audit_csv,
     build_fssai_handover_certificate_html,
+    build_whatsapp_dispatch_url,
     compute_mysuru_distance_km,
+    compute_ucb_exploration_bonus,
     create_and_dispatch_surplus,
     create_listing,
     create_ngo_with_account,
@@ -29,7 +32,9 @@ from db import (
     enforce_pickup_deadlines,
     escalate_offer,
     expire_stale_listings,
+    get_cold_start_alpha,
     get_connection,
+    get_database_engine_info,
     get_demo_accounts,
     get_donations_audit_log,
     get_donor_summary,
@@ -46,6 +51,7 @@ from db import (
     handle_claimed_pickup_failure,
     init_db,
     mark_delivered,
+    plan_multi_ngo_split,
     rank_ngos_for_listing,
     register_pending_account,
     release_pickup_driver,
@@ -53,11 +59,20 @@ from db import (
     resolve_mysuru_coords,
     respond_to_offer,
     review_pending_signup,
+    set_cold_start_alpha,
     set_ngo_verification_status,
+    translate_sql_to_postgres,
     update_ngo_profile,
 )
-from intake_ai import KANNADA_SAMPLE_NOTE, parse_surplus_intake
-from osm_map import build_mysuru_osm_html
+from intake_ai import (
+    KANNADA_SAMPLE_NOTE,
+    estimate_portions_from_input,
+    parse_surplus_intake,
+    suggest_expiry_window,
+    transcribe_voice_intake,
+    validate_food_name_and_suggest,
+)
+from osm_map import build_mysuru_osm_html, build_osm_directions_url
 from seed import DEMO_PASSCODES, seed_database
 
 
@@ -1178,6 +1193,330 @@ def test_leaderboards_sanitized_csv_and_xss_safe_fssai_certificate() -> None:
         assert "SurplusLink Mysuru" in cert_html
 
 
+def test_gibberish_food_name_blocker_and_suggestions() -> None:
+    """Verify strict gibberish food-name validation blocks nonsense and returns 3 valid Mysuru suggestions."""
+    for bad in ("asdfghjkl", "12345", "qwerty xyz", "aaaaa", "test123"):
+        res = validate_food_name_and_suggest(bad, perishability_type="perishable")
+        assert res["is_valid"] is False, f"Expected '{bad}' to be rejected"
+        assert len(res["suggestions"]) == 3
+        assert all(isinstance(s, str) and len(s) >= 3 for s in res["suggestions"])
+
+    bad_dry = validate_food_name_and_suggest("zxcvbnm", perishability_type="non_perishable")
+    assert bad_dry["is_valid"] is False
+    assert len(bad_dry["suggestions"]) == 3
+
+    good_perish = validate_food_name_and_suggest("Bisi Bele Bath", perishability_type="perishable")
+    assert good_perish["is_valid"] is True
+
+    good_dry = validate_food_name_and_suggest("Sealed Basmati Rice Packs", perishability_type="non_perishable")
+    assert good_dry["is_valid"] is True
+
+    good_kn = validate_food_name_and_suggest("ಬಿಸಿಬೇಳೆ ಬಾತ್", perishability_type="perishable")
+    assert good_kn["is_valid"] is True
+
+
+def test_ai_expiry_advisor_and_non_perishable_flow() -> None:
+    """Verify AI expiry advisor differentiates perishable vs non-perishable, enforces approval, and sets flexible urgency."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 19, 0, 0)
+
+        p_adv = suggest_expiry_window("Curd Rice", perishability_type="perishable", storage_mode="Hot Held (>60°C)", is_veg=True)
+        assert 1.0 <= p_adv["suggested_hours"] <= 6.0
+        assert p_adv["urgency_tier"] in ("standard", "urgent")
+        assert len(p_adv["rationale"]) > 10
+
+        np_adv = suggest_expiry_window("Sealed Basmati Rice Packs", perishability_type="non_perishable", storage_mode="Sealed Dry Ambient", is_veg=True)
+        assert 24.0 <= np_adv["suggested_hours"] <= 72.0
+        assert np_adv["urgency_tier"] == "flexible"
+
+        # Unapproved expiry must be refused
+        unapproved = create_and_dispatch_surplus(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Sealed Basmati Rice Packs",
+            quantity=50,
+            is_veg=True,
+            safe_hours=48.0,
+            storage_mode="Sealed Dry Ambient",
+            temperature_c=None,
+            perishability_type="non_perishable",
+            ai_suggested_expiry_hours=np_adv["suggested_hours"],
+            expiry_approved=False,
+            now=now,
+            db_path=db_path,
+        )
+        assert unapproved["accepted"] is False
+        assert "approve" in unapproved["reason"].lower()
+
+        # Approved non-perishable succeeds without hot/cold temperature and stays flexible (no urgent broadcast)
+        approved = create_and_dispatch_surplus(
+            donor_name="Gokulam Grand Banquet",
+            location="Gokulam 3rd Stage, Mysuru",
+            food_item="Sealed Basmati Rice Packs",
+            quantity=50,
+            is_veg=True,
+            safe_hours=48.0,
+            storage_mode="Sealed Dry Ambient",
+            temperature_c=None,
+            perishability_type="non_perishable",
+            ai_suggested_expiry_hours=np_adv["suggested_hours"],
+            expiry_approved=True,
+            now=now,
+            db_path=db_path,
+        )
+        assert approved["accepted"] is True
+        assert approved["perishability_type"] == "non_perishable"
+        assert approved["urgency_broadcast"] is False
+
+        audit = get_donations_audit_log(db_path=db_path)
+        rec = next(r for r in audit if r["id"] == approved["primary_listing_id"])
+        assert rec["perishability_type"] == "non_perishable"
+        assert rec["urgency_tier"] == "flexible"
+
+        csv_out = build_audit_csv([rec])
+        assert "Non-Perishable" in csv_out
+        assert "Flexible" in csv_out
+        cert_html = build_fssai_handover_certificate_html(approved["primary_listing_id"], db_path=db_path)
+        assert "Non-Perishable" in cert_html
+
+
+def test_interactive_custom_multi_ngo_split_and_validation() -> None:
+    """Verify multi-NGO split planner and explicit custom_splits dispatch plus sum & dietary validation."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        now = datetime(2026, 11, 30, 19, 0, 0)
+
+        plan = plan_multi_ngo_split(quantity=240, is_veg=True, max_distance_km=12.0, db_path=db_path)
+        assert plan["recommended"] is True
+        assert len(plan["allocations"]) >= 2
+        assert sum(a["quantity"] for a in plan["allocations"]) == 240
+
+        verified = get_ngos(verified_only=True, db_path=db_path)
+        ngo_a = next(n for n in verified if not bool(n["veg_only"]))
+        ngo_b = next(n for n in verified if n["id"] != ngo_a["id"] and bool(n["veg_only"]))
+
+        # Mismatched sum must be rejected cleanly
+        bad_sum = create_and_dispatch_surplus(
+            donor_name="Royal Pavilion Event Caterers",
+            location="Sayyaji Rao Road, Mysuru",
+            food_item="Vegetable Pulao & Kurma",
+            quantity=200,
+            is_veg=True,
+            safe_hours=4.0,
+            storage_mode="Hot Held (>60°C)",
+            temperature_c=66.0,
+            custom_splits=[
+                {"ngo_id": ngo_a["id"], "quantity": 100},
+                {"ngo_id": ngo_b["id"], "quantity": 80},
+            ],
+            now=now,
+            db_path=db_path,
+        )
+        assert bad_sum["accepted"] is False
+        assert "must equal" in bad_sum["reason"].lower()
+
+        # Non-Veg custom split assigning to a Veg-Only NGO must be rejected cleanly
+        bad_diet = create_and_dispatch_surplus(
+            donor_name="Royal Pavilion Event Caterers",
+            location="Sayyaji Rao Road, Mysuru",
+            food_item="Chicken Biryani",
+            quantity=180,
+            is_veg=False,
+            safe_hours=3.5,
+            storage_mode="Hot Held (>60°C)",
+            temperature_c=68.0,
+            custom_splits=[
+                {"ngo_id": ngo_a["id"], "quantity": 90},
+                {"ngo_id": ngo_b["id"], "quantity": 90},
+            ],
+            now=now,
+            db_path=db_path,
+        )
+        assert bad_diet["accepted"] is False
+        assert "veg-only" in bad_diet["reason"].lower()
+
+        # Valid custom 2-NGO Veg split dispatches exact quantities
+        good_split = create_and_dispatch_surplus(
+            donor_name="Royal Pavilion Event Caterers",
+            location="Sayyaji Rao Road, Mysuru",
+            food_item="Vegetable Pulao & Kurma",
+            quantity=200,
+            is_veg=True,
+            safe_hours=4.0,
+            storage_mode="Hot Held (>60°C)",
+            temperature_c=66.0,
+            custom_splits=[
+                {"ngo_id": ngo_a["id"], "quantity": 120},
+                {"ngo_id": ngo_b["id"], "quantity": 80},
+            ],
+            now=now,
+            db_path=db_path,
+        )
+        assert good_split["accepted"] is True
+        assert good_split["was_split"] is True
+        assert good_split["split_count"] == 2
+        dispatched_map = {d["ngo_id"]: d["quantity"] for d in good_split["dispatches"]}
+        assert dispatched_map == {ngo_a["id"]: 120, ngo_b["id"]: 80}
+
+
+def test_ucb_cold_start_and_deterministic_tie_breaker() -> None:
+    """Verify configurable UCB cold-start alpha decay and deterministic 4-tier NGO tie-breaking."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+
+        saved = set_cold_start_alpha(0.18, db_path=db_path)
+        assert saved == 0.18
+        assert get_cold_start_alpha(db_path=db_path) == 0.18
+
+        b0 = compute_ucb_exploration_bonus(0, 50, alpha=0.18)
+        b1 = compute_ucb_exploration_bonus(1, 50, alpha=0.18)
+        b2 = compute_ucb_exploration_bonus(2, 50, alpha=0.18)
+        b3 = compute_ucb_exploration_bonus(3, 50, alpha=0.18)
+        assert b0 > b1 > b2 > 0.0
+        assert b3 == 0.0
+
+        # Tier 1: Lower 24h load ratio breaks tie within 0.02
+        t1 = apply_deterministic_tie_breaker([
+            {"ngo_id": 1, "name": "Heavy Load NGO", "score": 0.81, "daily_load_meals": 150, "daily_cap_meals": 200, "last_received_at": "2026-11-29T10:00:00", "has_vehicle": 1, "distance_km": 1.0},
+            {"ngo_id": 2, "name": "Light Load NGO", "score": 0.80, "daily_load_meals": 20, "daily_cap_meals": 200, "last_received_at": "2026-11-30T10:00:00", "has_vehicle": 0, "distance_km": 5.0},
+        ])
+        assert t1[0]["name"] == "Light Load NGO"
+        assert "lower 24h load" in str(t1[0]["tie_break_reason"]).lower()
+
+        # Tier 2: Longest wait since last_received_at (never-served wins)
+        t2 = apply_deterministic_tie_breaker([
+            {"ngo_id": 1, "name": "Recent NGO", "score": 0.81, "daily_load_meals": 0, "daily_cap_meals": 200, "last_received_at": "2026-11-30T18:00:00", "has_vehicle": 1, "distance_km": 1.0},
+            {"ngo_id": 2, "name": "Waiting NGO", "score": 0.80, "daily_load_meals": 0, "daily_cap_meals": 200, "last_received_at": None, "has_vehicle": 0, "distance_km": 4.0},
+        ])
+        assert t2[0]["name"] == "Waiting NGO"
+        assert "waited longer" in str(t2[0]["tie_break_reason"]).lower()
+
+        # Tier 3: Own pickup vehicle breaks equal load + equal timestamp tie
+        t3 = apply_deterministic_tie_breaker([
+            {"ngo_id": 1, "name": "No Vehicle NGO", "score": 0.81, "daily_load_meals": 40, "daily_cap_meals": 200, "last_received_at": "2026-11-30T12:00:00", "has_vehicle": 0, "distance_km": 1.0},
+            {"ngo_id": 2, "name": "Own Van NGO", "score": 0.80, "daily_load_meals": 40, "daily_cap_meals": 200, "last_received_at": "2026-11-30T12:00:00", "has_vehicle": 1, "distance_km": 4.0},
+        ])
+        assert t3[0]["name"] == "Own Van NGO"
+        assert "vehicle" in str(t3[0]["tie_break_reason"]).lower()
+
+        # Tier 4: Shorter Mysuru road distance breaks all remaining equal ties
+        t4 = apply_deterministic_tie_breaker([
+            {"ngo_id": 1, "name": "Farther NGO", "score": 0.81, "daily_load_meals": 40, "daily_cap_meals": 200, "last_received_at": "2026-11-30T12:00:00", "has_vehicle": 1, "distance_km": 4.8},
+            {"ngo_id": 2, "name": "Closer NGO", "score": 0.80, "daily_load_meals": 40, "daily_cap_meals": 200, "last_received_at": "2026-11-30T12:00:00", "has_vehicle": 1, "distance_km": 1.6},
+        ])
+        assert t4[0]["name"] == "Closer NGO"
+        assert "shorter road route" in str(t4[0]["tie_break_reason"]).lower()
+
+
+def test_voice_fallback_and_portion_estimation() -> None:
+    """Verify Kannada/English voice fallback parsing and container-based portion estimation."""
+    voice_res = transcribe_voice_intake(
+        audio_bytes=None,
+        fallback_text="೬೦ ಪ್ಲೇಟ್ ಬಿಸಿಬೇಳೆ ಬಾತ್ ೩ ಗಂಟೆ ಸೇಫ್",
+    )
+    assert voice_res["ok"] is True
+    assert voice_res["parsed"]["quantity"] == 60
+    assert voice_res["parsed"]["is_veg"] is True
+    assert voice_res["parsed"]["safe_hours"] == 3.0
+
+    tray_est = estimate_portions_from_input(
+        text="Vegetable Pulao",
+        container_hint="3 large catering trays",
+        perishability_type="perishable",
+    )
+    assert tray_est["ok"] is True
+    assert tray_est["min_portions"] <= tray_est["estimated_portions"] <= tray_est["max_portions"]
+    assert tray_est["estimated_portions"] >= 50
+    assert "tray" in tray_est["vessel_summary"].lower()
+
+    dry_est = estimate_portions_from_input(
+        text="Sealed Basmati Rice",
+        container_hint="10 kg dry rice bags",
+        perishability_type="non_perishable",
+    )
+    assert dry_est["ok"] is True
+    assert dry_est["estimated_portions"] == 80
+    assert dry_est["min_portions"] <= dry_est["estimated_portions"] <= dry_est["max_portions"]
+
+
+def test_whatsapp_dispatch_url_and_osrm_live_gps_map() -> None:
+    """Verify free WhatsApp wa.me dispatch URLs, OSM turn-by-turn URLs, and OSRM + Live GPS map HTML."""
+    wa_url = build_whatsapp_dispatch_url(
+        listing_id=108,
+        food_item="Bisi Bele Bath",
+        quantity=60,
+        donor_name="Gokulam Grand Banquet",
+        donor_location="Gokulam 3rd Stage, Mysuru",
+        is_veg=True,
+        perishability_type="perishable",
+        ngo_name="Annadata Foundation Mysuru",
+        handover_pin="4829",
+        pickup_deadline="2026-11-30T20:30:00",
+        donor_lat=12.3282,
+        donor_lng=76.6285,
+        recipient_phone="9845012345",
+        stage="Claimed Pickup",
+    )
+    assert wa_url.startswith("https://wa.me/919845012345?text=")
+    assert "108" in wa_url
+    assert "4829" in wa_url
+    assert "openstreetmap.org" in wa_url
+
+    osm_dir = build_osm_directions_url(12.3282, 76.6285, 12.3072, 76.6420)
+    assert osm_dir.startswith("https://www.openstreetmap.org/directions?engine=fossgis_osrm_car")
+    assert "12.32820" in osm_dir and "76.64200" in osm_dir
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = _make_seeded_db(Path(tmp))
+        overlay = get_map_overlay_data(db_path=db_path)
+        map_html = build_mysuru_osm_html(
+            center_lat=12.3072,
+            center_lng=76.6420,
+            radius_km=8.0,
+            ngos=overlay["ngos"],
+            kitchens=overlay["kitchens"],
+            routes=overlay["active_routes"],
+            theme_mode="light",
+            enable_osrm_routing=True,
+            enable_live_gps=True,
+        )
+        assert "router.project-osrm.org" in map_html
+        assert "navigator.geolocation.watchPosition" in map_html
+        assert "textContent" in map_html
+        assert "innerHTML" not in map_html
+
+
+def test_postgres_sql_translation_and_pwa_assets() -> None:
+    """Verify PostgreSQL SQL dialect translation, engine diagnostics, and static PWA shell + icons."""
+    pg_ddl = translate_sql_to_postgres("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
+    assert "SERIAL PRIMARY KEY" in pg_ddl
+    assert "AUTOINCREMENT" not in pg_ddl
+
+    pg_dml = translate_sql_to_postgres("SELECT * FROM ngos WHERE id = ? AND status = '?' AND capacity >= ?")
+    assert pg_dml == "SELECT * FROM ngos WHERE id = %s AND status = '?' AND capacity >= %s"
+
+    engine_info = get_database_engine_info()
+    assert engine_info["engine"] in ("sqlite", "postgresql")
+
+    root = Path(__file__).resolve().parent.parent
+    manifest_path = root / "static" / "manifest.webmanifest"
+    sw_path = root / "static" / "sw.js"
+    offline_path = root / "static" / "offline.html"
+    pwa_html_path = root / "static" / "pwa.html"
+    assert manifest_path.exists()
+    assert sw_path.exists()
+    assert offline_path.exists()
+    assert pwa_html_path.exists()
+    assert "SurplusLink" in manifest_path.read_text(encoding="utf-8")
+
+    for icon_name in ("pwa-192x192.png", "pwa-512x512.png", "pwa-maskable-512x512.png", "apple-touch-icon.png"):
+        icon_file = root / "static" / "icons" / icon_name
+        assert icon_file.exists(), f"Missing PWA icon {icon_name}"
+        header = icon_file.read_bytes()[:8]
+        assert header == b"\x89PNG\r\n\x1a\n", f"Invalid PNG header for {icon_name}"
+
+
 if __name__ == "__main__":
     tests = [
         test_schema_and_mysuru_seed_integrity,
@@ -1203,6 +1542,13 @@ if __name__ == "__main__":
         test_doorstep_delivery_photo_validation_and_persistence,
         test_self_service_signup_queue_and_admin_approval,
         test_leaderboards_sanitized_csv_and_xss_safe_fssai_certificate,
+        test_gibberish_food_name_blocker_and_suggestions,
+        test_ai_expiry_advisor_and_non_perishable_flow,
+        test_interactive_custom_multi_ngo_split_and_validation,
+        test_ucb_cold_start_and_deterministic_tie_breaker,
+        test_voice_fallback_and_portion_estimation,
+        test_whatsapp_dispatch_url_and_osrm_live_gps_map,
+        test_postgres_sql_translation_and_pwa_assets,
     ]
     for fn in tests:
         fn()

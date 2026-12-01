@@ -22,10 +22,11 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from db import (
-    COLD_START_EXPLORATION_BONUS,
-    COLD_START_MIN_OFFERS,
     WEEKDAYS,
+    apply_deterministic_tie_breaker,
     compute_mysuru_distance_km,
+    compute_ucb_exploration_bonus,
+    get_cold_start_alpha,
     get_ngo_stats,
     get_offer_history,
 )
@@ -151,17 +152,26 @@ def rank_ngos_with_ml(
     donor_lat: float | None = None,
     donor_lng: float | None = None,
     enforce_daily_cap: bool = True,
+    perishability_type: str = "perishable",
+    cold_start_alpha: float | None = None,
     model_bundle: dict[str, Any] | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Rank eligible NGOs by ML acceptance, wait time, road distance, 24h daily load cap, and cold-start fairness."""
+    """Rank eligible NGOs by ML acceptance, wait time, road distance, 24h load cap, UCB cold-start, and deterministic tie-breaking."""
     now = datetime.now()
     resolved_weekday = weekday or now.strftime("%A")
     resolved_hour = int(hour_of_day if hour_of_day is not None else now.hour)
     excluded = exclude_ngo_ids or set()
+    perish = "non_perishable" if str(perishability_type or "").lower() == "non_perishable" else "perishable"
+    eff_alpha = (
+        float(cold_start_alpha)
+        if cold_start_alpha is not None
+        else get_cold_start_alpha(db_path=db_path)
+    )
 
     bundle = model_bundle or train_acceptance_model(db_path=db_path)
     ngo_stats = get_ngo_stats(db_path=db_path)
+    total_network_offers = max(1, sum(int(n.get("total_decided") or 0) for n in ngo_stats))
 
     ranked: list[dict[str, Any]] = []
     excluded_veg_only: list[str] = []
@@ -213,15 +223,19 @@ def rank_ngos_with_ml(
 
         decided = int(ngo["total_decided"])
         smoothed_wait = (float(ngo["avg_reply_minutes"]) * decided + 8.0 * 2.0) / (decided + 2.0)
-        waiting_penalty = (smoothed_wait / 15.0) * 0.25
-        distance_penalty = (eff_dist / 10.0) * 0.15
+        if perish == "non_perishable":
+            waiting_penalty = (smoothed_wait / 15.0) * 0.10
+            distance_penalty = (eff_dist / 10.0) * 0.06
+        else:
+            waiting_penalty = (smoothed_wait / 15.0) * 0.25
+            distance_penalty = (eff_dist / 10.0) * 0.15
         vehicle_bonus = 0.05 if ngo["has_vehicle"] else -0.05
 
-        # Cold-start exploration fairness for newly verified NGOs with < 3 decided offers
-        cold_start_bonus = (
-            round(COLD_START_EXPLORATION_BONUS * ((COLD_START_MIN_OFFERS - decided) / float(COLD_START_MIN_OFFERS)), 4)
-            if decided < COLD_START_MIN_OFFERS
-            else 0.0
+        # UCB-style cold-start exploration bonus for newly verified NGOs with < 3 decided offers
+        cold_start_bonus = compute_ucb_exploration_bonus(
+            decided_offers=decided,
+            total_network_offers=total_network_offers,
+            alpha=eff_alpha,
         )
         # Daily load saturation pressure above 60% of 24h cap
         load_ratio = (daily_load / float(daily_cap)) if daily_cap > 0 else 0.0
@@ -233,9 +247,11 @@ def rank_ngos_with_ml(
 
         fairness_parts: list[str] = []
         if cold_start_bonus > 0:
-            fairness_parts.append(f"+{cold_start_bonus:.2f} cold-start boost")
+            fairness_parts.append(f"+{cold_start_bonus:.3f} UCB cold-start")
         if load_penalty > 0:
             fairness_parts.append(f"-{load_penalty:.2f} high daily load")
+        if perish == "non_perishable":
+            fairness_parts.append("Flexible dry-goods pace")
         fairness_note = ", ".join(fairness_parts) if fairness_parts else "Standard"
         daily_load_label = f"{daily_load}/{daily_cap} ({daily_load_pct:.0f}%)"
 
@@ -257,9 +273,11 @@ def rank_ngos_with_ml(
                 "waiting_penalty": round(waiting_penalty, 4),
                 "distance_penalty": round(distance_penalty, 4),
                 "cold_start_bonus": cold_start_bonus,
+                "exploration_bonus": cold_start_bonus,
                 "load_penalty": load_penalty,
                 "daily_load_label": daily_load_label,
                 "fairness_note": fairness_note,
+                "perishability_type": perish,
                 "score": round(score, 4),
                 "vehicle_label": vehicle_label,
                 "dietary_policy": dietary_policy,
@@ -267,12 +285,14 @@ def rank_ngos_with_ml(
             }
         )
 
-    ranked.sort(key=lambda item: (-item["score"], item["distance_km"], item["ngo_id"]))
+    ranked = apply_deterministic_tie_breaker(ranked)
 
     why_summary = _build_plain_english_summary(
         ranked,
         max_distance_km=max_distance_km,
         is_veg=is_veg,
+        perishability_type=perish,
+        cold_start_alpha=eff_alpha,
         excluded_veg_only=excluded_veg_only,
         excluded_daily_cap=excluded_daily_cap,
     )
@@ -280,6 +300,8 @@ def rank_ngos_with_ml(
         "ranked_ngos": ranked,
         "excluded_veg_only": excluded_veg_only,
         "excluded_daily_cap": excluded_daily_cap,
+        "perishability_type": perish,
+        "cold_start_alpha": round(eff_alpha, 3),
         "why_summary": why_summary,
         "model_metrics": {
             "trained": bundle.get("trained", False),
@@ -294,6 +316,8 @@ def _build_plain_english_summary(
     ranked: list[dict[str, Any]],
     max_distance_km: float | None = None,
     is_veg: bool = True,
+    perishability_type: str = "perishable",
+    cold_start_alpha: float = 0.12,
     excluded_veg_only: list[str] | None = None,
     excluded_daily_cap: list[str] | None = None,
 ) -> str:
@@ -304,7 +328,7 @@ def _build_plain_english_summary(
         cap_note = f" Daily cap reached for: {', '.join(excluded_daily_cap)}." if excluded_daily_cap else ""
         return (
             f"No single verified NGO{diet_note} currently has enough remaining capacity{radius_note} for this full batch."
-            f"{cap_note} Enable Large-Event Auto-Split to divide this donation across multiple verified NGOs."
+            f"{cap_note} Use Multi-NGO Split Dispatch to divide this donation across multiple verified NGOs."
         )
 
     top = ranked[0]
@@ -313,6 +337,14 @@ def _build_plain_english_summary(
         f"~{top['smoothed_wait_minutes']:.1f} min typical reply, {top['distance_km']:.1f} km road distance, "
         f"24h load {top['daily_load_label']})."
     ]
+
+    if top.get("tie_break_reason"):
+        lines.append(f"**Deterministic Tie-Breaker**: {top['tie_break_reason']}")
+
+    if perishability_type == "non_perishable":
+        lines.append(
+            "Non-perishable dry/packaged batch: relaxed urgency weighting prioritizes NGO capacity and fair rotation over rapid-spoilage sprint speed."
+        )
 
     demoted_nearby = [
         ngo for ngo in ranked[1:] if float(ngo["distance_km"]) < float(top["distance_km"])
@@ -327,12 +359,18 @@ def _build_plain_english_summary(
         )
     else:
         lines.append(
-            "Rankings weigh predicted acceptance likelihood, reply speed, 24-hour daily load balance, cold-start fairness, and Mysuru road distance."
+            "Rankings weigh predicted acceptance likelihood, reply speed, 24-hour daily load balance, UCB cold-start fairness, and Mysuru road distance."
         )
 
-    boosted = [n["name"] for n in ranked if float(n.get("cold_start_bonus", 0.0)) > 0]
+    boosted = [
+        f"{n['name']} (+{float(n.get('cold_start_bonus', 0.0)):.3f})"
+        for n in ranked
+        if float(n.get("cold_start_bonus", 0.0)) > 0
+    ]
     if boosted:
-        lines.append(f"Cold-start exploration boost active for new partner(s): **{', '.join(boosted)}**.")
+        lines.append(
+            f"UCB Cold-Start Exploration (alpha={cold_start_alpha:.2f}) active for new partner(s): **{', '.join(boosted)}**."
+        )
 
     if (not is_veg) and excluded_veg_only:
         skipped = ", ".join(excluded_veg_only)

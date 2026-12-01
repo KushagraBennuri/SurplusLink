@@ -29,28 +29,29 @@ import ui_theme as _ui_theme_mod
 # Always reload base modules before dependent modules (portal_views, seed).
 if (
     not hasattr(_db_mod, "create_and_dispatch_surplus")
-    or not hasattr(_db_mod, "register_pending_account")
-    or not hasattr(_db_mod, "build_fssai_handover_certificate_html")
+    or not hasattr(_db_mod, "plan_multi_ngo_split")
+    or not hasattr(_db_mod, "build_whatsapp_dispatch_url")
+    or not hasattr(_db_mod, "get_database_engine_info")
 ):
     _db_mod = importlib.reload(_db_mod)
-if not hasattr(_intake_mod, "KANNADA_SAMPLE_NOTE"):
+if (
+    not hasattr(_intake_mod, "validate_food_name_and_suggest")
+    or not hasattr(_intake_mod, "transcribe_voice_intake")
+    or not hasattr(_intake_mod, "estimate_portions_from_input")
+):
     _intake_mod = importlib.reload(_intake_mod)
-if "enforce_daily_cap" not in inspect.signature(_ml_mod.rank_ngos_with_ml).parameters:
+if "perishability_type" not in inspect.signature(_ml_mod.rank_ngos_with_ml).parameters:
     _ml_mod = importlib.reload(_ml_mod)
-if not hasattr(_osm_mod, "render_mysuru_osm_map"):
+if not hasattr(_osm_mod, "build_osm_directions_url"):
     _osm_mod = importlib.reload(_osm_mod)
 if (
-    not hasattr(_ui_theme_mod, "render_styled_table")
-    or "breadcrumb_prefix" not in inspect.signature(_ui_theme_mod.render_page_header).parameters
+    not hasattr(_ui_theme_mod, "render_pwa_install_and_offline_widget")
+    or not hasattr(_ui_theme_mod, "render_whatsapp_link_button")
 ):
     _ui_theme_mod = importlib.reload(_ui_theme_mod)
-if (
-    not hasattr(_portal_mod, "render_driver_portal")
-    or not hasattr(_portal_mod, "build_fssai_handover_certificate_html")
-    or not hasattr(_portal_mod, "review_pending_signup")
-):
+if not hasattr(_portal_mod, "render_surplus_composer"):
     _portal_mod = importlib.reload(_portal_mod)
-if not hasattr(_seed_mod, "DEMO_PASSCODES") or not hasattr(_seed_mod, "register_pending_account"):
+if not hasattr(_seed_mod, "SAMPLE_NON_PERISHABLES"):
     _seed_mod = importlib.reload(_seed_mod)
 
 from db import (
@@ -63,6 +64,7 @@ from db import (
     authenticate_user_detailed,
     build_audit_csv,
     build_fssai_handover_certificate_html,
+    build_whatsapp_dispatch_url,
     compute_mysuru_distance_km,
     create_and_dispatch_surplus,
     create_listing,
@@ -71,7 +73,9 @@ from db import (
     ensure_schema_current,
     escalate_offer,
     expire_stale_listings,
+    get_cold_start_alpha,
     get_connection,
+    get_database_engine_info,
     get_demo_accounts,
     get_donations_audit_log,
     get_impact_leaderboards,
@@ -90,8 +94,8 @@ from db import (
     rescind_listing_by_donor,
     resolve_mysuru_coords,
     respond_to_offer,
+    set_cold_start_alpha,
 )
-from intake_ai import KANNADA_SAMPLE_NOTE, parse_surplus_intake
 from ml_engine import rank_ngos_with_ml, train_acceptance_model
 from osm_map import render_mysuru_osm_map
 from portal_views import (
@@ -104,6 +108,7 @@ from portal_views import (
     render_donor_portal,
     render_driver_portal,
     render_ngo_portal,
+    render_surplus_composer,
 )
 from seed import DEMO_PASSCODES, SAMPLE_DONORS, seed_database
 from simulation import forecast_tomorrow_and_backtest, run_400_listing_simulation
@@ -115,7 +120,9 @@ from ui_theme import (
     render_kpi_grid,
     render_loop_strip,
     render_page_header,
+    render_pwa_install_and_offline_widget,
     render_styled_table,
+    render_whatsapp_link_button,
 )
 
 st.set_page_config(
@@ -311,9 +318,16 @@ def _post_and_match_now(
     fssai_confirmed: bool = True,
     storage_mode: str = "Hot Held (>60°C)",
     temperature_c: float | None = None,
+    perishability_type: str = "perishable",
+    ai_suggested_expiry_hours: float | None = None,
+    expiry_approved: bool = True,
+    portion_estimate_min: int | None = None,
+    portion_estimate_max: int | None = None,
+    portion_estimate_note: str | None = None,
     auto_split: bool = True,
+    custom_splits: list[dict[str, int]] | None = None,
 ) -> tuple[bool, str, int | None]:
-    """Post cooked surplus with FSSAI temp check, Urgency Auto-Broadcast (<60m), and Large-Event Multi-NGO Splitting."""
+    """Post perishable or non-perishable surplus with FSSAI temp check, Urgency Auto-Broadcast (<60m), and Interactive Multi-NGO Splitting."""
     now = datetime.now()
     cooked_at = now - timedelta(hours=float(hours_since_cooked))
     radius_km = float(st.session_state["max_radius_km"])
@@ -328,8 +342,15 @@ def _post_and_match_now(
         fssai_confirmed=bool(fssai_confirmed),
         storage_mode=storage_mode,
         temperature_c=temperature_c,
+        perishability_type=perishability_type,
+        ai_suggested_expiry_hours=ai_suggested_expiry_hours,
+        expiry_approved=bool(expiry_approved),
+        portion_estimate_min=portion_estimate_min,
+        portion_estimate_max=portion_estimate_max,
+        portion_estimate_note=portion_estimate_note,
         max_distance_km=radius_km,
         auto_split=bool(auto_split),
+        custom_splits=custom_splits,
         cooked_at=cooked_at,
         now=now,
         db_path=DEFAULT_DB_PATH,
@@ -339,6 +360,7 @@ def _post_and_match_now(
 
     primary_id = int(res["primary_listing_id"])
     st.session_state["selected_listing_id"] = primary_id
+    perish_tag = "Non-Perishable (Flexible Priority)" if res.get("perishability_type") == "non_perishable" else "Perishable"
 
     if res.get("was_split"):
         parts_summary = "; ".join(
@@ -357,7 +379,7 @@ def _post_and_match_now(
         )
         return (
             True,
-            f"Large-event batch ({quantity} meals) automatically split into **{res['split_count']} linked sub-batches**: "
+            f"Multi-NGO Split ({perish_tag}, {quantity} meals) dispatched across **{res['split_count']} linked sub-batches**: "
             f"{parts_summary}.{urgent_note}{unalloc_note}",
             primary_id,
         )
@@ -373,10 +395,11 @@ def _post_and_match_now(
         )
 
     if dispatch.get("created") and dispatch.get("ngo_name"):
+        tb_note = f" ({dispatch['tie_break_reason']})" if dispatch.get("tie_break_reason") else ""
         return (
             True,
-            f"Listing #{primary_id} posted ({_format_storage_temp_label(storage_mode, temperature_c)}). "
-            f"Priority Offer #1 dispatched to **{dispatch['ngo_name']}**.",
+            f"Listing #{primary_id} posted ({perish_tag} · {_format_storage_temp_label(storage_mode, temperature_c)}). "
+            f"Priority Offer #1 dispatched to **{dispatch['ngo_name']}**{tb_note}.",
             primary_id,
         )
 
@@ -431,6 +454,8 @@ def _render_login_screen() -> None:
                 "Mysuru demo database and 4-role accounts reset cleanly.",
             )
             st.rerun()
+        st.markdown("---")
+        render_pwa_install_and_offline_widget(st.session_state["theme_label"].lower())
 
     render_page_header(
         section="Sign In",
@@ -760,6 +785,11 @@ with st.sidebar:
     with st.expander(f"Activity Feed ({len(notifications)})", expanded=True):
         render_activity_feed(notifications)
 
+    st.markdown("---")
+    render_pwa_install_and_offline_widget(st.session_state["theme_label"].lower())
+    db_engine_info = get_database_engine_info()
+    st.caption(f"Storage Engine: {db_engine_info['label']}")
+
     if user_role == "admin":
         st.markdown("---")
         if st.button("Reset Demo Data", use_container_width=True, key="admin_reset_demo"):
@@ -780,7 +810,8 @@ current_radius = float(st.session_state["max_radius_km"])
 zone_cfg = MYSURU_ZONES[st.session_state["mysuru_zone"]]
 zone_center_lat = float(zone_cfg["center_lat"])
 zone_center_lng = float(zone_cfg["center_lng"])
-header_ctx = f"{st.session_state['mysuru_zone']} · Radius <= {current_radius:.1f} km"
+db_engine_badge = get_database_engine_info()["label"]
+header_ctx = f"{st.session_state['mysuru_zone']} · Radius <= {current_radius:.1f} km · {db_engine_badge}"
 
 
 # =============================================================================
@@ -1001,16 +1032,9 @@ elif current_section == "Post Surplus":
         render_callout(quick_result[1], kind="success" if quick_result[0] else "danger")
 
     st.markdown("---")
-    st.markdown('<div class="sl-section-title">Multimodal AI Intake (English, Kannada / ಕನ್ನಡ, or Food Photo)</div>', unsafe_allow_html=True)
-
-    s1, s2, s3, s4 = st.columns(4)
-    if s1.button("Sample: Kannada (ಕನ್ನಡ)", use_container_width=True):
-        st.session_state["intake_sentence"] = KANNADA_SAMPLE_NOTE
-    if s2.button("Sample: 300-Meal Auto-Split", use_container_width=True):
-        st.session_state["intake_sentence"] = (
-            "300 portions of wedding veg pulao and mysore pak ready now, hot held, safe for 4 hours."
-        )
-    if s3.button("Test Gate: 32°C Danger Zone", use_container_width=True):
+    st.markdown('<div class="sl-section-title">Quick Safety Gate Verification Tests</div>', unsafe_allow_html=True)
+    tg1, tg2 = st.columns(2)
+    if tg1.button("Test Gate: 32°C Danger Zone (Refused)", use_container_width=True):
         temp_res = create_listing(
             donor_name="Vinoba Road Residency Banquet",
             location="Vinoba Road, Mysuru",
@@ -1024,7 +1048,7 @@ elif current_section == "Post Surplus":
             db_path=DEFAULT_DB_PATH,
         )
         render_callout(temp_res["reason"], kind="danger", title="FSSAI Temperature Gate Triggered")
-    if s4.button("Test Gate: Expired Batch", use_container_width=True):
+    if tg2.button("Test Gate: Expired Cooked Batch (Refused)", use_container_width=True):
         now = datetime.now()
         expired_res = create_listing(
             donor_name="Vinoba Road Residency Banquet",
@@ -1040,128 +1064,18 @@ elif current_section == "Post Surplus":
         )
         render_callout(expired_res["reason"], kind="danger", title="Safety Gate Triggered")
 
-    intake_col, photo_col = st.columns([2, 1])
-    with intake_col:
-        donor_note = st.text_area(
-            "Describe the surplus batch in English, Kannada (ಕನ್ನಡ), or Kanglish",
-            key="intake_sentence",
-            placeholder="Example: 30 boxes of veg biryani ready now (or type in Kannada)",
-            height=96,
-        )
-    with photo_col:
-        uploaded_photo = st.file_uploader(
-            "Optional food photo",
-            type=["jpg", "jpeg", "png", "webp"],
-        )
-
-    if st.button("Auto-fill with Gemini AI", type="secondary"):
-        img_bytes = uploaded_photo.getvalue() if uploaded_photo is not None else None
-        img_mime = uploaded_photo.type if uploaded_photo is not None else "image/jpeg"
-        with st.spinner("Extracting details with Google Gemini (8s timeout)..."):
-            parsed = parse_surplus_intake(
-                text=donor_note,
-                image_bytes=img_bytes,
-                image_mime=img_mime or "image/jpeg",
-            )
-        if parsed["ok"]:
-            st.session_state["ai_food_name"] = parsed["food_name"]
-            st.session_state["ai_is_veg"] = parsed["is_veg"]
-            st.session_state["ai_quantity"] = parsed["quantity"]
-            st.session_state["ai_safe_hours"] = parsed["safe_hours"]
-            st.session_state["ai_status_kind"] = "success" if parsed["source"] == "gemini_direct" else "info"
-            st.session_state["ai_status_msg"] = parsed["message"]
-        else:
-            st.session_state["ai_status_kind"] = "warn"
-            st.session_state["ai_status_msg"] = parsed["message"]
-
-    if st.session_state["ai_status_msg"]:
-        render_callout(st.session_state["ai_status_msg"], kind=st.session_state["ai_status_kind"])
-
-    st.markdown('<div class="sl-section-title">Human Confirmation & FSSAI Temperature Safety Attestation</div>', unsafe_allow_html=True)
-    default_area = zone_cfg["default_area"]
-
-    with st.form("confirm_surplus_form"):
-        c1, c2 = st.columns(2)
-        donor_options = [d[0] for d in SAMPLE_DONORS] + ["Other Mysuru Commercial Kitchen"]
-        donor_choice = c1.selectbox("Donor Kitchen", donor_options)
-        donor_location = c2.text_input("Pickup Area (Mysuru)", value=default_area)
-
-        c3, c4, c5 = st.columns([2, 1, 1])
-        food_item = c3.text_input("Food Item", value=st.session_state["ai_food_name"])
-        quantity = c4.number_input(
-            "Meals / Portions",
-            min_value=1,
-            max_value=600,
-            value=min(600, int(st.session_state["ai_quantity"])),
-        )
-        diet_label = c5.radio(
-            "Food Type",
-            options=["Veg", "Non-Veg"],
-            index=0 if st.session_state["ai_is_veg"] else 1,
-            horizontal=True,
-        )
-
-        c6, c7 = st.columns(2)
-        hours_since_cooked = c6.number_input(
-            "Hours Since Cooked (0 = just prepared)",
-            min_value=0.0,
-            max_value=12.0,
-            value=0.0,
-            step=0.5,
-        )
-        safe_hours = c7.number_input(
-            "Total Safe Window (hours from cooked time)",
-            min_value=0.5,
-            max_value=12.0,
-            value=float(st.session_state["ai_safe_hours"]),
-            step=0.5,
-        )
-
-        st_c1, st_c2 = st.columns([1.5, 1])
-        storage_mode = st_c1.selectbox(
-            "FSSAI Storage / Holding Mode",
-            options=list(FSSAI_STORAGE_MODES),
-            index=0,
-        )
-        measured_temp_raw = st_c2.text_input(
-            "Measured Temperature °C (Optional)",
-            placeholder="e.g. 68 Hot / 4 Chilled (32 = refused)",
-        )
-        auto_split_large = st.checkbox(
-            "Auto-split large batches across multiple verified Mysuru NGOs if portions exceed any single NGO's capacity",
-            value=True,
-        )
-
-        st.markdown("**FSSAI Safe-Handling Attestation (Required)**")
-        f_chk1 = st.checkbox(
-            "Food was prepared today, held at safe temperature, and stored in clean covered containers.",
-            value=True,
-        )
-        f_chk2 = st.checkbox(
-            "As the human donor, I have verified freshness and accept safety confirmation responsibility (AI never certifies safety).",
-            value=True,
-        )
-
-        submitted = st.form_submit_button("Confirm Safety & Dispatch Offer", type="primary")
-        if submitted:
-            t_valid, parsed_temp, t_err = _parse_optional_temp_input(measured_temp_raw)
-            if not t_valid:
-                render_callout(t_err, kind="danger", title="Invalid Temperature Reading")
-            else:
-                ok, msg, _ = _post_and_match_now(
-                    donor_name=donor_choice,
-                    location=donor_location.strip() or default_area,
-                    food_item=food_item.strip() or "Cooked Surplus Meal",
-                    quantity=int(quantity),
-                    is_veg=(diet_label == "Veg"),
-                    safe_hours=float(safe_hours),
-                    hours_since_cooked=float(hours_since_cooked),
-                    fssai_confirmed=(f_chk1 and f_chk2),
-                    storage_mode=storage_mode,
-                    temperature_c=parsed_temp,
-                    auto_split=bool(auto_split_large),
-                )
-                render_callout(msg, kind="success" if ok else "danger")
+    st.markdown("---")
+    donor_options = [d[0] for d in SAMPLE_DONORS] + ["Other Mysuru Commercial Kitchen"]
+    render_surplus_composer(
+        prefix="admin_cmp",
+        default_donor_name=donor_options[0],
+        default_location=zone_cfg["default_area"],
+        current_radius=current_radius,
+        post_and_match_fn=_post_and_match_now,
+        donor_options=donor_options,
+        redirect_nav_key="nav_section",
+        redirect_section="Match & Escalate",
+    )
 
 
 # =============================================================================
@@ -1238,7 +1152,8 @@ elif current_section == "Match & Escalate":
                 for r in conn.execute(
                     """
                     SELECT o.*, n.name AS ngo_name, n.has_vehicle, n.distance_km,
-                           n.latitude AS ngo_lat, n.longitude AS ngo_lng, n.location AS ngo_location
+                           n.latitude AS ngo_lat, n.longitude AS ngo_lng,
+                           n.location AS ngo_location, n.contact_phone AS ngo_contact_phone
                     FROM offers o
                     JOIN ngos n ON n.id = o.ngo_id
                     WHERE o.listing_id = ?
@@ -1325,6 +1240,29 @@ elif current_section == "Match & Escalate":
         if selected_listing
         else datetime.now()
     )
+    preview_perish = (
+        str(selected_listing.get("perishability_type") or "perishable")
+        if selected_listing
+        else "perishable"
+    )
+
+    # Configurable UCB Cold-Start Exploration weight
+    ucb_col1, ucb_col2 = st.columns([2.2, 1])
+    current_alpha = get_cold_start_alpha(db_path=DEFAULT_DB_PATH)
+    chosen_alpha = ucb_col1.slider(
+        "UCB Cold-Start Exploration Weight (alpha for newly verified NGOs with < 3 decided offers)",
+        min_value=0.0,
+        max_value=0.25,
+        value=float(current_alpha),
+        step=0.01,
+        key="admin_ucb_alpha_slider",
+    )
+    if abs(float(chosen_alpha) - float(current_alpha)) >= 0.005:
+        set_cold_start_alpha(float(chosen_alpha), db_path=DEFAULT_DB_PATH)
+    ucb_col2.caption(
+        "Deterministic 4-tier tie-breaker activates automatically when top scores are within 0.02."
+    )
+
     ml_result = rank_ngos_with_ml(
         quantity=preview_qty,
         weekday=selected_listing["weekday"] if selected_listing else None,
@@ -1333,10 +1271,12 @@ elif current_section == "Match & Escalate":
         is_veg=preview_is_veg,
         donor_lat=preview_lat,
         donor_lng=preview_lng,
+        perishability_type=preview_perish,
+        cold_start_alpha=float(chosen_alpha),
         db_path=DEFAULT_DB_PATH,
     )
 
-    render_callout(ml_result["why_summary"], kind="info", title="ML Ranking Rationale")
+    render_callout(ml_result["why_summary"], kind="info", title="ML Ranking, UCB Fairness & Tie-Breaker Rationale")
 
     ranked_rows = ml_result["ranked_ngos"]
     if ranked_rows:
@@ -1352,7 +1292,8 @@ elif current_section == "Match & Escalate":
                     "Transport": r["vehicle_label"],
                     "Predicted Acceptance (%)": r["predicted_acceptance_pct"],
                     "Typical Reply (min)": r["smoothed_wait_minutes"],
-                    "Fairness": r.get("fairness_note", "Standard"),
+                    "UCB / Fairness": r.get("fairness_note", "Standard"),
+                    "Tie-Breaker": r.get("tie_break_reason") or "—",
                     "Score": r["score"],
                 }
                 for idx, r in enumerate(ranked_rows)
@@ -1458,6 +1399,24 @@ elif current_section == "Match & Escalate":
                     st.session_state["last_feedback"] = ("danger", esc.get("reason", "Escalation ended."))
                 st.rerun()
 
+            wa_admin_pend = build_whatsapp_dispatch_url(
+                phone=pending_priority.get("ngo_contact_phone"),
+                listing_id=int(selected_listing["id"]),
+                donor_name=selected_listing["donor_name"],
+                donor_location=selected_listing["location"],
+                food_item=selected_listing["food_item"],
+                quantity=int(selected_listing["quantity"]),
+                is_veg=bool(selected_listing["is_veg"]),
+                perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
+                ngo_name=pending_priority["ngo_name"],
+                donor_lat=selected_listing.get("latitude"),
+                donor_lng=selected_listing.get("longitude"),
+            )
+            render_whatsapp_link_button(
+                wa_admin_pend,
+                label=f"WhatsApp {pending_priority['ngo_name']} Priority Offer Alert (Free 1-Tap)",
+            )
+
         elif selected_listing["status"] == "open" and pending_broadcasts:
             st.markdown(
                 '<div class="sl-section-title">Stage 2 Broadcast Active · All Remaining Eligible Mysuru NGOs</div>',
@@ -1561,6 +1520,27 @@ elif current_section == "Match & Escalate":
                     st.rerun()
                 except ValueError as exc:
                     render_callout(str(exc), kind="danger", title="Handover Verification Error")
+
+            if accepted_offer is not None:
+                wa_admin_claimed = build_whatsapp_dispatch_url(
+                    phone=accepted_offer.get("ngo_contact_phone"),
+                    listing_id=int(selected_listing["id"]),
+                    donor_name=selected_listing["donor_name"],
+                    donor_location=selected_listing["location"],
+                    food_item=selected_listing["food_item"],
+                    quantity=int(selected_listing["quantity"]),
+                    is_veg=bool(selected_listing["is_veg"]),
+                    perishability_type=str(selected_listing.get("perishability_type") or "perishable"),
+                    ngo_name=accepted_offer["ngo_name"],
+                    handover_pin=selected_listing.get("handover_pin"),
+                    pickup_deadline=_format_pickup_deadline(selected_listing.get("pickup_deadline"), now)[1],
+                    donor_lat=selected_listing.get("latitude"),
+                    donor_lng=selected_listing.get("longitude"),
+                )
+                render_whatsapp_link_button(
+                    wa_admin_claimed,
+                    label=f"WhatsApp {accepted_offer['ngo_name']} Pickup Manifest & PIN (Free 1-Tap)",
+                )
 
             st.markdown("---")
             st.markdown(
@@ -1722,6 +1702,8 @@ elif current_section == "Match & Escalate":
                             "Road km": o["distance_km"],
                             "Status": o["status"].replace("_", " ").title(),
                             "Reply (min)": f"{o['reply_minutes']:.1f}" if o["reply_minutes"] is not None else "Pending",
+                            "UCB Bonus": f"+{float(o.get('exploration_bonus') or 0.0):.3f}" if float(o.get("exploration_bonus") or 0.0) > 0 else "—",
+                            "Tie-Breaker": o.get("tie_break_reason") or "—",
                             "Notes / Reason": o.get("cancel_reason") or "—",
                             "Dispatched At": o["created_at"],
                         }
@@ -1798,6 +1780,7 @@ elif current_section == "Donations Log":
                     "Date": row["cooked_at"][:16].replace("T", " "),
                     "Donor Kitchen": row["donor_name"],
                     "Food Item": row["food_item"],
+                    "Category": "Non-Perishable" if str(row.get("perishability_type") or "") == "non_perishable" else "Perishable",
                     "Meals": row["quantity"],
                     "Diet": "Veg" if row["is_veg"] else "Non-Veg",
                     "Storage & Temp": _format_storage_temp_label(row.get("storage_mode"), row.get("temperature_c")),

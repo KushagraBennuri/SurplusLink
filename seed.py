@@ -43,6 +43,7 @@ VERIFIED_NGOS = [
         "has_vehicle": True,
         "veg_only": False,
         "location": "Sayyaji Rao Road, Mysuru",
+        "contact_phone": "+919845011001",
         "is_verified": True,
         "verification_status": "verified",
         "registration_id": "NGO-MYS-4012",
@@ -58,6 +59,7 @@ VERIFIED_NGOS = [
         "has_vehicle": True,
         "veg_only": False,
         "location": "Gokulam 3rd Stage, Mysuru",
+        "contact_phone": "+919845022002",
         "is_verified": True,
         "verification_status": "verified",
         "registration_id": "NGO-MYS-1108",
@@ -73,6 +75,7 @@ VERIFIED_NGOS = [
         "has_vehicle": True,
         "veg_only": True,
         "location": "Saraswathipuram, Mysuru",
+        "contact_phone": "+919845033003",
         "is_verified": True,
         "verification_status": "verified",
         "registration_id": "NGO-MYS-2345",
@@ -88,6 +91,7 @@ VERIFIED_NGOS = [
         "has_vehicle": True,
         "veg_only": False,
         "location": "Vijayanagar 2nd Stage, Mysuru",
+        "contact_phone": "+919845044004",
         "is_verified": True,
         "verification_status": "verified",
         "registration_id": "NGO-MYS-3190",
@@ -103,6 +107,7 @@ VERIFIED_NGOS = [
         "has_vehicle": False,
         "veg_only": False,
         "location": "Nazarbad, Mysuru",
+        "contact_phone": "+919845055005",
         "is_verified": True,
         "verification_status": "verified",
         "registration_id": "NGO-MYS-5521",
@@ -121,6 +126,7 @@ PENDING_NGOS = [
         "has_vehicle": True,
         "veg_only": True,
         "location": "Kuvempunagar, Mysuru",
+        "contact_phone": "+919845066006",
         "is_verified": False,
         "verification_status": "pending",
         "registration_id": "NGO-MYS-7840",
@@ -134,6 +140,7 @@ PENDING_NGOS = [
         "has_vehicle": False,
         "veg_only": False,
         "location": "Hebbal Industrial Area, Mysuru",
+        "contact_phone": "+919845077007",
         "is_verified": False,
         "verification_status": "pending",
         "registration_id": "NGO-MYS-8192",
@@ -169,6 +176,12 @@ SAMPLE_FOODS = [
     ("Dal Tadka & Jeera Rice", True),
     ("Chicken Biryani", False),
     ("Egg Fried Rice & Manchurian", False),
+]
+
+SAMPLE_NON_PERISHABLES = [
+    ("Sealed Rice & Toor Dal Dry Ration Packs", True),
+    ("Packaged Whole Wheat Atta & Biscuits", True),
+    ("Dry Poha, Rava & Sealed Spice Packets", True),
 ]
 
 
@@ -264,6 +277,7 @@ def seed_database(
             registration_id=ngo["registration_id"],
             documents_note=ngo["documents_note"],
             verification_status="verified",
+            contact_phone=ngo.get("contact_phone", ""),
             db_path=target,
         )
         ngo_ids[ngo["name"]] = nid
@@ -293,6 +307,7 @@ def seed_database(
             registration_id=ngo["registration_id"],
             documents_note=ngo["documents_note"],
             verification_status="pending",
+            contact_phone=ngo.get("contact_phone", ""),
             db_path=target,
         )
         ngo_ids[ngo["name"]] = nid
@@ -353,30 +368,41 @@ def seed_database(
             for event_idx in range(daily_events):
                 donor_name, donor_loc = rng.choice(SAMPLE_DONORS)
                 d_lat, d_lng = resolve_mysuru_coords(donor_loc)
-                food_item, is_veg = rng.choice(SAMPLE_FOODS)
-                if "Veg" in donor_name and not is_veg:
-                    food_item, is_veg = "Bisi Bele Bath", True
+                is_dry_batch = rng.random() < 0.12
+                if is_dry_batch:
+                    food_item, is_veg = rng.choice(SAMPLE_NON_PERISHABLES)
+                    perish_type = "non_perishable"
+                    urgency_tier = "flexible"
+                    safe_hours = float(rng.choice([36.0, 48.0, 72.0]))
+                    s_mode, s_temp = "Sealed Dry Ambient", None
+                else:
+                    food_item, is_veg = rng.choice(SAMPLE_FOODS)
+                    if "Veg" in donor_name and not is_veg:
+                        food_item, is_veg = "Bisi Bele Bath", True
+                    perish_type = "perishable"
+                    urgency_tier = "standard"
+                    safe_hours = float(rng.choice([3.5, 4.0, 5.0]))
+                    if "Curd" in food_item:
+                        s_mode, s_temp = "Chilled (<5°C)", round(rng.uniform(2.5, 4.5), 1)
+                    else:
+                        s_mode, s_temp = "Hot Held (>60°C)", round(rng.uniform(63.0, 74.0), 1)
 
                 hour = rng.choice([14, 15, 20, 21, 22]) if event_idx == 0 else rng.choice([21, 22])
                 minute = rng.choice([0, 15, 30, 45])
                 cooked_dt = day_dt.replace(hour=hour, minute=minute, second=0)
-                safe_hours = rng.choice([3.5, 4.0, 5.0])
                 safe_dt = cooked_dt + timedelta(hours=safe_hours)
 
                 base_qty = rng.randint(45, 95) if is_weekend else rng.randint(25, 65)
-                if "Curd" in food_item:
-                    s_mode, s_temp = "Chilled (<5°C)", round(rng.uniform(2.5, 4.5), 1)
-                else:
-                    s_mode, s_temp = "Hot Held (>60°C)", round(rng.uniform(63.0, 74.0), 1)
 
                 cursor = conn.execute(
                     """
                     INSERT INTO listings (
                         donor_name, location, latitude, longitude, food_item, quantity, is_veg,
                         weekday, cooked_at, safe_until, status, fssai_confirmed,
-                        storage_mode, temperature_c, broadcast_mode
+                        storage_mode, temperature_c, perishability_type, urgency_tier,
+                        ai_suggested_expiry_hours, expiry_approved, broadcast_mode
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, 0)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?, ?, 1, 0)
                     """,
                     (
                         donor_name,
@@ -391,6 +417,9 @@ def seed_database(
                         safe_dt.isoformat(timespec="seconds"),
                         s_mode,
                         s_temp,
+                        perish_type,
+                        urgency_tier,
+                        safe_hours,
                     ),
                 )
                 listing_id = int(cursor.lastrowid)
@@ -451,6 +480,10 @@ def seed_database(
                         conn.execute(
                             "UPDATE listings SET status = 'delivered', assigned_driver = ?, broadcast_mode = ?, delivered_at = ? WHERE id = ?",
                             (driver_label, is_bcast, deliv_time, listing_id),
+                        )
+                        conn.execute(
+                            "UPDATE ngos SET last_received_at = ? WHERE id = ?",
+                            (deliv_time, ngo_ids[ngo["name"]]),
                         )
                         offers_count += 1
                         claimed = True
