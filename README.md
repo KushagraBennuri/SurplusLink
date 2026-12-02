@@ -2,6 +2,8 @@
 
 **Byte Crew · Team ID `26NGB20260` · Next Gen Buildathon Chapter 2**
 
+https://surplus-link.streamlit.app/
+
 Pure Python 3.12 + Streamlit + SQLite + scikit-learn + Altair + Google Gemini application for rescuing cooked surplus food across Mysuru before spoilage.
 
 ## Key Capabilities
